@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Track issues and specs in GitHub Issues for Arsalan-Namvar/syncjetty. Before reading or changing tickets, read `docs/agents/issue-tracker.md`.
+Track issues and specs in GitHub Issues for Arsalan-Namvar/syncjetty. Before reading, changing, or delivering tickets, read `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

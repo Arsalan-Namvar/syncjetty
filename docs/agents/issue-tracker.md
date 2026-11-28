@@ -13,9 +13,28 @@ Before the first issue creation of a session, run `gh repo view --json nameWithO
 - List: `gh issue list --state open --json number,title,body,labels`; add label and state filters as needed.
 - Comment: `gh issue comment <number> --body "..."`.
 - Label: `gh issue edit <number> --add-label "..."` or `--remove-label "..."`. Read `docs/agents/triage-labels.md` for role mappings.
-- Close: post the explanation with `gh issue comment`, then run `gh issue close`. This also preserves explanations for already-closed tickets.
+- Close non-implementation issues: post the explanation with `gh issue comment`, then run `gh issue close`. This also preserves explanations for already-closed tickets. Implementation tickets follow the delivery procedure below and stay open until their PR merges.
 
 When a skill says to publish to the issue tracker, create a GitHub issue. When it says to fetch a ticket, read the corresponding issue.
+
+## Implementation ticket delivery
+
+This is the repository-specific delivery contract for `/implement` and orchestrated ticket work. The installed implement skill ends with review and commit; here delivery continues through push and PR creation. Follow the ticket-branch rules in root `AGENTS.md`.
+
+1. Implement the ticket's acceptance criteria on its dedicated branch from `main`, or resume its existing ticket branch.
+2. Verify the changes against the ticket and review them with the installed code-review skill's Standards and Spec axes. Resolve findings before delivery. Record the checks, results, and limitations; for documentation-only work, inspect paths and procedure consistency rather than inventing application tests.
+3. Commit only the ticket's changes on that branch.
+4. Push the ticket branch: `git push -u origin <ticket-branch>`.
+5. Open a PR against `main`: `gh pr create --base main --head <ticket-branch> --title "..." --body-file -`. Use the installed pr skill's Summary, Evidence (before/after), and Merge Danger template. Include the actual verification results/limitations and `Closes #<implementation-issue-number>` in the body.
+6. Report the observed PR URL and verification results/limitations. Leave the implementation ticket open until its PR merges; review, commit, push, or an open PR is not permission to close it manually. Merge is a separate integration action requiring authorization.
+
+Use these distinct status boundaries in reports:
+
+- **Implementation complete:** the requested changes are implemented, verified, reviewed, and committed; report any verification limitations. This does not mean a PR was delivered.
+- **PR delivered:** the branch is pushed and an open PR targeting `main` is observed. Report its URL and verification results/limitations; the implementation ticket remains open.
+- **Merged:** the PR's merge is observed. Only then report merge completion and observed issue closure; if closure has not occurred, report that rather than claiming it.
+
+Keep the parent-spec boundary: a child implementation PR closes its own implementation ticket, not its parent spec. Completion of one child does not establish completion of the parent's acceptance criteria or authorize closing it. Explicit non-implementation decision/research workflows, including `/wayfinder` below, retain their comment-and-close behavior; an implementation child follows this delivery contract instead.
 
 ## Parent issues and blockers
 

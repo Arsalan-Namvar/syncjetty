@@ -113,3 +113,189 @@ desktop, or live action is needed. This tooling does not prove live authorizatio
 or discovery. All dedicated-account permission gates above and the
 `drive.metadata.readonly` scope remain unchanged; it grants no permission for
 remote fixture writes/deletes or additional authorization.
+
+### Isolated, resumable live sessions (#37)
+
+`scripts/live_acceptance.py` is opt-in bookkeeping around the same fail-fast
+runner, not a second stage executor. It never signs in, uploads, deletes, revokes,
+changes network configuration, or controls the normal user service. Use an
+existing publisher-provisioned binary and an explicitly authorized test account.
+The commands below are entry points, **not a record of completed live acceptance**.
+
+Create a short, new directory outside the checkout (Unix socket paths are bounded):
+
+```bash
+set -euo pipefail
+: "${SYNCJETTY_BINARY:?Select the existing provisioned binary}"
+RUN="/tmp/sj-acceptance-$(id -u)-$(date +%s)"
+python3 scripts/live_acceptance.py --session "$RUN" init \
+  --binary "$SYNCJETTY_BINARY" --kind real-provider
+python3 scripts/live_acceptance.py --session "$RUN" start --timeout 15
+CHECKPOINT=$(python3 scripts/live_acceptance.py --session "$RUN" capture --name initial)
+python3 -m json.tool "$CHECKPOINT"
+```
+
+`init` exclusively creates a 0700 run directory, isolated XDG runtime/state roots,
+private evidence, process bookkeeping, and a keyring helper. The helper forwards
+only Syncjetty `secret-tool` lookup/store operations to the installed helper using
+a unique `application=syncjetty-acceptance-<session-id>` attribute. Tokens stay in
+Secret Service through standard input; the normal `application=syncjetty` records
+are not replaced. A missing real helper still fails closed. No plaintext fallback,
+new OAuth scope, service installation, or desktop-wide fault injection is added.
+Choose `--kind controlled-adapter` only for controlled executable observations;
+provenance is declared, not inferred from account count.
+
+Before interacting with the actual TUI, explicitly record permission (approval is
+not a passed test). Only do this after obtaining the person's actual authorization:
+
+```bash
+python3 scripts/live_acceptance.py --session "$RUN" gate original-account approved
+python3 scripts/live_acceptance.py --session "$RUN" gate browser-consent approved
+python3 scripts/live_acceptance.py --session "$RUN" tui --name original-consent \
+  --checkpoint "$CHECKPOINT" --timeout 300
+```
+
+This opens the **actual TUI in the current terminal** after an exact checkpoint
+assertion. Navigate it, observe browser identity/scope, cancellation, account review,
+and browsing, then use `q` to return before the deadline. There is no saved terminal
+transcript: browser URLs, codes, and credentials must not enter artifacts. Record
+the observed result separately. Before second-account consent, revocation, manual
+upload, or cleanup, record the corresponding gate: `second-account`, `revocation`,
+`upload`, or `cleanup`. Use `--requires second-account` (or another gate, repeatable)
+on `tui`/`step` for that case. Human navigation is not permission enforcement:
+do not perform a gated operation merely because the terminal is open. Decline with
+`gate second-account declined`, or record `untested`; retained metadata survives.
+
+Capture and independently review a new checkpoint after each intentional settled
+state. `capture --name LABEL` retains raw public JSON even when its settled-state
+assertion fails. To await a **specific reviewed** public state, use a finite wait:
+
+```bash
+python3 scripts/live_acceptance.py --session "$RUN" wait --name expected-discovery \
+  --checkpoint "$CHECKPOINT" --timeout 15
+python3 scripts/live_acceptance.py --session "$RUN" restart --name retained-after-restart \
+  --checkpoint "$CHECKPOINT" --timeout 15
+```
+
+`wait` captures timestamped observations until the reviewed stable snapshot matches,
+or fails within the deadline; it does not equate `Partial`/`Failed` with success.
+`restart` requires a recorded owned daemon. The existing runner captures immediately
+before the stop/start and immediately after readiness, comparing against both the
+reviewed checkpoint and the adjacent pre-restart observation. Stable comparison
+sorts accounts/listings/entries by ID and ignores only transient top-level `notice`
+and listing `last_success`; identity, review settings, entries, states, continuation
+tokens, changes baseline (`change_cursor`), `incomplete`, and `replay_pending` remain
+significant. This is a public-state restart comparison, **not a SQLite inspection**.
+
+For explicit control commands, `step --name LABEL --checkpoint FILE --timeout 15
+-- COMMAND ARG...` reuses capture/assert/action with an exact comparison. It is
+not a shell: select only the authorized test TUI pane/control yourself. Actions
+inherit isolated XDG/keyring settings; existing external processes do not. Do not
+use this interface to automate remote upload/deletion or consent. Only one
+controller may operate a session; a session lock rejects simultaneous commands.
+The interactive TUI holds that lock, so close it before another harness command.
+
+Every failure blocks later start/capture/wait/TUI/action/restart commands across
+CLI invocations. `show`, permission/result recording, and `stop` remain available:
+
+```bash
+python3 scripts/live_acceptance.py --session "$RUN" show
+# Inspect the failed comparison and original raw evidence before choosing:
+python3 scripts/live_acceptance.py --session "$RUN" handle --disposition investigated
+# Or explicitly classify it: --disposition harness-anomaly / untested
+python3 scripts/live_acceptance.py --session "$RUN" stop --timeout 15
+```
+
+Handling never overwrites a checkpoint or deletes a failed observation. Do not
+replace a checkpoint just to pass a comparison. Record observed results with
+`record --name LABEL --kind real-provider --outcome passed` (or `failed`/`untested`).
+Use `controlled-adapter`, `user-reported`, and `harness-anomaly` for those distinct
+evidence types. Labels must be short non-secret identifiers, never URLs/codes/tokens.
+Process exit or a permission approval alone does not establish a live result.
+
+Resume by reusing **the same `--session "$RUN"` path**, not by running `init` again.
+`show` retains run identity, binary path, permission decisions, evidence paths,
+failure handling, and PID/start-time handles. `stop` checks ownership, start time,
+and the session marker and signals only recorded owned processes through Linux
+pidfds. It does not kill by executable name, stop systemd services, or erase
+metadata. After `stop`, `start` resumes retained metadata; restart checks need an
+already running recorded daemon. Keep the binary and checkout paths available.
+On an interactive timeout the harness restores terminal settings and leaves the
+alternate screen. Noninteractive action timeouts kill the owned process group,
+including ordinary shell descendants; do not daemonize/detach commands from it.
+
+
+#### Disposable fixture inventory
+
+After approving the `upload` gate, generate local empty files in a new path:
+
+```bash
+python3 scripts/live_acceptance.py --session "$RUN" gate upload approved
+python3 scripts/acceptance_fixture.py create --directory "$RUN/fixture"
+```
+
+The manifest describes exactly 1,001 direct files (`file-0001.txt` through
+`file-1001.txt`) plus `nested/nested.txt` and `nested/deeper/deep.txt`. The root has
+1,002 children including `nested`; nested has two, deeper has one. There are 1,003
+files and three folders including the root. **The human uploads `fixture/files/`
+to an authorized disposable Drive folder**, preserving that tree; no harness
+command uploads anything. Browse root and nested folders in the actual TUI.
+Google may return short pages: continue `n` only while observed state/token says
+more remains, not based on page length. Capture the final reviewed public state:
+
+```bash
+SNAPSHOT=$(python3 scripts/live_acceptance.py --session "$RUN" capture --name fixture-complete)
+python3 scripts/live_acceptance.py --session "$RUN" step --name verify-fixture \
+  --checkpoint "$SNAPSHOT" --requires upload --timeout 15 \
+  -- python3 scripts/acceptance_fixture.py verify --directory "$RUN/fixture" \
+     --snapshot "$SNAPSHOT" --account "$ACCOUNT_ID" --folder "$FIXTURE_FOLDER_ID"
+```
+
+Use this session-gated command, not a standalone verifier, during live acceptance:
+a failed inventory comparison is retained as a failed action and blocks later
+session actions until explicitly handled. The standalone fixture CLI is useful
+for deterministic/offline checks but cannot latch a session on its own.
+
+Verification requires exact expected names/counts/types/parents, globally distinct
+Drive IDs, and complete root/nested listings with no continuation token,
+incompleteness, or pending replay. Retained stale entries fail exact verification;
+absence is not permission to delete. A fixture check alone does not prove TUI
+navigation: record the actual navigation observation separately.
+
+#### Evidence, cleanup, and verification limits
+
+Keep the private run directory outside Git. Default artifacts contain public
+metadata (including Drive IDs, listing tokens and changes baselines, **not OAuth
+tokens**), stage labels, timestamps, and result metadata. Treat them as private
+account data; review/redact before sharing. Arbitrary subprocess output, malformed
+status output, action arguments, authorization URLs/codes/tokens, and credential
+files are not logged in evidence mode. The original runner's no-evidence mode
+still inherits stdout/stderr for backward compatibility; do not use it for secret
+bearing actions. Do not enable shell tracing around credentials.
+
+Fixtures, metadata, failure evidence, and test authorization are retained until
+explicit cleanup permission. Stop the owned processes first. With the `cleanup`
+gate approved, the human may delete only the disposable remote fixture in Drive,
+revoke only the authorized test grant in Google settings, remove this session's
+keyring records using its recorded `keyring_application` and account IDs, and remove
+the local run directory after deciding what private evidence to retain. A Google
+grant can span sessions/accounts; verify its identity before revocation. Never
+clear all Syncjetty/keyring records. Declined cleanup stays untested and retained.
+No cleanup runs automatically, including after failure or resume.
+
+Exact deterministic verification (no Google credentials, keyring, desktop service,
+or consent required):
+
+```bash
+set -euo pipefail
+cargo test --locked --test acceptance_runner -- --nocapture
+```
+
+This includes the runner's real isolated-daemon/actual-TUI PTY checks plus CLI
+regressions for finite failure, private resume, owned restart/stop, keyring
+namespacing, exact fixture identities, and a failed checkpoint blocking later
+actions. It is not authorized live acceptance. The retrospective evidence for
+#2 remains uncertain: an earlier stale-checkpoint comparison differed; a later
+immediately adjacent public-snapshot/SQLite/restart comparison passed, and tool
+output anomalies complicated interpretation. Neither observation is erased or
+promoted to proof of a product defect by this harness.

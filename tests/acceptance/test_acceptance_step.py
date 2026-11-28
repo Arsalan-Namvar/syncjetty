@@ -22,6 +22,25 @@ SNAPSHOT = {
     "authorizing": False,
     "notice": None,
 }
+STABLE_SNAPSHOT = {
+    "accounts": [{
+        "identity": {"id": "account-1", "email": "test@example.invalid",
+                     "name": "Dedicated test", "root_id": "root"},
+        "mount_path": "/private/test-drive", "cache_bytes": 1024,
+        "activated": True, "needs_reconnect": False,
+        "listings": [{
+            "folder_id": "root", "state": "Partial", "next_page": "page-2",
+            "last_success": 10, "incomplete": True,
+            "change_cursor": "cursor-1", "replay_pending": False,
+            "entries": [
+                {"id": identifier, "name": identifier, "mime_type": "text/plain",
+                 "parents": ["root"], "modified_time": None, "size": "1"}
+                for identifier in ("entry-b", "entry-a")
+            ],
+        }],
+    }],
+    "authorizing": False, "notice": None,
+}
 
 
 class AcceptanceStepTests(unittest.TestCase):
@@ -39,10 +58,11 @@ class AcceptanceStepTests(unittest.TestCase):
         self.binary = self.root / "syncjetty"
         self.binary.write_text(
             f"#!{sys.executable}\n"
-            "import os, pathlib, sys\n"
+            "import os, pathlib, sys, time\n"
             "root = pathlib.Path(os.environ['ACCEPTANCE_FIXTURE'])\n"
             "assert sys.argv[1:] == ['status']\n"
             "with (root / 'events').open('a') as output: output.write('capture\\n')\n"
+            "time.sleep(float(os.environ.get('CAPTURE_DELAY', '0')))\n"
             "print((root / 'snapshot.json').read_text())\n"
             "if os.environ.get('FAIL_CAPTURE'):\n"
             "    print('original status failure', file=sys.stderr)\n"
@@ -50,8 +70,9 @@ class AcceptanceStepTests(unittest.TestCase):
         )
         self.binary.chmod(0o700)
 
-    def run_step(self, *, fail_capture=False, fail_action=False):
-        action = (
+    def run_step(self, *, fail_capture=False, fail_action=False, runner_args=(),
+                 capture_delay=0, action_script=None):
+        action = action_script if action_script is not None else (
             "import pathlib, sys; "
             "root = pathlib.Path(sys.argv[1]); "
             "(root / 'keystrokes').write_text('n'); "
@@ -62,12 +83,13 @@ class AcceptanceStepTests(unittest.TestCase):
         )
         env = dict(os.environ, ACCEPTANCE_FIXTURE=str(self.root))
         env.pop("FAIL_CAPTURE", None)
+        env["CAPTURE_DELAY"] = str(capture_delay)
         if fail_capture:
             env["FAIL_CAPTURE"] = "1"
         return subprocess.run(
             [sys.executable, str(RUNNER), "--name", "pagination checkpoint",
              "--syncjetty", str(self.binary), "--checkpoint", str(self.checkpoint),
-             "--", sys.executable, "-c", action, str(self.root)],
+             *runner_args, "--", sys.executable, "-c", action, str(self.root)],
             env=env, capture_output=True, text=True, check=False,
         )
 
@@ -114,6 +136,208 @@ class AcceptanceStepTests(unittest.TestCase):
         result = self.run_step()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("snapshot is not settled", result.stderr)
+        self.assertFalse(self.action.exists())
+
+    def test_status_and_action_timeouts_stop_the_step(self):
+        for stage in ("capture", "action"):
+            with self.subTest(stage=stage):
+                result = self.run_step(
+                    runner_args=("--timeout", "0.1"),
+                    capture_delay=1 if stage == "capture" else 0,
+                    action_script="import time; time.sleep(1)",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{stage} failed", result.stderr)
+                self.assertIn("timed out", result.stderr)
+                self.assertFalse(self.action.exists())
+
+    def test_timeout_requires_a_finite_positive_number(self):
+        for timeout in ("0", "-1", "nan", "inf"):
+            with self.subTest(timeout=timeout):
+                result = self.run_step(runner_args=("--timeout", timeout))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.events.exists())
+
+    def test_stable_checkpoint_still_retains_identity_settings_and_entries(self):
+        for section, key, value in (
+            ("identity", "email", "changed@example.invalid"),
+            ("settings", "cache_bytes", 2048),
+            ("entry", "name", "renamed"),
+        ):
+            with self.subTest(section=section):
+                self.prepare_restart(STABLE_SNAPSHOT)
+                changed = json.loads(json.dumps(STABLE_SNAPSHOT))
+                account = changed["accounts"][0]
+                target = (account["identity"] if section == "identity" else
+                          account["listings"][0]["entries"][0] if section == "entry" else account)
+                target[key] = value
+                self.snapshot.write_text(json.dumps(changed))
+                result = self.run_step(runner_args=("--stable",))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.action.exists())
+
+    def test_stable_checkpoint_allows_notice_last_success_and_entry_order(self):
+        self.prepare_restart(STABLE_SNAPSHOT)
+        changed = json.loads(json.dumps(STABLE_SNAPSHOT))
+        changed["notice"] = "transient notice"
+        changed["accounts"][0]["listings"][0]["last_success"] = 99
+        changed["accounts"][0]["listings"][0]["entries"].reverse()
+        self.snapshot.write_text(json.dumps(changed))
+        result = self.run_step(runner_args=("--stable",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.action.read_text(), "n")
+
+    def test_failed_action_does_not_print_its_command_arguments(self):
+        secret = "do-not-record-command-argument"
+        result = self.run_step(action_script=f"# {secret}\nraise SystemExit(23)")
+        self.assertEqual(result.returncode, 23)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def prepare_restart(self, after):
+        self.checkpoint.write_text(json.dumps(STABLE_SNAPSHOT))
+        self.snapshot.write_text(json.dumps(STABLE_SNAPSHOT))
+        (self.root / "after.json").write_text(json.dumps(after))
+        return (
+            "import pathlib, sys; root = pathlib.Path(sys.argv[1]); "
+            "(root / 'snapshot.json').write_bytes((root / 'after.json').read_bytes())"
+        )
+
+    def test_restart_stable_comparison_ignores_only_transients_and_order(self):
+        before = json.loads(json.dumps(STABLE_SNAPSHOT))
+        second = json.loads(json.dumps(before["accounts"][0]))
+        second["identity"]["id"] = "account-2"
+        before["accounts"].append(second)
+        before["accounts"][0]["listings"].append({
+            **before["accounts"][0]["listings"][0], "folder_id": "nested",
+        })
+        after = json.loads(json.dumps(before))
+        after["notice"] = "daemon restarted"
+        after["accounts"].reverse()
+        for account in after["accounts"]:
+            account["listings"].reverse()
+            for listing in account["listings"]:
+                listing["last_success"] = 99
+                listing["entries"].reverse()
+        action = self.prepare_restart(after)
+        self.snapshot.write_text(json.dumps(before))
+        self.checkpoint.write_text(json.dumps(before))
+        result = self.run_step(runner_args=("--stable", "--restart-check"),
+                               action_script=action)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events.read_text(), "capture\ncapture\n")
+
+    def test_restart_stable_comparison_retains_durable_fields(self):
+        for field, value in (
+            ("next_page", "changed-page"), ("change_cursor", "changed-cursor"),
+            ("incomplete", False), ("replay_pending", True), ("state", "Complete"),
+        ):
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(STABLE_SNAPSHOT))
+                after["accounts"][0]["listings"][0][field] = value
+                action = self.prepare_restart(after)
+                result = self.run_step(runner_args=("--restart-check",),
+                                       action_script=action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("restart-assert failed", result.stderr)
+                self.assertIn(field, result.stderr)
+
+    def test_restart_does_not_bypass_explicit_checkpoint(self):
+        action = self.prepare_restart(STABLE_SNAPSHOT)
+        changed = json.loads(json.dumps(STABLE_SNAPSHOT))
+        changed["accounts"][0]["identity"]["email"] = "different@example.invalid"
+        self.checkpoint.write_text(json.dumps(changed))
+        result = self.run_step(runner_args=("--restart-check",), action_script=action)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pagination checkpoint: assert failed", result.stderr)
+        self.assertEqual(self.events.read_text(), "capture\n")
+
+    def evidence_contents(self, directory):
+        return "\n".join(path.read_text() for path in directory.iterdir() if path.is_file())
+
+    def test_restart_failure_preserves_adjacent_private_pre_and_post_evidence(self):
+        after = json.loads(json.dumps(STABLE_SNAPSHOT))
+        after["accounts"][0]["listings"][0]["change_cursor"] = "changed-cursor"
+        action = self.prepare_restart(after)
+        evidence = self.root / "evidence"
+        result = self.run_step(
+            runner_args=("--stable", "--restart-check", "--evidence-dir", str(evidence)),
+            action_script=action,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads((evidence / "pre-status.json").read_text()), STABLE_SNAPSHOT)
+        self.assertEqual(json.loads((evidence / "post-status.json").read_text()), after)
+        self.assertEqual((evidence / "post-status.json").read_bytes(),
+                         (self.root / "after.json").read_bytes() + b"\n")
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o700)
+        events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(all(event["name"] == "pagination checkpoint" for event in events))
+        self.assertTrue(all(event["timestamp"].endswith("+00:00") for event in events))
+        self.assertTrue(any(event.get("event") == "comparison-failure" for event in events))
+        self.assertTrue(any(event.get("event") == "action-exit" and event["returncode"] == 0
+                            for event in events))
+        for path in evidence.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        before_retry = {path.name: path.read_bytes() for path in evidence.iterdir()}
+        retried = self.run_step(runner_args=("--evidence-dir", str(evidence)), action_script=action)
+        self.assertNotEqual(retried.returncode, 0)
+        self.assertEqual({path.name: path.read_bytes() for path in evidence.iterdir()}, before_retry)
+
+    def test_evidence_mode_excludes_action_arguments_and_output(self):
+        secret = "do-not-record-action-secret"
+        self.prepare_restart(STABLE_SNAPSHOT)
+        evidence = self.root / "evidence"
+        result = self.run_step(
+            runner_args=("--evidence-dir", str(evidence)),
+            action_script=f"import sys; print('{secret}'); print('{secret}', file=sys.stderr); sys.exit(23)",
+        )
+        self.assertEqual(result.returncode, 23)
+        self.assertNotIn(secret, result.stdout + result.stderr + self.evidence_contents(evidence))
+        self.assertEqual((evidence / "pre-status.json").read_text(), self.snapshot.read_text() + "\n")
+
+    def test_evidence_mode_rejects_arbitrary_status_without_recording_it(self):
+        for output in ("malformed-secret", '{"secret": "structured-secret"}'):
+            with self.subTest(output=output):
+                self.snapshot.write_text(output)
+                evidence = self.root / f"evidence-{len(output)}"
+                result = self.run_step(runner_args=("--evidence-dir", str(evidence)), fail_capture=True)
+                self.assertNotEqual(result.returncode, 0)
+                recorded = result.stdout + result.stderr + self.evidence_contents(evidence)
+                self.assertNotIn(output, recorded)
+                self.assertNotIn("original status failure", recorded)
+                self.assertFalse((evidence / "pre-status.json").exists())
+                self.assertFalse(self.action.exists())
+
+    def test_evidence_mode_keeps_valid_status_even_when_capture_fails(self):
+        self.prepare_restart(STABLE_SNAPSHOT)
+        evidence = self.root / "evidence"
+        result = self.run_step(runner_args=("--evidence-dir", str(evidence)), fail_capture=True)
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual((evidence / "pre-status.json").read_text(), self.snapshot.read_text() + "\n")
+        self.assertNotIn("original status failure", result.stdout + result.stderr)
+        self.assertFalse(self.action.exists())
+
+    def test_action_timeout_evidence_records_exit_without_command_or_output(self):
+        self.prepare_restart(STABLE_SNAPSHOT)
+        evidence = self.root / "evidence"
+        secret = "do-not-record-timeout-command"
+        result = self.run_step(
+            runner_args=("--evidence-dir", str(evidence), "--timeout", "0.1"),
+            action_script=f"import time; print('{secret}', flush=True); time.sleep(1)",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("action failed: timed out", result.stderr)
+        self.assertNotIn(secret, result.stdout + result.stderr + self.evidence_contents(evidence))
+        events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(event.get("event") == "action-exit" and event["timed_out"]
+                            for event in events))
+
+    def test_successful_but_malformed_status_is_not_written_as_evidence(self):
+        self.snapshot.write_text("malformed-secret")
+        evidence = self.root / "evidence"
+        result = self.run_step(runner_args=("--evidence-dir", str(evidence)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("malformed-secret", result.stdout + result.stderr + self.evidence_contents(evidence))
+        self.assertFalse((evidence / "pre-status.json").exists())
         self.assertFalse(self.action.exists())
 
 

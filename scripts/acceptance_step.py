@@ -1,59 +1,274 @@
 """One explicit public-status capture, settled checkpoint assertion, then action."""
 import argparse
+from copy import deepcopy
+from datetime import datetime, timezone
 import difflib
 import json
+import math
+import os
 from pathlib import Path
 import subprocess
+import signal
 import sys
 
 
-def main():
+def positive_timeout(value):
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number")
+    return timeout
+
+
+def stable_snapshot(snapshot):
+    """Keep every durable field, sorting only collections with public stable IDs."""
+    stable = deepcopy(snapshot)
+    stable.pop("notice", None)
+    for account in stable["accounts"]:
+        for listing in account["listings"]:
+            listing.pop("last_success", None)
+            listing["entries"].sort(key=lambda entry: entry["id"])
+        account["listings"].sort(key=lambda listing: listing["folder_id"])
+    stable["accounts"].sort(key=lambda account: account["identity"]["id"])
+    return stable
+
+
+def assert_settled(snapshot):
+    if snapshot["authorizing"] or any(
+        listing["state"] == "Loading"
+        for account in snapshot["accounts"] for listing in account["listings"]
+    ):
+        raise AssertionError("snapshot is not settled (authorization/discovery still loading)")
+
+
+def assert_snapshot(expected, snapshot, *, stable=False):
+    assert_settled(snapshot)
+    if stable:
+        expected, snapshot = stable_snapshot(expected), stable_snapshot(snapshot)
+    if snapshot != expected:
+        difference = "".join(difflib.unified_diff(
+            (json.dumps(expected, indent=2, sort_keys=True) + "\n").splitlines(keepends=True),
+            (json.dumps(snapshot, indent=2, sort_keys=True) + "\n").splitlines(keepends=True),
+            fromfile="expected checkpoint", tofile="captured status",
+        ))
+        raise AssertionError(f"checkpoint comparison failed:\n{difference}")
+
+
+def public_snapshot(raw):
+    """Reject arbitrary JSON before preserving raw public-status evidence."""
+    snapshot = json.loads(raw)
+
+    def fields(value, required, optional=()):
+        if not isinstance(value, dict) or not set(required) <= value.keys() or set(value) - set(required) - set(optional):
+            raise ValueError("invalid public status shape")
+
+    def text(value, nullable=False):
+        if not isinstance(value, str) and not (nullable and value is None):
+            raise ValueError("invalid public status text")
+
+    def boolean(value):
+        if type(value) is not bool:
+            raise ValueError("invalid public status flag")
+
+    def sequence(value):
+        if not isinstance(value, list):
+            raise ValueError("invalid public status collection")
+        return value
+
+    fields(snapshot, ("accounts", "authorizing", "notice"))
+    boolean(snapshot["authorizing"])
+    text(snapshot["notice"], nullable=True)
+    for account in sequence(snapshot["accounts"]):
+        fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"))
+        fields(account["identity"], ("id", "email", "name", "root_id"))
+        for value in account["identity"].values():
+            text(value)
+        text(account["mount_path"])
+        if type(account["cache_bytes"]) is not int or account["cache_bytes"] < 0:
+            raise ValueError("invalid public status cache budget")
+        boolean(account["activated"])
+        boolean(account["needs_reconnect"])
+        for listing in sequence(account["listings"]):
+            fields(listing, ("folder_id", "entries", "state", "next_page", "last_success"),
+                   ("change_cursor", "incomplete", "replay_pending"))
+            text(listing["folder_id"])
+            text(listing["next_page"], nullable=True)
+            text(listing.get("change_cursor"), nullable=True)
+            for key in ("incomplete", "replay_pending"):
+                if key in listing:
+                    boolean(listing[key])
+            if listing["last_success"] is not None and (
+                type(listing["last_success"]) is not int or listing["last_success"] < 0
+            ):
+                raise ValueError("invalid public status timestamp")
+            state = listing["state"]
+            if isinstance(state, dict):
+                fields(state, ("Failed",))
+                text(state["Failed"])
+            elif state not in ("NotStarted", "Loading", "Partial", "Complete"):
+                raise ValueError("invalid public status discovery state")
+            for entry in sequence(listing["entries"]):
+                fields(entry, ("id", "name", "mime_type", "parents", "modified_time", "size"))
+                for key in ("id", "name", "mime_type"):
+                    text(entry[key])
+                for parent in sequence(entry["parents"]):
+                    text(parent)
+                text(entry["modified_time"], nullable=True)
+                text(entry["size"], nullable=True)
+    return snapshot
+
+
+class Evidence:
+    """An exclusive private stage directory; captures are never overwritten."""
+
+    def __init__(self, path, name):
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
+        self.path, self.name = path, name
+        self.write("events.jsonl", b"")
+
+    def write(self, filename, raw):
+        fd = os.open(self.path / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(raw)
+
+    def event(self, stage, event, **metadata):
+        record = {"timestamp": datetime.now(timezone.utc).isoformat(),
+                  "name": self.name, "stage": stage, "event": event, **metadata}
+        with (self.path / "events.jsonl").open("a") as output:
+            output.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def run_action(action, timeout, evidence):
+    # A shell action may spawn children: a timed-out stage must not keep acting.
+    process = subprocess.Popen(action, start_new_session=True,
+                               stdout=subprocess.DEVNULL if evidence else None,
+                               stderr=subprocess.DEVNULL if evidence else None)
+    try:
+        code = process.wait(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, "action")
+
+
+def main(argv=None, action_callback=None):
+    """Run one gate; trusted callback(timeout_seconds) owns its deadline and terminal."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, help="Meaningful acceptance stage name")
     parser.add_argument("--syncjetty", default="syncjetty", help="Existing syncjetty binary")
     parser.add_argument("--checkpoint", required=True, type=Path, help="Reviewed expected status JSON")
+    parser.add_argument("--timeout", type=positive_timeout, default=15.0,
+                        help="Maximum seconds for each status capture and action (default: 15)")
+    parser.add_argument("--stable", action="store_true",
+                        help="Ignore notice/listing last_success and compare collections by stable ID")
+    parser.add_argument("--restart-check", action="store_true",
+                        help="Compare immediate post-action status with pre-action durable state")
+    parser.add_argument("--evidence-dir", type=Path,
+                        help="Create a new private stage evidence directory (must not already exist)")
     parser.add_argument("action", nargs=argparse.REMAINDER, help="After --: explicit next TUI/control command")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     action = args.action[1:] if args.action[:1] == ["--"] else args.action
-    if not action:
+    if not action and action_callback is None:
         parser.error("an explicit next action command is required after --")
 
-    stage = "capture"
+    evidence = None
+    stage = "evidence" if args.evidence_dir else "capture"
+
+    def announce(value):
+        nonlocal stage
+        stage = value
+        print(f"{args.name}: {stage}", file=sys.stderr, flush=True)
+        if evidence:
+            evidence.event(stage, "start")
+
+    def capture(filename):
+        if not evidence:
+            captured = subprocess.run(
+                [args.syncjetty, "status"], stdout=subprocess.PIPE, text=True,
+                check=True, timeout=args.timeout,
+            )
+            return captured.stdout
+        try:
+            captured = subprocess.run(
+                [args.syncjetty, "status"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=False, timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired as error:
+            evidence.event(stage, "capture-exit", returncode=None, timed_out=True)
+            if error.stdout:
+                try:
+                    public_snapshot(error.stdout)
+                except (ValueError, TypeError, KeyError):
+                    evidence.event(stage, "parse-error")
+                else:
+                    evidence.write(filename, error.stdout)
+            raise
+        evidence.event(stage, "capture-exit", returncode=captured.returncode)
+        try:
+            snapshot = public_snapshot(captured.stdout)
+        except (ValueError, TypeError, KeyError):
+            evidence.event(stage, "parse-error")
+            if captured.returncode:
+                raise subprocess.CalledProcessError(captured.returncode, "status") from None
+            raise ValueError("invalid public status") from None
+        evidence.write(filename, captured.stdout)
+        if captured.returncode:
+            raise subprocess.CalledProcessError(captured.returncode, "status")
+        return snapshot
+
     try:
-        print(f"{args.name}: {stage}", file=sys.stderr, flush=True)
-        captured = subprocess.run(
-            [args.syncjetty, "status"], stdout=subprocess.PIPE, text=True, check=True,
-        )
-
-        stage = "assert"
-        print(f"{args.name}: {stage}", file=sys.stderr, flush=True)
-        snapshot = json.loads(captured.stdout)
-        expected = json.loads(args.checkpoint.read_text())
-        if snapshot["authorizing"] or any(
-            listing["state"] == "Loading"
-            for account in snapshot["accounts"] for listing in account["listings"]
-        ):
-            raise AssertionError("snapshot is not settled (authorization/discovery still loading)")
-        if snapshot != expected:
-            difference = "".join(difflib.unified_diff(
-                (json.dumps(expected, indent=2, sort_keys=True) + "\n").splitlines(keepends=True),
-                (json.dumps(snapshot, indent=2, sort_keys=True) + "\n").splitlines(keepends=True),
-                fromfile="expected checkpoint", tofile="captured status",
-            ))
-            raise AssertionError(f"checkpoint comparison failed:\n{difference}")
-
-        stage = "action"
-        print(f"{args.name}: {stage}", file=sys.stderr, flush=True)
-        subprocess.run(action, check=True)
-    except subprocess.CalledProcessError as error:
-        # stderr is inherited. Preserve captured status stdout too, even on failure.
-        if error.stdout:
-            print(error.stdout, end="", flush=True)
-        print(f"{args.name}: {stage} failed: {error}", file=sys.stderr, flush=True)
-        return error.returncode if error.returncode > 0 else 128 - error.returncode
-    except (AssertionError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"{args.name}: {stage} failed: {error}", file=sys.stderr, flush=True)
-        return 1
+        if args.evidence_dir:
+            evidence = Evidence(args.evidence_dir, args.name)
+        announce("capture")
+        snapshot = capture("pre-status.json")
+        announce("assert")
+        if not evidence:
+            snapshot = json.loads(snapshot)
+        expected = (public_snapshot(args.checkpoint.read_bytes()) if evidence
+                    else json.loads(args.checkpoint.read_text()))
+        assert_snapshot(expected, snapshot, stable=args.stable)
+        announce("action")
+        if action_callback is not None:
+            action_callback(args.timeout)
+        else:
+            run_action(action, args.timeout, evidence)
+        if evidence:
+            evidence.event(stage, "action-exit", returncode=0)
+        if args.restart_check:
+            announce("restart-capture")
+            after = capture("post-status.json")
+            announce("restart-assert")
+            assert_snapshot(snapshot, json.loads(after) if not evidence else after, stable=True)
+        if evidence:
+            evidence.event(stage, "complete")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, AssertionError,
+            OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        code = 1
+        if isinstance(error, subprocess.CalledProcessError):
+            code = error.returncode if error.returncode > 0 else 128 - error.returncode
+            message = f"subprocess exited {error.returncode}"
+            if not args.evidence_dir and error.stdout:
+                print(error.stdout, end="", flush=True)
+        elif isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+            message = f"timed out after {args.timeout:g} seconds"
+        else:
+            message = type(error).__name__ if args.evidence_dir else str(error)
+        if evidence:
+            event = "comparison-failure" if isinstance(error, AssertionError) else "failure"
+            if isinstance(error, AssertionError) and stage in ("assert", "restart-assert"):
+                evidence.write("comparison-failure.txt", str(error).encode("utf-8"))
+            evidence.event(stage, event, error_type=type(error).__name__, returncode=code)
+            if stage == "action":
+                evidence.event(stage, "action-exit", returncode=code,
+                               timed_out=isinstance(error, (subprocess.TimeoutExpired, TimeoutError)))
+        print(f"{args.name}: {stage} failed: {message}", file=sys.stderr, flush=True)
+        return code
     return 0
 
 

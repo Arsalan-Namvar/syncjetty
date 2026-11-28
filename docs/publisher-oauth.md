@@ -52,3 +52,64 @@ Use only an explicitly authorized dedicated test account/storage. Do not borrow 
 - Repeat after network interruption and interrupted enumeration. An error/incomplete state is not a successfully empty account. Do not infer deletion from absence.
 
 A controlled adapter/PTY test does not prove Google sign-in, Secret Service behavior on the user's desktop, production verification, or Wayland/X11 browser integration. Record these checks separately; do not mark them passed without running them.
+
+### Fail-fast capture/assert/action runner
+
+Use `python3 scripts/acceptance_step.py` for each next action in an already
+authorized acceptance session. The runner does not launch a session, authorize an
+account, or create remote fixtures. It captures the existing public `syncjetty
+status` JSON, rejects authorization/discovery still in progress, compares the
+entire snapshot to a reviewed checkpoint, and **only then** executes the explicit
+next command. A named capture, assertion, or action failure exits nonzero;
+subprocess stderr and failed-capture stdout are preserved. A checkpoint mismatch
+prints the expected/current JSON diff. `Partial` and `Failed` are settled states,
+not successful discovery: the checkpoint must explicitly expect the intended
+condition. There is no polling, retry, ignored-field comparison, or automatic
+checkpoint update. Investigate differences before continuing.
+
+For example, with the actual TUI already running in a dedicated, explicitly
+selected tmux pane, the following **Bash** sequence gates `n` on exact retained
+state. Set `SYNCJETTY_BINARY` to the existing binary, `ACCEPTANCE_PANE` to that
+test TUI's pane ID, and `CHECKPOINT` to a previously captured and independently
+reviewed status JSON file. Do not target an unrelated terminal. To establish a
+checkpoint, use `"$SYNCJETTY_BINARY" status > "$CHECKPOINT"` only at an intentional
+settled checkpoint and review it before running the next action; never replace a
+checkpoint merely to bypass a failed comparison.
+
+```bash
+set -euo pipefail
+: "${SYNCJETTY_BINARY:?Select the existing test binary}"
+: "${ACCEPTANCE_PANE:?Select the authorized test TUI pane}"
+: "${CHECKPOINT:?Select the reviewed settled checkpoint JSON}"
+python3 scripts/acceptance_step.py \
+  --name 'retained pagination checkpoint before n' \
+  --syncjetty "$SYNCJETTY_BINARY" --checkpoint "$CHECKPOINT" \
+  -- tmux send-keys -t "$ACCEPTANCE_PANE" n
+```
+
+Keep capture, assertion, and action inside the runner; do not append an ungated
+keystroke after a separate Python assertion. For multiple steps, use the same
+fail-fast Bash handling and one named runner invocation per checkpoint/action.
+The command after `--` is executed directly, not through a shell; if an action
+itself needs Bash, it must also use `bash -euo pipefail`. A successful final shell
+command alone is not evidence that earlier stages passed. Concurrent controllers
+can invalidate a captured state; keep the acceptance TUI/session under one
+controller while asserting and acting.
+
+Exact focused verification command (from the repository root):
+
+```bash
+set -euo pipefail
+cargo test --locked --test acceptance_runner -- --nocapture
+```
+
+This runs deterministic Python standard-library regressions for a changed
+pagination token blocking a later `n`, a successful ordered sequence, unsettled
+discovery rejection, and injected capture/action subprocess failures. It also
+uses an isolated real daemon/public status control and the actual TUI in a PTY:
+a failed checkpoint cannot send `q`; a matching checkpoint closes the TUI while
+the daemon remains usable. No Google consent, credentials, user keyring, real
+desktop, or live action is needed. This tooling does not prove live authorization
+or discovery. All dedicated-account permission gates above and the
+`drive.metadata.readonly` scope remain unchanged; it grants no permission for
+remote fixture writes/deletes or additional authorization.

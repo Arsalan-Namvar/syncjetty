@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, Page, ProviderError};
+use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, NameMetadata, Page, ProviderError};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -29,7 +29,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_URL: &str = "https://www.googleapis.com/drive/v3";
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -322,6 +322,26 @@ impl Drive for Google {
             next_page: listing.next_page_token,
             new_start: listing.new_start_page_token,
         })
+    }
+
+    async fn name_metadata(&self, credentials: &Credentials, id: &str) -> Result<NameMetadata, ProviderError> {
+        if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
+        let response = check_drive_response(self.client.get(format!("{DRIVE_URL}/files/{id}"))
+            .bearer_auth(&credentials.access_token).query(&[("fields", "id,name,mimeType,parents,modifiedTime,size,version,trashed,capabilities(canRename,canDownload)")])
+            .send().await.map_err(|_| ProviderError::Unavailable)?).await?;
+        parse_name_metadata(response, id).await
+    }
+    async fn rename(&self, credentials: &Credentials, expected: &NameMetadata, name: &str) -> Result<Entry, ProviderError> {
+        let revision = expected.revision.as_deref().ok_or_else(|| ProviderError::Configuration("Google omitted a conditional rename revision; inspection remains available, no rename attempted".into()))?;
+        let current = self.name_metadata(credentials, &expected.entry.id).await?;
+        if current.entry != expected.entry || current.revision != expected.revision || !current.can_rename { return Err(ProviderError::Configuration("Remote item changed or rename permission was removed; refresh before retrying".into())); }
+        let response = self.client.patch(format!("{DRIVE_URL}/files/{}", expected.entry.id))
+            .bearer_auth(&credentials.access_token).header(reqwest::header::IF_MATCH, revision)
+            .query(&[("fields", "id,name,mimeType,parents,modifiedTime,size,version,trashed")])
+            .json(&serde_json::json!({"name":name})).send().await.map_err(|_| ProviderError::Unavailable)?;
+        let file: DriveFile = metadata_json(response).await?;
+        if file.id != expected.entry.id || file.trashed { return Err(ProviderError::InvalidResponse); }
+        Ok(file.into_entry())
     }
 
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
@@ -850,4 +870,38 @@ fn secret_tool(args: &[&str], secret: Option<&str>) -> anyhow::Result<Zeroizing<
             "Could not send credentials securely to the desktop keyring; unlock it and retry");
     }
     Ok(output)
+}
+
+async fn parse_name_metadata(response: Response, id: &str) -> Result<NameMetadata, ProviderError> {
+    let revision = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).filter(|value| !value.is_empty()).map(str::to_owned);
+    let value: serde_json::Value = metadata_json(response).await?;
+    let can_rename = value["capabilities"]["canRename"].as_bool().unwrap_or(false);
+    let can_download = value["capabilities"]["canDownload"].as_bool().unwrap_or(false);
+    let file: DriveFile = serde_json::from_value(value).map_err(|_| ProviderError::InvalidResponse)?;
+    if file.id != id || file.trashed { return Err(ProviderError::InvalidResponse); }
+    Ok(NameMetadata { entry: file.into_entry(), can_rename, can_download, revision })
+}
+
+#[cfg(test)]
+mod name_metadata_tests {
+    use super::*;
+    #[tokio::test]
+    async fn transport_without_etag_preserves_inspection_permissions_but_blocks_rename() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096]; stream.read(&mut request).await.unwrap();
+            let body = r#"{"id":"held","name":"same","mimeType":"text/plain","parents":["root"],"capabilities":{"canRename":true,"canDownload":true}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let response = Client::new().get(format!("http://{address}/drive/v3/files/held")).send().await.unwrap();
+        let metadata = parse_name_metadata(response, "held").await.unwrap();
+        server.await.unwrap();
+        assert!(metadata.can_download && metadata.can_rename && metadata.revision.is_none());
+        let credentials = Credentials { access_token: String::new(), refresh_token: String::new() };
+        let error = Google::new().unwrap().rename(&credentials, &metadata, "changed").await.unwrap_err();
+        assert!(error.to_string().contains("inspection remains available"));
+    }
 }

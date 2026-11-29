@@ -187,6 +187,9 @@ pub enum Command {
     Mount { account_id: String },
     Unmount { account_id: String },
     Open { account_id: String, entry_id: String },
+    RenameRemote { account_id: String, entry_id: String, name: String },
+    InspectName { account_id: String, entry_id: String, destination: PathBuf },
+    ReviewName { account_id: String, entry_id: String },
     Snapshot,
 }
 
@@ -211,6 +214,14 @@ impl std::fmt::Display for ProviderError {
 }
 impl std::error::Error for ProviderError {}
 
+#[derive(Clone, Debug)]
+pub struct NameMetadata {
+    pub entry: Entry,
+    pub can_rename: bool,
+    pub can_download: bool,
+    pub revision: Option<String>,
+}
+
 /// External Google adapter. Content is published by the caller only after download succeeds.
 #[async_trait]
 pub trait Drive: Send + Sync {
@@ -219,6 +230,12 @@ pub trait Drive: Send + Sync {
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError>;
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError>;
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError>;
+    async fn name_metadata(&self, _: &Credentials, _: &str) -> Result<NameMetadata, ProviderError> {
+        Err(ProviderError::Configuration("Remote name permissions are unavailable for this provider".into()))
+    }
+    async fn rename(&self, _: &Credentials, _: &NameMetadata, _: &str) -> Result<Entry, ProviderError> {
+        Err(ProviderError::Configuration("Remote renaming is unavailable for this provider".into()))
+    }
     /// Writes verified, complete contents to a new private partial path. On error,
     /// the caller must discard any partial file; it must never publish its contents.
     async fn download(&self, _credentials: &Credentials, _entry: &Entry, _destination: &std::path::Path) -> Result<(), ProviderError> {

@@ -105,6 +105,18 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         match command {
             Command::Snapshot => {},
+            Command::ReviewName { account_id, entry_id } => {
+                drop(state); self.resolve_name_owned(account_id, entry_id, None, None).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::RenameRemote { account_id, entry_id, name } => {
+                drop(state); self.resolve_name_owned(account_id, entry_id, Some(name), None).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::InspectName { account_id, entry_id, destination } => {
+                drop(state); self.resolve_name_owned(account_id, entry_id, None, Some(destination)).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::Mount { account_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
                 let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -217,6 +229,132 @@ impl Engine {
             },
         }
         Ok(state.snapshot.clone())
+    }
+
+    async fn resolve_name_owned(&self, account: String, entry: String, name: Option<String>, destination: Option<PathBuf>) -> Result<()> {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let result = engine.resolve_name_checked(&account, &entry, name.as_deref(), destination.as_deref()).await;
+            if let Err(error) = &result {
+                let mut state = engine.0.state.lock().await;
+                state.snapshot.notice = Some(format!("Name resolution failed: {error:#}")); state.persist()?;
+            }
+            result
+        }).await?
+    }
+
+    async fn resolve_name_checked(&self, account_id: &str, entry_id: &str, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
+        let result = self.resolve_name(account_id, entry_id, name, destination).await;
+        if result.as_ref().err().and_then(|e| e.downcast_ref::<ProviderError>()).is_some_and(|e| matches!(e, ProviderError::Unauthorized)) {
+            let mut state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) { account.needs_reconnect = true; }
+            state.persist()?;
+        }
+        result
+    }
+
+    async fn resolve_name(&self, account_id: &str, entry_id: &str, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
+        let _publication = self.0.publication.lock().await;
+        let (expected, parent) = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
+            anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before resolving names");
+            let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Entry not discovered in this account")?;
+            anyhow::ensure!(listing.state == Discovery::Complete, "Refresh complete sibling discovery before resolving names");
+            let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
+            if let Some(name) = name {
+                anyhow::ensure!(!name.is_empty() && name != "." && name != ".." && name.len() <= 255 && !name.contains(['/', '\0']), "Choose a Linux-representable name");
+                anyhow::ensure!(!listing.entries.iter().any(|e| e.id != entry_id && e.name == name), "Sibling name already exists; no overwrite is permitted");
+            }
+            (entry.clone(), listing.folder_id.clone())
+        };
+        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned();
+        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
+        let credentials = self.0.dependencies.drive.refresh(&credentials).await?;
+        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned(); let saved = credentials.clone();
+        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
+        drop(_publication);
+        let metadata = self.0.dependencies.drive.name_metadata(&credentials, entry_id).await?;
+        anyhow::ensure!(metadata.entry == expected, "Remote identity or metadata changed; refresh before resolving names");
+        if let Some(name) = name {
+            anyhow::ensure!(metadata.can_rename, "Remote owner does not permit renaming; inspection download remains available when permitted");
+            let mut page = None;
+            loop {
+                let siblings = self.0.dependencies.drive.list(&credentials, &parent, page.as_deref()).await?;
+                anyhow::ensure!(!siblings.incomplete && !siblings.entries.iter().any(|e| e.id != entry_id && e.name == name), "Remote sibling collision or incomplete discovery; refresh before rename");
+                page = siblings.next_page; if page.is_none() { break; }
+            }
+            let changed = self.0.dependencies.drive.rename(&credentials, &metadata, name).await?;
+            anyhow::ensure!(changed.id == expected.id && changed.name == name && changed.parents == expected.parents && changed.mime_type == expected.mime_type, "Rename result changed identity; refresh metadata");
+            {
+                let mut state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Account unavailable")?;
+                let listing = account.listings.iter_mut().find(|l| l.folder_id == parent).context("Listing unavailable")?;
+                listing.namespace_verified = false; listing.verified_names.clear(); listing.state = Discovery::Loading;
+                listing.change_cursor = None; listing.replay_pending = false; listing.next_page = None; state.persist()?;
+            }
+            let mut page = None;
+            loop {
+                if let Err(error) = self.discover(account_id, &parent, page.as_deref()).await {
+                    let mut state = self.0.state.lock().await;
+                    if let Some(account) = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id) {
+                        if matches!(error, ProviderError::Unauthorized) { account.needs_reconnect = true; }
+                        if let Some(listing) = account.listings.iter_mut().find(|listing| listing.folder_id == parent) { listing.state = Discovery::Failed(error.to_string()); }
+                    }
+                    state.persist()?; return Err(error.into());
+                }
+                let state = self.0.state.lock().await;
+                let listing = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).unwrap().listings.iter().find(|l| l.folder_id == parent).unwrap();
+                if listing.state == Discovery::Complete { break; }
+                anyhow::ensure!(listing.next_page.is_some() || listing.replay_pending, "Rename completed but discovery incomplete; holds retained");
+                page = listing.next_page.clone();
+            }
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some("Remote rename completed; sibling names revalidated".into()); state.persist()?;
+        } else if let Some(destination) = destination {
+            anyhow::ensure!(metadata.can_download && !expected.is_folder(), "Google does not permit an inspection download for this item");
+            use std::os::unix::io::AsRawFd;
+            use std::ffi::CString;
+            let parent = destination.parent().context("Inspection destination needs a parent directory")?;
+            anyhow::ensure!(parent.is_absolute(), "Inspection destination must be absolute");
+            use std::os::unix::io::FromRawFd;
+            let mut directory = fs::File::open("/")?;
+            for component in parent.components() {
+                match component {
+                    Component::RootDir => {},
+                    Component::Normal(value) => {
+                        let value = CString::new(value.as_encoded_bytes())?;
+                        let fd = unsafe { libc::openat(directory.as_raw_fd(), value.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+                        if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+                        directory = unsafe { fs::File::from_raw_fd(fd) };
+                    },
+                    _ => bail!("Invalid inspection directory"),
+                }
+            }
+            let filename = CString::new(destination.file_name().context("Missing inspection filename")?.as_encoded_bytes())?;
+            let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            let partial = pinned.join(format!(".syncjetty-inspection-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+            let result = async {
+                self.0.dependencies.drive.download(&credentials, &expected, &partial).await?;
+                let output = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
+                anyhow::ensure!(output.metadata()?.is_file() && output.metadata()?.len() == expected.size.as_deref().context("Missing inspection size")?.parse::<u64>()?, "Incomplete inspection download");
+                output.sync_all()?;
+                let source = CString::new(partial.as_os_str().as_encoded_bytes())?;
+                let result = unsafe { libc::linkat(libc::AT_FDCWD, source.as_ptr(), directory.as_raw_fd(), filename.as_ptr(), 0) };
+                if result != 0 { return Err(std::io::Error::last_os_error().into()); }
+                directory.sync_all()?;
+                Ok::<_, anyhow::Error>(())
+            }.await;
+            let _ = fs::remove_file(&partial);
+            result?;
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some("Inspection copy saved durably without overwriting existing files".into()); state.persist()?;
+        } else {
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some(format!("Name permissions | remote ID: {} | Rename: {} | Inspection: {}", entry_id, if metadata.can_rename { "permitted" } else { "denied by owner" }, if metadata.can_download && !expected.is_folder() { "permitted" } else { "denied by owner or unsupported type" }));
+            state.persist()?;
+        }
+        Ok(())
     }
 
     async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>) {

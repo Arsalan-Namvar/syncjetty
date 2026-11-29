@@ -1,0 +1,179 @@
+mod support;
+use async_trait::async_trait;
+use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}};
+use syncjetty::*;
+use tokio_util::sync::CancellationToken;
+
+const CONTENT: &[u8] = b"cloud bytes\0\xff\nexactly intact";
+#[derive(Default)]
+struct Vault {
+    values: Mutex<HashMap<String, Credentials>>,
+    delay: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: (Mutex<bool>, std::sync::Condvar),
+}
+impl CredentialStore for Vault {
+    fn load(&self, id: &str) -> anyhow::Result<Credentials> { self.values.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("locked")) }
+    fn save(&self, id: &str, value: &Credentials) -> anyhow::Result<()> {
+        if self.delay.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            let mut released = self.release.0.lock().unwrap();
+            while !*released { released = self.release.1.wait(released).unwrap(); }
+        }
+        self.values.lock().unwrap().insert(id.into(), value.clone()); Ok(())
+    }
+}
+#[derive(Default)]
+struct DriveFixture { transfers: AtomicUsize, interrupted: std::sync::atomic::AtomicBool, offline: std::sync::atomic::AtomicBool, authorizations: AtomicUsize }
+#[async_trait]
+impl Drive for DriveFixture {
+    async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+        let revision = self.authorizations.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok((Identity { id: "account".into(), email: "reader@example.test".into(), name: "Reader".into(), root_id: "root".into() }, Credentials { access_token: "account".into(), refresh_token: revision.to_string() }))
+    }
+    async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> {
+        if value.refresh_token != self.authorizations.load(Ordering::SeqCst).to_string() { return Err(ProviderError::Unauthorized); }
+        Ok(value.clone())
+    }
+    async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
+    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("complete".into()) }) }
+    async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
+        if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
+        let names = if folder == "folder" { vec![("nested", "nested.bin")] } else if page.is_none() { vec![("folder", "Folder"), ("first", "duplicate"), ("bad", "../unsafe"), ("file", "exact.bin")] } else { vec![("second", "duplicate"), ("denied", "denied.bin"), ("broken", "broken.bin")] };
+        Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()) }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
+    }
+    async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
+        assert_eq!(credentials.access_token, "account");
+        self.transfers.fetch_add(1, Ordering::SeqCst);
+        if entry.id == "denied" { return Err(ProviderError::Configuration("Permission denied; owner disabled downloading".into())); }
+        if entry.id == "broken" && !self.interrupted.swap(true, Ordering::SeqCst) {
+            tokio::fs::write(destination, b"partial").await.unwrap();
+            return Err(ProviderError::Unavailable);
+        }
+        tokio::fs::write(destination, CONTENT).await.unwrap(); Ok(())
+    }
+}
+async fn mount_ready(engine: &Engine) -> Snapshot {
+    for _ in 0..200 {
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        match &snapshot.accounts[0].mount {
+            MountState::Mounted => return snapshot,
+            MountState::Failed(error) => panic!("Real FUSE mount failed: {error}"),
+            _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    }
+    panic!("mount did not finish")
+}
+async fn read(path: std::path::PathBuf) -> std::io::Result<Vec<u8>> { tokio::task::spawn_blocking(move || std::fs::read(path)).await.unwrap() }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across_restart() {
+    if std::env::var_os("SYNCJETTY_SKIP_FUSE").is_some() { eprintln!("SKIPPED real FUSE acceptance by explicit SYNCJETTY_SKIP_FUSE"); return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("drive");
+    let drive = Arc::new(DriveFixture::default());
+    let credentials = Arc::new(Vault::default());
+    let open = || Engine::open(&database, Dependencies { drive: drive.clone(), credentials: credentials.clone() }).unwrap();
+    let engine = open();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap(); support::settled(&engine).await;
+    engine.command(Command::Activate { account_id: "account".into(), mount_path: mount.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    mount_ready(&engine).await;
+    let listed = tokio::task::spawn_blocking({ let mount = mount.clone(); move || std::fs::read_dir(mount).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>() }).await.unwrap();
+    assert!(listed.contains(&"exact.bin".into()) && listed.contains(&"Folder".into()));
+    assert!(!listed.contains(&"duplicate".into()) && !listed.contains(&"../unsafe".into()));
+    assert_eq!(drive.transfers.load(Ordering::SeqCst), 0, "listing must not download contents");
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    let listing = &snapshot.accounts[0].listings[0];
+    assert!(listing.entries.iter().filter(|e| e.name == "duplicate").all(|entry| listing.hold_reason(entry).is_some()));
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+    assert_eq!(drive.transfers.load(Ordering::SeqCst), 1);
+    engine.command(Command::Browse { account_id: "account".into(), folder_id: "folder".into(), more: false }).await.unwrap();
+    support::settled(&engine).await;
+    credentials.delay.store(true, Ordering::SeqCst);
+    let pending_read = tokio::spawn(read(mount.join("Folder/nested.bin")));
+    tokio::time::timeout(std::time::Duration::from_secs(2), credentials.entered.notified()).await.unwrap();
+    let cached_read = tokio::time::timeout(std::time::Duration::from_millis(500), read(mount.join("exact.bin"))).await;
+    let mut reconnect = Box::pin(engine.command(Command::Connect { reconnect: Some("account".into()) }));
+    let premature_ack = tokio::time::timeout(std::time::Duration::from_millis(50), &mut reconnect).await;
+    *credentials.release.0.lock().unwrap() = true;
+    credentials.release.1.notify_all();
+    assert_eq!(cached_read.unwrap().unwrap(), CONTENT, "cached open must not wait for another file's credential save/download");
+    assert!(premature_ack.is_err(), "Reconnect must not acknowledge while old credentials can still overwrite it");
+    reconnect.await.unwrap();
+    support::settled(&engine).await;
+    assert_eq!(pending_read.await.unwrap().unwrap(), CONTENT);
+    assert_eq!(read(mount.join("Folder/nested.bin")).await.unwrap(), CONTENT);
+    assert!(read(mount.join("denied.bin")).await.is_err());
+    assert!(read(mount.join("broken.bin")).await.is_err());
+    let failed = engine.command(Command::Snapshot).await.unwrap();
+    assert!(failed.accounts[0].downloads.iter().any(|d| d.entry_id == "broken" && matches!(d.state, ContentState::Failed(_))));
+    let writes = tokio::task::spawn_blocking({ let mount = mount.clone(); move || {
+        assert_eq!(std::fs::write(mount.join("exact.bin"), b"overwrite").unwrap_err().raw_os_error(), Some(libc::EROFS));
+        assert!(std::os::unix::fs::symlink("/etc/passwd", mount.join("link")).is_err());
+    }}).await; writes.unwrap();
+    assert!(engine.shutdown().await); drop(engine);
+    let restarted = open();
+    let retained = restarted.command(Command::Snapshot).await.unwrap();
+    assert!(retained.accounts[0].downloads.iter().any(|d| d.entry_id == "broken" && matches!(d.state, ContentState::Failed(_))));
+    restarted.resume_mounts().await.unwrap(); mount_ready(&restarted).await;
+    let before = drive.transfers.load(Ordering::SeqCst);
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+    assert_eq!(drive.transfers.load(Ordering::SeqCst), before);
+    drive.offline.store(true, Ordering::SeqCst);
+    restarted.command(Command::Browse { account_id: "account".into(), folder_id: "root".into(), more: false }).await.unwrap();
+    let failed_refresh = support::settled(&restarted).await;
+    assert!(matches!(failed_refresh.accounts[0].listings[0].state, Discovery::Failed(_)));
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+    assert_eq!(drive.transfers.load(Ordering::SeqCst), before);
+    drive.offline.store(false, Ordering::SeqCst);
+    assert_eq!(read(mount.join("broken.bin")).await.unwrap(), CONTENT);
+    assert!(restarted.shutdown().await);
+    assert!(std::fs::read_dir(mount).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn replaced_approved_mount_directory_is_rejected_without_hiding_local_contents() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&temp.path().join("state.sqlite"), Dependencies { drive: Arc::new(DriveFixture::default()), credentials: Arc::new(Vault::default()) }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap(); support::settled(&engine).await;
+    let mount = temp.path().join("drive");
+    std::fs::create_dir(&mount).unwrap(); std::fs::write(mount.join("keep"), b"user bytes").unwrap();
+    assert!(engine.command(Command::Activate { account_id: "account".into(), mount_path: mount.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.is_err());
+    assert_eq!(std::fs::read(mount.join("keep")).unwrap(), b"user bytes");
+    if std::env::var_os("SYNCJETTY_SKIP_FUSE").is_some() { return; }
+    let approved = temp.path().join("approved");
+    engine.command(Command::Activate { account_id: "account".into(), mount_path: approved.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    mount_ready(&engine).await;
+    engine.command(Command::Unmount { account_id: "account".into() }).await.unwrap();
+    for _ in 0..200 {
+        if engine.command(Command::Snapshot).await.unwrap().accounts[0].mount == MountState::Unmounted { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    std::fs::rename(&approved, temp.path().join("old-approved")).unwrap();
+    std::fs::create_dir(&approved).unwrap();
+    std::fs::write(approved.join("local"), b"preserve").unwrap();
+    engine.command(Command::Mount { account_id: "account".into() }).await.unwrap();
+    for _ in 0..200 {
+        if matches!(engine.command(Command::Snapshot).await.unwrap().accounts[0].mount, MountState::Failed(_)) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(matches!(engine.command(Command::Snapshot).await.unwrap().accounts[0].mount, MountState::Failed(_)));
+    assert_eq!(std::fs::read(approved.join("local")).unwrap(), b"preserve");
+    let replacement = temp.path().join("replacement");
+    engine.command(Command::Activate { account_id: "account".into(), mount_path: replacement.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    mount_ready(&engine).await;
+    assert_eq!(read(replacement.join("exact.bin")).await.unwrap(), CONTENT);
+    engine.command(Command::Unmount { account_id: "account".into() }).await.unwrap();
+    for _ in 0..200 {
+        if engine.command(Command::Snapshot).await.unwrap().accounts[0].mount == MountState::Unmounted { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    engine.command(Command::Mount { account_id: "account".into() }).await.unwrap();
+    // Shutdown must win even when the newly approved mount task is still queued.
+    assert!(engine.shutdown().await);
+    assert!(engine.command(Command::Mount { account_id: "account".into() }).await.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(std::fs::read_dir(replacement).unwrap().next().is_none());
+}

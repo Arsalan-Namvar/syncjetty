@@ -42,7 +42,7 @@ impl Drive for Provider {
             return Err(ProviderError::Unavailable);
         }
         Ok(Page {
-            entries: vec![Entry { id: if page.is_none() { "file-one" } else { "file-two" }.into(), name: if page.is_none() { "budget.txt" } else { "notes.txt" }.into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("12".into()) }],
+            entries: vec![Entry { id: if page.is_none() { "file-one" } else { "file-two" }.into(), name: if page.is_none() { "budget.txt" } else { "notes.txt" }.into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("12".into()), version: None }],
             next_page: if page.is_none() { Some("page-two".into()) } else { None },
             incomplete: page.is_none() && *self.incomplete.lock().unwrap(),
         })
@@ -77,6 +77,7 @@ async fn activation_and_paginated_metadata_survive_failed_discovery_and_restart(
     let failed = settle(&engine).await;
     assert!(matches!(failed.accounts[0].listings[0].state, Discovery::Failed(_)));
     assert_eq!(failed.accounts[0].listings[0].next_page.as_deref(), Some("page-two"));
+    assert!(engine.shutdown().await);
     drop(engine);
     let restarted = open();
     let retained = restarted.command(Command::Snapshot).await.unwrap();
@@ -91,8 +92,8 @@ async fn activation_and_paginated_metadata_survive_failed_discovery_and_restart(
     restarted.command(Command::Browse { account_id: "alice-id".into(), folder_id: "root-alice".into(), more: false }).await.unwrap();
     let uncertain_absence = settle(&restarted).await;
     assert_eq!(uncertain_absence.accounts[0].listings[0].entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["file-one", "file-two"]);
-    assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
     assert!(!serde_json::to_string(&complete).unwrap().contains("secret"));
+    assert!(restarted.shutdown().await);
 }
 
 #[tokio::test]
@@ -108,6 +109,7 @@ async fn incomplete_first_page_stays_partial_after_restart_and_final_page() {
     engine.command(Command::Activate { account_id: "alice-id".into(), mount_path: temp.path().join("drive"), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
     engine.command(Command::Browse { account_id: "alice-id".into(), folder_id: "root-alice".into(), more: false }).await.unwrap();
     assert!(settle(&engine).await.accounts[0].listings[0].incomplete);
+    assert!(engine.shutdown().await);
     drop(engine);
     let engine = open();
     engine.command(Command::Browse { account_id: "alice-id".into(), folder_id: "root-alice".into(), more: true }).await.unwrap();
@@ -119,6 +121,7 @@ async fn incomplete_first_page_stays_partial_after_restart_and_final_page() {
     settle(&engine).await;
     engine.command(Command::Browse { account_id: "alice-id".into(), folder_id: "root-alice".into(), more: true }).await.unwrap();
     assert_eq!(settle(&engine).await.accounts[0].listings[0].state, Discovery::Complete);
+    assert!(engine.shutdown().await);
 }
 
 struct MovingDrive {
@@ -142,8 +145,8 @@ impl Drive for MovingDrive {
     async fn changes(&self, _: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
         if self.fail_replay.load(std::sync::atomic::Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
         let changes = match cursor {
-            "before-enumeration" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "arrived-during-enumeration.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None }), removed: false }],
-            "replay-page-2" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "renamed-during-replay.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None }), removed: false }],
+            "before-enumeration" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "arrived-during-enumeration.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None }), removed: false }],
+            "replay-page-2" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "renamed-during-replay.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None }), removed: false }],
             _ => vec![],
         };
         Ok(ChangesPage { changes, next_page: (cursor == "before-enumeration").then(|| "replay-page-2".into()), new_start: (cursor != "before-enumeration").then(|| "caught-up".into()) })
@@ -163,12 +166,14 @@ async fn paginated_discovery_replays_intervening_changes_and_recovers_after_fail
     let browse = |more| Command::Browse { account_id: "moving".into(), folder_id: "root".into(), more };
     engine.command(browse(false)).await.unwrap();
     assert_eq!(settle(&engine).await.accounts[0].listings[0].state, Discovery::Partial);
+    assert!(engine.shutdown().await);
     drop(engine);
     let engine = open();
     engine.command(browse(true)).await.unwrap();
     let failed = settle(&engine).await;
     assert!(matches!(failed.accounts[0].listings[0].state, Discovery::Failed(_)), "Unreplayed concurrent changes must not be reported as a complete empty folder");
     assert!(failed.accounts[0].listings[0].replay_pending);
+    assert!(engine.shutdown().await);
     drop(engine);
     provider.fail_replay.store(false, std::sync::atomic::Ordering::SeqCst);
     let engine = open();
@@ -177,4 +182,5 @@ async fn paginated_discovery_replays_intervening_changes_and_recovers_after_fail
     assert_eq!(complete.accounts[0].listings[0].state, Discovery::Complete);
     assert_eq!(complete.accounts[0].listings[0].entries[0].name, "renamed-during-replay.txt");
     assert_eq!(complete.accounts[0].listings[0].change_cursor.as_deref(), Some("caught-up"));
+    assert!(engine.shutdown().await);
 }

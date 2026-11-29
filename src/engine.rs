@@ -1,15 +1,26 @@
 use crate::*;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
-use std::{fs, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, Component}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, fs, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, Component}, sync::{Weak, Mutex as StdMutex}, time::{SystemTime, UNIX_EPOCH}};
 use tokio::sync::Mutex;
+#[path = "stream.rs"]
+mod stream;
 
 #[derive(Clone)]
 pub struct Engine(Arc<Shared>);
+pub(crate) struct EngineRef(Weak<Shared>);
+impl EngineRef {
+    pub(crate) fn upgrade(&self) -> Option<Engine> { self.0.upgrade().map(Engine) }
+}
 struct Shared {
     state: Mutex<State>,
     publication: Mutex<()>,
     dependencies: Dependencies,
+    mounts: StdMutex<HashMap<String, fuser::BackgroundSession>>,
+    lifecycle: Mutex<()>,
+    content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+    stopping: std::sync::atomic::AtomicBool,
+    cache: PathBuf,
 }
 struct State {
     database: Connection,
@@ -62,14 +73,28 @@ impl Engine {
             }
         };
         snapshot.authorizing = false;
+        for account in &mut snapshot.accounts {
+            account.mount = MountState::Unmounted;
+            for download in &mut account.downloads {
+                if matches!(download.state, ContentState::Downloading) {
+                    download.state = ContentState::Failed("Download interrupted; open again to retry. No partial content is valid.".into());
+                }
+            }
+        }
         for listing in snapshot.accounts.iter_mut().flat_map(|a| &mut a.listings) {
+            listing.refresh_namespace();
             if listing.state == Discovery::Loading {
                 listing.state = Discovery::Failed("Discovery interrupted; retry. Last-known entries are retained.".into());
             }
         }
         let mut state = State { database, snapshot, authorization: CancellationToken::new(), generation: 0 };
         state.persist()?;
-        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies })))
+        let cache = path.with_extension("cache");
+        fs::create_dir_all(&cache)?;
+        let metadata = fs::symlink_metadata(&cache)?;
+        anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
+        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache })))
     }
 
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
@@ -80,6 +105,33 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         match command {
             Command::Snapshot => {},
+            Command::Mount { account_id } => {
+                anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
+                let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
+                anyhow::ensure!(account.activated, "Review and activate the account first");
+                if !matches!(account.mount, MountState::Mounted | MountState::Mounting) {
+                    account.mount = MountState::Mounting;
+                    state.persist()?;
+                    self.enqueue_mount(account_id);
+                }
+            },
+            Command::Unmount { account_id } => {
+                anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id), "Unknown account");
+                let engine = self.clone();
+                tokio::spawn(async move { engine.unmount_account(&account_id).await; });
+            },
+            Command::Open { account_id, entry_id } => {
+                anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
+                anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted)), "Mount this account before opening files (M)");
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = engine.open_default(&account_id, &entry_id).await {
+                        let mut state = engine.0.state.lock().await;
+                        state.snapshot.notice = Some(format!("Cannot open file: {error:#}"));
+                        let _ = state.persist();
+                    }
+                });
+            },
             Command::Cancel => {
                 if !state.snapshot.authorizing {
                     state.snapshot.notice = Some("No authorization is pending; any completed account connection is retained".into());
@@ -111,18 +163,23 @@ impl Engine {
                 tokio::spawn(async move { engine.authorize(generation, cancel, reconnect).await; });
             },
             Command::Activate { account_id, mount_path, cache_bytes, accept_deletion } => {
+                anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
                 anyhow::ensure!(accept_deletion, "Explicit permanent-deletion acknowledgement required");
                 anyhow::ensure!(cache_bytes > 0 && cache_bytes <= i64::MAX as u64, "Cache budget must be a positive byte count");
                 let index = state.snapshot.accounts.iter().position(|a| a.identity.id == account_id).context("Unknown account")?;
-                anyhow::ensure!(!state.snapshot.accounts[index].activated, "Account already activated");
+                anyhow::ensure!(!matches!(state.snapshot.accounts[index].mount, MountState::Mounted | MountState::Mounting), "Safely unmount this account before reapproving its location (U)");
                 let mount_path = empty_mount(&mount_path)?;
-                anyhow::ensure!(!state.snapshot.accounts.iter().any(|a| a.activated && (a.mount_path.starts_with(&mount_path) || mount_path.starts_with(&a.mount_path))), "Mount locations must be separate dedicated directories");
+                anyhow::ensure!(!state.snapshot.accounts.iter().any(|a| a.identity.id != account_id && a.activated && (a.mount_path.starts_with(&mount_path) || mount_path.starts_with(&a.mount_path))), "Mount locations must be separate dedicated directories");
                 let account = &mut state.snapshot.accounts[index];
+                let metadata = fs::metadata(&mount_path)?;
+                account.mount_identity = Some((metadata.dev(), metadata.ino()));
+                account.mount = MountState::Mounting;
                 account.mount_path = mount_path;
                 account.cache_bytes = cache_bytes;
                 account.activated = true;
-                state.snapshot.notice = Some("Metadata browsing enabled. Filesystem NOT mounted; no file contents downloaded.".into());
+                state.snapshot.notice = Some("Activation approved. Mounting read-only My Drive; contents download only on open. Cache budget enforcement and writes are not supported in this slice.".into());
                 state.persist()?;
+                self.enqueue_mount(account_id);
             },
             Command::Browse { account_id, folder_id, more } => {
                 anyhow::ensure!(!state.snapshot.authorizing, "Finish or cancel authorization before browsing");
@@ -134,7 +191,7 @@ impl Engine {
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
-                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false });
+                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default() });
                         account.listings.len() - 1
                     }
                 };
@@ -144,6 +201,9 @@ impl Engine {
                     anyhow::ensure!(listing.next_page.is_some() || listing.replay_pending, "No next page or interrupted replay; refresh instead");
                     listing.next_page.clone()
                 } else { None };
+                if listing.state == Discovery::Complete {
+                    listing.namespace_verified = true;
+                }
                 if !more {
                     listing.next_page = None;
                     listing.incomplete = false;
@@ -189,7 +249,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new() });
             }
             Ok(())
         })();
@@ -217,6 +277,7 @@ impl Engine {
     }
 
     async fn discover(&self, account_id: &str, folder_id: &str, page: Option<&str>) -> Result<(), ProviderError> {
+        let publication = self.0.publication.lock().await;
         let store = self.0.dependencies.credentials.clone();
         let id = account_id.to_owned();
         let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await
@@ -229,6 +290,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || store.save(&id, &saved)).await
             .map_err(|_| ProviderError::Unavailable)?
             .map_err(|_| ProviderError::Configuration("Cannot securely save refreshed authorization; unlock the desktop keyring".into()))?;
+        drop(publication);
         let (cursor, replay) = {
             let state = self.0.state.lock().await;
             let listing = find_listing(&state.snapshot, account_id, folder_id)?;
@@ -246,7 +308,7 @@ impl Engine {
         }
         if !replay {
             let page = self.0.dependencies.drive.list(&credentials, folder_id, page).await?;
-            if page.entries.iter().any(|entry| entry.id.is_empty() || entry.name.is_empty() || !entry.parents.iter().any(|id| id == folder_id)) {
+            if page.entries.iter().any(|entry| entry.id.is_empty() || !entry.parents.iter().any(|id| id == folder_id)) {
                 return Err(ProviderError::InvalidResponse);
             }
             let mut state = self.0.state.lock().await;
@@ -256,6 +318,7 @@ impl Engine {
             listing.incomplete |= page.incomplete;
             listing.replay_pending = listing.next_page.is_none();
             listing.state = if listing.replay_pending { Discovery::Loading } else { Discovery::Partial };
+            listing.refresh_namespace();
             let more = listing.next_page.is_some();
             persist_discovery(&mut state)?;
             if more { return Ok(()); }
@@ -268,7 +331,7 @@ impl Engine {
             let changes = self.0.dependencies.drive.changes(&credentials, &cursor).await?;
             if changes.next_page.is_some() == changes.new_start.is_some()
                 || changes.next_page.as_ref() == Some(&cursor)
-                || changes.changes.iter().any(|change| change.id.is_empty() || (!change.removed && change.entry.as_ref().is_none_or(|entry| entry.id != change.id || entry.name.is_empty()))) {
+                || changes.changes.iter().any(|change| change.id.is_empty() || (!change.removed && change.entry.as_ref().is_none_or(|entry| entry.id != change.id))) {
                 return Err(ProviderError::InvalidResponse);
             }
             let mut state = self.0.state.lock().await;
@@ -291,6 +354,7 @@ impl Engine {
                 listing.state = if listing.incomplete { Discovery::Partial } else { Discovery::Complete };
                 listing.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
             }
+            listing.refresh_namespace();
             persist_discovery(&mut state)?;
             if finished { return Ok(()); }
         }

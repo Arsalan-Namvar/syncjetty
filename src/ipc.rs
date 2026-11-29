@@ -217,12 +217,13 @@ impl Daemon {
     pub fn state_path(&self) -> &Path { &self.state_path }
 
     pub async fn serve(self, engine: Engine) -> Result<()> {
+        engine.resume_mounts().await?;
         let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
-                _ = terminate.recv() => break,
+                _ = tokio::signal::ctrl_c() => { if engine.shutdown().await { break; } },
+                _ = terminate.recv() => { if engine.shutdown().await { break; } },
                 connection = self.listener.accept() => {
                     let (mut stream, _) = connection?;
                     if stream.peer_cred()?.uid() != uid()? { continue; }

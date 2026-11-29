@@ -9,7 +9,7 @@ impl CredentialStore for Keyring {
     fn load(&self, _: &str) -> anyhow::Result<Credentials> { self.0.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("locked")) }
     fn save(&self, _: &str, value: &Credentials) -> anyhow::Result<()> { *self.0.lock().unwrap() = Some(value.clone()); Ok(()) }
 }
-struct DriveFixture(AtomicUsize);
+struct DriveFixture(AtomicUsize, AtomicUsize);
 #[async_trait]
 impl Drive for DriveFixture {
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
@@ -24,19 +24,29 @@ impl Drive for DriveFixture {
         }
     }
     async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
+    async fn download(&self, _: &Credentials, entry: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
+        if entry.id != "nested" {
+            return Err(ProviderError::Configuration("This fixture only serves nested.txt".into()));
+        }
+        if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ProviderError::Unavailable);
+        }
+        tokio::fs::write(destination, b"streamed bytes\0not metadata\n").await
+            .map_err(|error| ProviderError::Configuration(error.to_string()))
+    }
     async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let (id, name, mime, next) = if folder == "deep" { ("deep-first", "viewport-first.txt", "text/plain", None) }
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }
             else if page.is_some() { ("second", "second-page.txt", "text/plain", None) }
             else { ("folder", "Documents", "application/vnd.google-apps.folder", Some("page-2".into())) };
-        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: None, modified_time: None }];
+        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: (id == "nested").then(|| "28".into()), modified_time: None, version: Some("fixture-v1".into()) }];
         if folder == "folder" {
-            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None });
+            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()) });
         } else if folder == "deep" {
-            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None });
+            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()) });
         }
-        Ok(Page { entries, next_page: next, incomplete: folder == "my-root" && page.is_none() })
+        Ok(Page { entries, next_page: next, incomplete: false })
     }
 }
 
@@ -44,7 +54,7 @@ impl Drive for DriveFixture {
 async fn keyboard_onboarding_browsing_and_restart_on_real_terminal() {
     if std::env::var_os("SYNCJETTY_TEST_TUI_CHILD").is_some() {
         let daemon = ipc::Daemon::acquire().unwrap();
-        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(DriveFixture(AtomicUsize::new(0))), credentials: Arc::new(Keyring::default()) }).unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(DriveFixture(AtomicUsize::new(0), AtomicUsize::new(0))), credentials: Arc::new(Keyring::default()) }).unwrap();
         let serve = tokio::spawn(daemon.serve(engine));
         tui::run(ipc::Client::new().unwrap()).await.unwrap();
         // Closing the interface must leave controls usable until daemon shutdown.

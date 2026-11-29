@@ -1,12 +1,12 @@
 # Publisher OAuth provisioning
 
-Ticket #2 implements metadata-only My Drive browsing. It does not mount a streamed drive, transfer contents, or mutate Drive. An account marked activated has approved metadata discovery, not an active filesystem mount.
+Ticket #3 adds read-only streamed My Drive, ordinary-file downloads on demand, and default-application opening. Activation approves a dedicated mount directory; mount failures are separate from account activation. Writes, uploads, deletes, cache-budget enforcement, native-document and shortcut opening remain unsupported.
 
 ## Publisher prerequisites (not end-user setup)
 
 1. Use a publisher-controlled Google Cloud project. Enable Drive API. Configure the application's branding, support contact, verified domains, privacy policy, and terms as required by Google.
 2. Create an OAuth client of type **Desktop app**, with loopback IP redirects. Do not create a web-client secret flow or use the deprecated out-of-band redirect.
-3. Request `https://www.googleapis.com/auth/drive.metadata.readonly` for this slice. Review the current [Drive scope classifications and verification requirements](https://developers.google.com/workspace/drive/api/guides/api-specific-auth). Metadata-wide access is not the narrow per-file `drive.file` scope. Complete applicable restricted-scope verification/security assessment and production publishing before distributing an unattended release. Do not represent a Testing-mode authorization as production verification.
+3. Request `https://www.googleapis.com/auth/drive.readonly` for metadata and ordinary-file reads. Existing metadata-only authorizations must reconnect with this scope. Review the current [Drive scope classifications and verification requirements](https://developers.google.com/workspace/drive/api/guides/api-specific-auth). This is not the narrow per-file `drive.file` scope. Complete applicable restricted-scope verification/security assessment and production publishing before distributing an unattended release. Do not represent a Testing-mode authorization as production verification.
 4. Build the distributed binary with the publisher's desktop client configuration:
 
    ```sh
@@ -22,7 +22,7 @@ Google documents desktop authorization in [OAuth for native applications](https:
 
 ## End-user runtime
 
-Install a Secret Service provider (for example GNOME Keyring or KeePassXC with Secret Service enabled), `libsecret` (`secret-tool`), and `xdg-utils`. The desktop login must provide a session bus, unlocked keyring, and `XDG_RUNTIME_DIR`. Syncjetty sends refresh tokens to Secret Service through standard input, never process arguments, SQLite, control responses, or logs. Keyring failure blocks account completion rather than falling back to plaintext.
+Install `fuse3` (provides `fusermount3`), a Secret Service provider (for example GNOME Keyring or KeePassXC with Secret Service enabled), `libsecret` (`secret-tool`), and `xdg-utils`. The current user needs access to `/dev/fuse`. The desktop login must provide a session bus, unlocked keyring, and `XDG_RUNTIME_DIR`. Syncjetty sends refresh tokens to Secret Service through standard input, never process arguments, SQLite, control responses, or logs. Keyring failure blocks account completion rather than falling back to plaintext.
 
 Run `syncjetty` or `syncjetty tui`. The TUI starts the background engine if necessary. Closing the TUI leaves the engine running. Optionally install `packaging/syncjetty.service` into the user's systemd unit directory and run:
 
@@ -31,13 +31,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now syncjetty.service
 ```
 
-The engine uses a private runtime directory/socket and a private state directory under `$XDG_STATE_HOME/syncjetty` (default `~/.local/state/syncjetty`). Metadata is stored in SQLite with FULL synchronous WAL commits. Credentials belong to the desktop keyring. `syncjetty status` reads the same public control/state interface as the TUI. Stop the background engine with `systemctl --user stop syncjetty.service` when systemd-managed, or SIGTERM when manually launched. This slice has no mounted filesystem to unmount.
+The engine uses a private runtime directory/socket and a private state directory under `$XDG_STATE_HOME/syncjetty` (default `~/.local/state/syncjetty`). Metadata, mount approval, and download status are stored in SQLite with FULL synchronous WAL commits; private content storage sits beside the database. Credentials belong to the desktop keyring. `syncjetty status` reads the same public control/state interface as the TUI. `U` requests safe unmount. Stop the engine with `systemctl --user stop syncjetty.service` when systemd-managed, or SIGTERM when manually launched; busy-file unmount refusal keeps the daemon running rather than forcing it.
 
 ## Activation and discovery
 
-Authorize in the system browser, then review account identity, a dedicated empty absolute directory, exposed-storage intent, per-account evictable cache budget (default 10 GiB), and the permanent-deletion warning. The engine creates a missing dedicated directory; it never adopts populated storage. Populated paths, symlink paths, overlapping account locations, and missing acknowledgement are rejected. This slice exposes **My Drive metadata only**, with future streamed-storage intent stated separately; Shared Drives and shared-with-you browsing belong to later slices.
+Authorize in the system browser, then review account identity, a dedicated empty absolute directory, read-only My Drive, per-account evictable cache budget (default 10 GiB, not yet enforced), and the permanent-deletion warning. The engine creates a missing dedicated directory; it never adopts populated storage. Populated paths, symlink paths, overlapping account locations, and missing acknowledgement are rejected. Mounting revalidates the approved directory identity. Existing metadata-only activations lack mount approval identity and must be reapproved before mounting. Shared Drives and shared-with-you browsing belong to later slices.
 
-Browse folder children by stable Drive ID; names are labels, not identities. Pagination is explicit. Loading, partial, failed, and complete discovery are distinct from an empty successful listing. Partial pages and last-known entries persist across restart. Refresh merges known IDs without interpreting absence as deletion. Last-known metadata can therefore retain entries that have moved or disappeared; it is not a reconciled filesystem inventory or a deletion baseline. No remote delete, upload, download, or cache eviction operation exists in this slice.
+Browse folder children by stable Drive ID; names are labels, not identities. TUI pagination remains explicit; filesystem listing completes pagination before exposing safe names. Loading, partial, failed, and complete discovery are distinct from an empty successful listing. Duplicate sibling names and Linux-incompatible names remain visible in the TUI as held entries requiring remote renaming; this slice does not rename them. Partial pages and last-known entries persist across restart. Uncertain disappearance never authorizes deletion. Opening an ordinary file verifies its Drive version and complete bytes before publishing a reusable cached copy; failed partial downloads are never served. Native documents and shortcuts return explicit unsupported errors. No upload, remote deletion, or cache eviction operation exists in this slice.
 
 ## Authorized live acceptance (human-controlled prerequisite)
 
@@ -45,8 +45,8 @@ Use only an explicitly authorized dedicated test account/storage. Do not borrow 
 
 - Launch the actual TUI in the supported desktop session and select Connect. Confirm the system browser displays the publisher identity and expected read-only scope.
 - Cancel in the browser and from the TUI; verify no new account activates. Repeat and approve consent.
-- Review the returned account identity. Attempt activation using a populated directory and verify its exact contents remain intact. Then approve an empty dedicated directory and a chosen cache budget. Confirm the TUI says the filesystem is not mounted.
-- Browse a real folder with enough entries for pagination and a nested folder. Confirm names/IDs against authorized Drive metadata, with no content downloads or remote mutations.
+- Review the returned account identity. Attempt activation using a populated directory and verify its exact contents remain intact. Then approve an empty dedicated directory and a chosen cache budget. Confirm the TUI reports Mounted read-only, or an actionable mount failure.
+- Browse a real paginated and nested folder. Confirm names/IDs against authorized Drive metadata, with no content downloads merely from listing and no remote mutations. Open one authorized ordinary test file through Enter and through normal filesystem reads; compare exact bytes to an independently known fixture. Observe the actual default application, not just an opener exit status. Repeat after restart to verify cache reuse. Never grant fixture upload/delete permission implicitly.
 - Close/reopen the TUI, restart the daemon, and verify account, review settings, and known metadata remain. Confirm a subsequent browse refreshes unattended via the keyring.
 - Revoke the application's access in Google account settings. Browse again: authorization failure must retain metadata and offer reconnection. Attempt reconnection using a different account; it must not replace the existing account's identity/state.
 - Repeat after network interruption and interrupted enumeration. An error/incomplete state is not a successfully empty account. Do not infer deletion from absence.
@@ -111,7 +111,7 @@ a failed checkpoint cannot send `q`; a matching checkpoint closes the TUI while
 the daemon remains usable. No Google consent, credentials, user keyring, real
 desktop, or live action is needed. This tooling does not prove live authorization
 or discovery. All dedicated-account permission gates above and the
-`drive.metadata.readonly` scope remain unchanged; it grants no permission for
+`drive.readonly` scope apply to this slice; they grant no permission for
 remote fixture writes/deletes or additional authorization.
 
 ### Isolated, resumable live sessions (#37)

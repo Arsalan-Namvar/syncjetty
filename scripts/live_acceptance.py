@@ -212,9 +212,13 @@ def initialize(root, binary, kind):
          "binary": str(binary), "created": now(), "keyring_application": "syncjetty-acceptance-" + identifier,
          "secret_tool": shutil.which("secret-tool"), "gates": {}, "processes": {},
          "blocked": None, "kind": kind, "events": []})
+    write_keyring_shim(root)
+
+
+def write_keyring_shim(root, session_root=None):
     # Keep production code/scope unchanged. Rewrite only the keyring application attribute.
     shim = root / "bin" / "secret-tool"
-    shim.write_text(f"#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\nsys.path.insert(0, {str(HERE.parent)!r})\nfrom live_acceptance import keyring\nkeyring(Path({str(root)!r}), sys.argv[1:])\n")
+    shim.write_text(f"#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\nsys.path.insert(0, {str(HERE.parent)!r})\nfrom live_acceptance import keyring\nkeyring(Path({str(session_root or root)!r}), sys.argv[1:])\n")
     shim.chmod(0o700)
 
 

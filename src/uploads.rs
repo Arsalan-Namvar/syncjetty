@@ -1,0 +1,359 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::FileExt;
+
+impl Engine {
+    fn working_path(&self, account: &str, entry: &str) -> PathBuf {
+        self.0.cache.join(format!("pending-{:x}", Sha256::digest(serde_json::to_vec(&(account, entry)).expect("string identities serialize"))))
+    }
+
+    pub(super) fn start_sync_worker(&self) {
+        if self.0.sync_worker_started.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+        let weak = EngineRef(Arc::downgrade(&self.0));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let Some(engine) = weak.upgrade() else { break; };
+                if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
+                for id in ids { engine.sync_uploads(&id).await; }
+            }
+        });
+    }
+
+    pub(super) fn enqueue_sync(&self, account: String) {
+        let engine = self.clone();
+        tokio::spawn(async move { engine.sync_uploads(&account).await; });
+    }
+
+    pub(super) async fn write_credentials(&self, account: &str) -> Result<Credentials> {
+        let _publication = self.0.publication.lock().await;
+        let store = self.0.dependencies.credentials.clone();
+        let id = account.to_owned();
+        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
+        let credentials = self.0.dependencies.drive.refresh(&credentials).await?;
+        let store = self.0.dependencies.credentials.clone();
+        let id = account.to_owned();
+        let saved = credentials.clone();
+        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
+        Ok(credentials)
+    }
+
+    pub(crate) async fn filesystem_entry(&self, account: &str, entry: &str) -> Result<Entry, i32> {
+        let state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account).ok_or(libc::ENOENT)?;
+        account.uploads.iter().find(|u| u.entry_id == entry && !matches!(u.state, UploadState::Uploaded)).map(|u| u.entry.clone())
+            .or_else(|| account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry).cloned()).ok_or(libc::ENOENT)
+    }
+
+    pub(super) async fn write_permission(&self, account_id: &str, entry_id: &str, folder: bool) -> Result<Option<RemoteFile>, i32> {
+        let (remote_id, reviewed_version) = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+            let upload = account.uploads.iter().find(|u| u.entry_id == entry_id);
+            if upload.is_some_and(|u| u.write_denied) { return Err(libc::EACCES); }
+            let remote_id = remote_entry_id(account, entry_id).unwrap_or(entry_id);
+            let remote = account.remote_files.iter().find(|r| r.entry.id == remote_id);
+            if remote.is_some_and(|r| if folder { !r.can_add_children } else { !r.can_edit }) { return Err(libc::EACCES); }
+            if let Some(upload) = upload.filter(|u| !matches!(u.state, UploadState::Uploaded)) {
+                if account.conflicts.iter().any(|c| c.entry_id == entry_id) { return Err(libc::EBUSY); }
+                return Ok(upload.baseline.clone());
+            }
+            let version = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id).and_then(|e| e.version.clone());
+            if let Some(baseline) = upload.and_then(|u| u.baseline.as_ref()).filter(|r| r.entry.version == version) { return Ok(Some(baseline.clone())); }
+            if let Some(remote) = remote.filter(|r| folder || r.entry.version == version) { return Ok(Some(remote.clone())); }
+            (remote_id.to_owned(), version)
+        };
+        let credentials = self.write_credentials(account_id).await.map_err(|_| libc::ENETDOWN)?;
+        let remote = self.0.dependencies.drive.inspect(&credentials, &remote_id).await.map_err(provider_errno)?;
+        if if folder { !remote.can_add_children } else { !remote.can_edit } { return Err(libc::EACCES); }
+        // Never authorize replacing reviewed bytes with an unrelated newer ETag.
+        if !folder && remote.entry.version != reviewed_version { return Err(libc::EBUSY); }
+        let mut state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+        account.remote_files.retain(|r| r.entry.id != remote_id);
+        account.remote_files.push(remote.clone());
+        state.persist().map_err(|_| libc::EIO)?;
+        Ok(Some(remote))
+    }
+
+    pub(crate) async fn filesystem_create(&self, account_id: &str, parent: &str, name: &str, folder: bool) -> Result<Entry, i32> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
+        self.filesystem_listing(account_id, parent).await.map_err(|_| libc::EIO)?;
+        {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+            let listing = account.listings.iter().find(|l| l.folder_id == parent).ok_or(libc::EIO)?;
+            if listing.entries.iter().any(|entry| entry.name == name) { return Err(libc::EEXIST); }
+        }
+        self.write_permission(account_id, parent, true).await?;
+        let mut random = [0u8; 16];
+        use rand::RngCore;
+        rand::rngs::OsRng.try_fill_bytes(&mut random).map_err(|_| libc::EIO)?;
+        let id = format!("local-{:x}", Sha256::digest(random));
+        let entry = Entry { id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None };
+        let path = self.working_path(account_id, &id);
+        let file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
+        file.sync_all().map_err(io_errno)?;
+        fs::File::open(&self.0.cache).and_then(|dir| dir.sync_all()).map_err(io_errno)?;
+        let mut state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+        account.uploads.push(PendingUpload { entry_id: id.clone(), remote_id: None, parent_id: parent.into(), generation: 1, state: UploadState::Pending, baseline: None, entry: entry.clone(), committed_generation: 0, attempt_generation: None, write_denied: false });
+        let listing = account.listings.iter_mut().find(|l| l.folder_id == parent).ok_or(libc::EIO)?;
+        listing.entries.push(entry.clone()); listing.refresh_namespace();
+        if folder { account.listings.push(Listing { folder_id: id, entries: vec![], state: Discovery::Complete, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: true, duplicate_names: Default::default(), verified_names: Default::default() }); }
+        state.persist().map_err(|_| libc::EIO)?;
+        Ok(entry)
+    }
+
+    pub(crate) async fn filesystem_writable(&self, account_id: &str, entry_id: &str) -> Result<fs::File, i32> {
+        let entry = self.filesystem_entry(account_id, entry_id).await?;
+        if entry.is_folder() { return Err(libc::EISDIR); }
+        if entry.mime_type.starts_with("application/vnd.google-apps.") { return Err(libc::EOPNOTSUPP); }
+        let mut baseline = self.write_permission(account_id, entry_id, false).await?;
+        let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry_id.into())).or_default().clone();
+        let _guard = lock.lock().await;
+        let path = self.working_path(account_id, entry_id);
+        let exists = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).is_some_and(|a| a.uploads.iter().any(|u| u.entry_id == entry_id));
+        let clean = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).and_then(|a| a.uploads.iter().find(|u| u.entry_id == entry_id)).is_none_or(|u| matches!(u.state, UploadState::Uploaded));
+        let mut exists = exists;
+        if clean {
+            if let Ok(credentials) = self.write_credentials(account_id).await {
+                match self.0.dependencies.drive.inspect(&credentials, baseline.as_ref().map_or(entry_id, |r| r.entry.id.as_str())).await {
+                    Ok(remote) => {
+                        let mut state = self.0.state.lock().await;
+                        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+                        account.remote_files.retain(|r| r.entry.id != remote.entry.id);
+                        account.remote_files.push(remote.clone());
+                        if !remote.can_edit { state.persist().map_err(|_| libc::EIO)?; return Err(libc::EACCES); }
+                        let reviewed = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id).is_some_and(|e| e.version == remote.entry.version);
+                        let changed = reviewed && account.uploads.iter().find(|u| u.entry_id == entry_id).is_some_and(|u| u.baseline.as_ref() != Some(&remote));
+                        if changed {
+                            exists = false;
+                        }
+                        if reviewed { baseline = Some(remote); }
+                        state.persist().map_err(|_| libc::EIO)?;
+                    }
+                    Err(ProviderError::Unavailable) => {},
+                    Err(error) => return Err(provider_errno(error)),
+                }
+            }
+        }
+        if !exists {
+            let source = self.download_content(account_id, entry_id).await.map_err(|_| libc::EIO)?;
+            let mut destination = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
+            std::io::copy(&mut &source, &mut destination).map_err(io_errno)?;
+            destination.sync_all().map_err(io_errno)?;
+            fs::File::open(&self.0.cache).and_then(|dir| dir.sync_all()).map_err(io_errno)?;
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+            account.uploads.retain(|upload| upload.entry_id != entry_id);
+            account.uploads.push(PendingUpload { entry_id: entry_id.into(), remote_id: Some(baseline.as_ref().map_or_else(|| entry_id.to_owned(), |r| r.entry.id.clone())), parent_id: entry.parents.first().cloned().ok_or(libc::EIO)?, generation: 0, committed_generation: 0, state: UploadState::Uploaded, baseline, entry, attempt_generation: None, write_denied: false });
+            state.persist().map_err(|_| libc::EIO)?;
+        }
+        fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(path).map_err(io_errno)
+    }
+
+    pub(crate) async fn filesystem_write(&self, account_id: &str, entry: &str, file: &fs::File, offset: u64, bytes: &[u8], truncate: Option<u64>) -> Result<u32, i32> {
+        let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry.into())).or_default().clone();
+        let _guard = lock.lock().await;
+        let mut state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+        if account.conflicts.iter().any(|c| c.entry_id == entry) { return Err(libc::EBUSY); }
+        let remote_id = remote_entry_id(account, entry).unwrap_or(entry);
+        if account.remote_files.iter().any(|r| r.entry.id == remote_id && !r.can_edit) { return Err(libc::EACCES); }
+        if account.uploads.iter().any(|u| u.entry_id == entry && u.write_denied) { return Err(libc::EACCES); }
+        let upload = account.uploads.iter_mut().find(|u| u.entry_id == entry).ok_or(libc::EBADF)?;
+        // Persist intent before changing the only local copy. A crash after bytes
+        // settle but before the response leaves durable pending work, never clean.
+        upload.generation += 1;
+        upload.state = UploadState::Pending;
+        state.persist().map_err(|_| libc::EIO)?;
+        if let Some(size) = truncate { file.set_len(size).map_err(io_errno)?; }
+        file.write_all_at(bytes, offset).map_err(io_errno)?;
+        file.sync_all().map_err(io_errno)?;
+        let size = file.metadata().map_err(io_errno)?.len().to_string();
+        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+        let upload = account.uploads.iter_mut().find(|u| u.entry_id == entry).unwrap();
+        upload.entry.size = Some(size.clone());
+        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry) { known.size = Some(size.clone()); }
+        state.persist().map_err(|_| libc::EIO)?;
+        Ok(bytes.len() as u32)
+    }
+
+    pub(super) async fn local_content(&self, account: &str, entry: &str) -> Result<Option<fs::File>> {
+        let state = self.0.state.lock().await;
+        let account_state = state.snapshot.accounts.iter().find(|a| a.identity.id == account).context("Unknown account")?;
+        let Some(upload) = account_state.uploads.iter().find(|u| u.entry_id == entry) else { return Ok(None); };
+        let known = account_state.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry);
+        if matches!(upload.state, UploadState::Uploaded) && known.is_some_and(|e| upload.baseline.as_ref().is_some_and(|b| b.entry.version != e.version)) { return Ok(None); }
+        Ok(Some(fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(self.working_path(account, entry))?))
+    }
+
+    async fn sync_uploads(&self, account: &str) {
+        let Ok(_sync) = self.0.sync.try_lock() else { return; };
+        let ids = {
+            let state = self.0.state.lock().await;
+            let Some(account) = state.snapshot.accounts.iter().find(|a| a.identity.id == account && !a.needs_reconnect) else { return; };
+            account.uploads.iter().filter(|u| !matches!(u.state, UploadState::Uploaded) && !account.conflicts.iter().any(|c| c.entry_id == u.entry_id)).map(|u| u.entry_id.clone()).collect::<Vec<_>>()
+        };
+        for id in ids {
+            if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
+            if let Err(error) = self.upload_one(account, &id).await {
+                let mut state = self.0.state.lock().await;
+                if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account) {
+                    let conflict = error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Conflict | ProviderError::NotFound));
+                    if conflict && !account.conflicts.iter().any(|c| c.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.clone(), reason: error.to_string() }); }
+                    if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Unauthorized)) { account.needs_reconnect = true; }
+                    if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::PermissionDenied(_))) {
+                        let denied_parent = account.uploads.iter().find(|u| u.entry_id == id && u.baseline.is_none()).map(|u| u.parent_id.clone());
+                        if let Some(upload) = account.uploads.iter_mut().find(|u| u.entry_id == id) { upload.write_denied = true; }
+                        if let Some(parent) = denied_parent {
+                            let parent_remote = remote_entry_id(account, &parent).unwrap_or(&parent).to_owned();
+                            if let Some(remote) = account.remote_files.iter_mut().find(|r| r.entry.id == parent_remote) { remote.can_add_children = false; }
+                            if let Some(upload) = account.uploads.iter_mut().find(|u| u.entry_id == parent) { upload.write_denied = true; }
+                        }
+                        if let Some(upload) = account.uploads.iter().find(|u| u.entry_id == id) {
+                            if let Some(remote_id) = upload.remote_id.as_deref() {
+                                if let Some(remote) = account.remote_files.iter_mut().find(|r| r.entry.id == remote_id) {
+                                    remote.can_edit = false;
+                                } else if let Some(mut remote) = upload.baseline.clone() {
+                                    remote.can_edit = false;
+                                    account.remote_files.push(remote);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(upload) = account.uploads.iter_mut().find(|u| u.entry_id == id) { upload.state = UploadState::Failed(error.to_string()); }
+                }
+                state.snapshot.notice = Some(format!("Upload retained locally: {error:#}"));
+                let _ = state.persist();
+            }
+        }
+    }
+
+    async fn upload_one(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        let credentials = self.write_credentials(account_id).await?;
+        let mut upload = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).and_then(|a| a.uploads.iter().find(|u| u.entry_id == entry_id)).cloned().context("Missing pending upload")?;
+        let parent = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Missing account")?;
+            if let Some(parent) = account.uploads.iter().find(|u| u.entry_id == upload.parent_id) {
+                anyhow::ensure!(matches!(parent.state, UploadState::Uploaded), "Parent folder is still pending upload");
+                parent.remote_id.clone().context("Parent identity unavailable")?
+            } else { upload.parent_id.clone() }
+        };
+        if upload.baseline.is_none() && upload.write_denied {
+            let remote = self.0.dependencies.drive.inspect(&credentials, &parent).await?;
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+            account.remote_files.retain(|r| r.entry.id != parent);
+            account.remote_files.push(remote.clone());
+            if remote.can_add_children {
+                if let Some(parent) = account.uploads.iter_mut().find(|u| u.entry_id == upload.parent_id) { parent.write_denied = false; }
+            }
+            state.persist()?;
+            if !remote.can_add_children { return Err(ProviderError::PermissionDenied("Parent folder does not permit creates".into()).into()); }
+        }
+        if upload.remote_id.is_none() {
+            let id = self.0.dependencies.drive.reserve_id(&credentials).await?;
+            let mut state = self.0.state.lock().await;
+            let pending = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).and_then(|a| a.uploads.iter_mut().find(|u| u.entry_id == entry_id)).context("Missing pending upload")?;
+            pending.remote_id = Some(id.clone()); state.persist()?;
+            upload.remote_id = Some(id);
+        }
+        let remote_id = upload.remote_id.clone().context("Missing remote identity")?;
+        let expected = match self.0.dependencies.drive.inspect(&credentials, &remote_id).await {
+            Ok(remote) => {
+                {
+                    let mut state = self.0.state.lock().await;
+                    let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+                    account.remote_files.retain(|r| r.entry.id != remote_id);
+                    account.remote_files.push(remote.clone());
+                    state.persist()?;
+                }
+                if let Some(attempt) = upload.attempt_generation {
+                    let snapshot = self.working_path(account_id, &format!("{entry_id}-upload-{attempt}"));
+                    if remote.entry.name == upload.entry.name && remote.entry.parents == [parent.clone()] && remote.entry.mime_type == upload.entry.mime_type {
+                        let verified = if remote.entry.is_folder() { true } else {
+                            let verification = self.working_path(account_id, &format!("{entry_id}-verify"));
+                            let downloaded = self.0.dependencies.drive.download(&credentials, &remote.entry, &verification).await;
+                            let same = downloaded.is_ok() && files_equal(&snapshot, &verification)?;
+                            let _ = fs::remove_file(verification);
+                            same
+                        };
+                        if verified {
+                            self.complete_upload(account_id, entry_id, attempt, remote).await?;
+                            let _ = fs::remove_file(snapshot);
+                            return Ok(());
+                        }
+                    }
+                }
+                let baseline = upload.baseline.as_ref().ok_or(ProviderError::Conflict)?;
+                if remote.revision != baseline.revision || remote.entry != baseline.entry { return Err(ProviderError::Conflict.into()); }
+                if !remote.can_edit { return Err(ProviderError::PermissionDenied("File is no longer writable".into()).into()); }
+                Some(remote.revision)
+            }
+            Err(ProviderError::NotFound) if upload.baseline.is_none() => None,
+            Err(error) => return Err(error.into()),
+        };
+        let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry_id.into())).or_default().clone();
+        let snapshot;
+        {
+            let _guard = lock.lock().await;
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+            upload = account.uploads.iter().find(|u| u.entry_id == entry_id).cloned().context("Missing pending upload")?;
+            snapshot = self.working_path(account_id, &format!("{entry_id}-upload-{}", upload.generation));
+            let source = self.working_path(account_id, entry_id);
+            fs::copy(source, &snapshot)?;
+            fs::File::open(&snapshot)?.sync_all()?;
+            fs::File::open(&self.0.cache)?.sync_all()?;
+            let pending = account.uploads.iter_mut().find(|u| u.entry_id == entry_id).unwrap();
+            pending.state = UploadState::Uploading;
+            pending.attempt_generation = Some(upload.generation);
+            state.persist()?;
+        }
+        let mut entry = upload.entry.clone(); entry.id = remote_id; entry.parents = vec![parent];
+        if !entry.is_folder() { entry.size = Some(fs::metadata(&snapshot)?.len().to_string()); }
+        let result = self.0.dependencies.drive.upload(&credentials, &UploadRequest { entry, expected_revision: expected }, &snapshot).await;
+        let remote = result?;
+        self.complete_upload(account_id, entry_id, upload.generation, remote).await?;
+        let _ = fs::remove_file(&snapshot);
+        Ok(())
+    }
+
+    async fn complete_upload(&self, account_id: &str, entry_id: &str, generation: u64, remote: RemoteFile) -> Result<()> {
+        let mut state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+        let pending = account.uploads.iter_mut().find(|u| u.entry_id == entry_id).context("Missing pending upload")?;
+        pending.baseline = Some(remote.clone()); pending.committed_generation = generation;
+        pending.attempt_generation = None;
+        pending.write_denied = false;
+        pending.state = if pending.generation == generation { UploadState::Uploaded } else { UploadState::Pending };
+        pending.entry.version = remote.entry.version.clone();
+        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry_id) { known.version = remote.entry.version.clone(); }
+        state.persist()?;
+        Ok(())
+    }
+}
+
+fn io_errno(error: std::io::Error) -> i32 { error.raw_os_error().unwrap_or(libc::EIO) }
+fn provider_errno(error: ProviderError) -> i32 {
+    match error { ProviderError::PermissionDenied(_) => libc::EACCES, ProviderError::NotFound => libc::ENOENT, ProviderError::Conflict => libc::EBUSY, ProviderError::Unavailable => libc::ENETDOWN, _ => libc::EIO }
+}
+
+fn files_equal(left: &Path, right: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut left = fs::File::open(left)?;
+    let mut right = fs::File::open(right)?;
+    if left.metadata()?.len() != right.metadata()?.len() { return Ok(false); }
+    let mut a = [0u8; 64 * 1024];
+    let mut b = [0u8; 64 * 1024];
+    loop {
+        let count = left.read(&mut a)?;
+        if count == 0 { return Ok(true); }
+        right.read_exact(&mut b[..count])?;
+        if a[..count] != b[..count] { return Ok(false); }
+    }
+}

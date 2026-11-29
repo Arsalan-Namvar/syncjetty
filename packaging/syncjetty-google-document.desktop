@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Syncjetty Google document
+Comment=Open an active streamed Google document in the browser
+Exec=syncjetty open-native %f
+TryExec=syncjetty
+Terminal=false
+NoDisplay=true
+MimeType=application/x-syncjetty-google-document;
+Icon=web-browser

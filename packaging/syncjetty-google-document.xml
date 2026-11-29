@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-syncjetty-google-document">
+    <comment>Syncjetty Google document browser link</comment>
+    <glob pattern="*.gdoc" weight="80"/>
+    <glob pattern="*.gsheet" weight="80"/>
+    <glob pattern="*.gslides" weight="80"/>
+    <icon name="web-browser"/>
+  </mime-type>
+</mime-info>

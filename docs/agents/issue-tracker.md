@@ -36,6 +36,16 @@ Use these distinct status boundaries in reports:
 
 Keep the parent-spec boundary: a child implementation PR closes its own implementation ticket, not its parent spec. Completion of one child does not establish completion of the parent's acceptance criteria or authorize closing it. Explicit non-implementation decision/research workflows, including `/wayfinder` below, retain their comment-and-close behavior; an implementation child follows this delivery contract instead.
 
+## Post-merge cleanup
+
+Every authorized PR merge includes cleanup after the merge is observed. GitHub's **Automatically delete head branches** setting owns remote branch deletion; CI remains read-only. Local branches and worktrees require agent cleanup.
+
+1. Read the PR's observed `state`, `baseRefName`, `headRefName`, and `headRefOid` with `gh pr view`. Proceed only for a merged PR targeting `main`; never infer merge from a closed issue or passing checks.
+2. Run `git fetch origin --prune`. Inspect `git worktree list --porcelain`, the ticket branch tip, and `git status --short` in each associated worktree. Preserve dirty worktrees, worktrees in active use, and branch tips with commits not reachable from `origin/main`; report any retained work. For squash/rebase merges, retain a branch whose ancestry cannot prove safe deletion rather than forcing it.
+3. From a retained worktree, remove an idle, clean ticket worktree with `git worktree remove <path>` after confirming its HEAD is reachable from `origin/main`. If using the ticket worktree as the retained checkout, switch it to `main` first; do not remove the current working directory. Leave unrelated worktrees and branches untouched.
+4. With the ticket branch checked out nowhere and its tip reachable from `origin/main`, delete it with `git branch -d <ticket-branch>` from a retained checkout whose HEAD also contains that tip. If deletion is refused, retain the branch and report why; never force removal or discard changes to finish cleanup.
+5. Verify the exact remote head is absent with `git ls-remote --heads origin refs/heads/<ticket-branch>`, and inspect local branches/worktrees. If GitHub retained the remote branch, report it instead of claiming cleanup succeeded. Report cleanup separately from merge completion, listing any retained branches/worktrees and the reason.
+
 ## Parent issues and blockers
 
 Use GitHub native sub-issues and issue dependencies when available:

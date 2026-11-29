@@ -28,13 +28,17 @@ STABLE_SNAPSHOT = {
                      "name": "Dedicated test", "root_id": "root"},
         "mount_path": "/private/test-drive", "cache_bytes": 1024,
         "activated": True, "needs_reconnect": False,
+        "mount": "Unmounted", "mount_identity": [42, 17],
+        "downloads": [{"entry_id": "entry-a", "version": "2", "state": {"Cached": {"bytes": 1}}}],
         "listings": [{
             "folder_id": "root", "state": "Partial", "next_page": "page-2",
             "last_success": 10, "incomplete": True,
             "change_cursor": "cursor-1", "replay_pending": False,
+            "namespace_verified": True, "duplicate_names": [],
+            "verified_names": {"entry-a": "entry-a", "entry-b": "entry-b"},
             "entries": [
                 {"id": identifier, "name": identifier, "mime_type": "text/plain",
-                 "parents": ["root"], "modified_time": None, "size": "1"}
+                 "parents": ["root"], "modified_time": None, "size": "1", "version": "2"}
                 for identifier in ("entry-b", "entry-a")
             ],
         }],
@@ -240,6 +244,30 @@ class AcceptanceStepTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("restart-assert failed", result.stderr)
                 self.assertIn(field, result.stderr)
+
+    def test_restart_retains_streamed_content_and_verified_namespace(self):
+        for field, value in (
+            ("downloads", []), ("mount_identity", [42, 18]),
+        ):
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(STABLE_SNAPSHOT))
+                after["accounts"][0][field] = value
+                result = self.run_step(runner_args=("--restart-check",), action_script=self.prepare_restart(after))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("restart-assert failed", result.stderr)
+                self.assertIn(field, result.stderr)
+
+    def test_pending_mount_or_download_stops_checkpoint_action(self):
+        for mount, downloads in (("Mounting", []), ("Mounted", [{"entry_id": "entry-a", "version": "2", "state": "Downloading"}])):
+            with self.subTest(mount=mount):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                snapshot["accounts"][0].update(mount=mount, downloads=downloads)
+                self.snapshot.write_text(json.dumps(snapshot))
+                self.checkpoint.write_text(json.dumps(snapshot))
+                result = self.run_step()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not settled", result.stderr)
+                self.assertFalse(self.action.exists())
 
     def test_restart_does_not_bypass_explicit_checkpoint(self):
         action = self.prepare_restart(STABLE_SNAPSHOT)

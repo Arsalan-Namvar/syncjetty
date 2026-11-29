@@ -25,6 +25,8 @@ def stable_snapshot(snapshot):
     stable.pop("notice", None)
     for account in stable["accounts"]:
         for listing in account["listings"]:
+            if "duplicate_names" in listing:
+                listing["duplicate_names"].sort()
             listing.pop("last_success", None)
             listing["entries"].sort(key=lambda entry: entry["id"])
         account["listings"].sort(key=lambda listing: listing["folder_id"])
@@ -33,6 +35,10 @@ def stable_snapshot(snapshot):
 
 
 def assert_settled(snapshot):
+    if any(account.get("mount") == "Mounting" or any(
+        download["state"] == "Downloading" for download in account.get("downloads", [])
+    ) for account in snapshot["accounts"]):
+        raise AssertionError("snapshot is not settled (mount/download still loading)")
     if snapshot["authorizing"] or any(
         listing["state"] == "Loading"
         for account in snapshot["accounts"] for listing in account["listings"]
@@ -74,11 +80,23 @@ def public_snapshot(raw):
             raise ValueError("invalid public status collection")
         return value
 
+    def natural(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("invalid public status byte count or identity")
+
+    def variant_state(value, variants):
+        if isinstance(value, dict):
+            fields(value, ("Failed",))
+            text(value["Failed"])
+        elif value not in variants:
+            raise ValueError("invalid public status state")
+
     fields(snapshot, ("accounts", "authorizing", "notice"))
     boolean(snapshot["authorizing"])
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
-        fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"))
+        fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
+               ("mount", "mount_identity", "downloads"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -87,15 +105,42 @@ def public_snapshot(raw):
             raise ValueError("invalid public status cache budget")
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
+        if "mount" in account:
+            variant_state(account["mount"], ("Unmounted", "Mounting", "Mounted"))
+        if account.get("mount_identity") is not None:
+            identity = sequence(account["mount_identity"])
+            if len(identity) != 2:
+                raise ValueError("invalid public status mount identity")
+            for value in identity:
+                natural(value)
+        for download in sequence(account.get("downloads", [])):
+            fields(download, ("entry_id", "version", "state"))
+            text(download["entry_id"])
+            text(download["version"], nullable=True)
+            content = download["state"]
+            if isinstance(content, dict) and "Cached" in content:
+                fields(content, ("Cached",))
+                fields(content["Cached"], ("bytes",))
+                natural(content["Cached"]["bytes"])
+            else:
+                variant_state(content, ("Downloading",))
         for listing in sequence(account["listings"]):
             fields(listing, ("folder_id", "entries", "state", "next_page", "last_success"),
-                   ("change_cursor", "incomplete", "replay_pending"))
+                   ("change_cursor", "incomplete", "replay_pending", "namespace_verified", "duplicate_names", "verified_names"))
             text(listing["folder_id"])
             text(listing["next_page"], nullable=True)
             text(listing.get("change_cursor"), nullable=True)
-            for key in ("incomplete", "replay_pending"):
+            for key in ("incomplete", "replay_pending", "namespace_verified"):
                 if key in listing:
                     boolean(listing[key])
+            for name in sequence(listing.get("duplicate_names", [])):
+                text(name)
+            verified = listing.get("verified_names", {})
+            if not isinstance(verified, dict):
+                raise ValueError("invalid public status verified names")
+            for identifier, name in verified.items():
+                text(identifier)
+                text(name)
             if listing["last_success"] is not None and (
                 type(listing["last_success"]) is not int or listing["last_success"] < 0
             ):
@@ -107,13 +152,14 @@ def public_snapshot(raw):
             elif state not in ("NotStarted", "Loading", "Partial", "Complete"):
                 raise ValueError("invalid public status discovery state")
             for entry in sequence(listing["entries"]):
-                fields(entry, ("id", "name", "mime_type", "parents", "modified_time", "size"))
+                fields(entry, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version",))
                 for key in ("id", "name", "mime_type"):
                     text(entry[key])
                 for parent in sequence(entry["parents"]):
                     text(parent)
                 text(entry["modified_time"], nullable=True)
                 text(entry["size"], nullable=True)
+                text(entry.get("version"), nullable=True)
     return snapshot
 
 

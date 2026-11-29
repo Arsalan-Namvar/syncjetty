@@ -114,6 +114,80 @@ or discovery. All dedicated-account permission gates above and the
 `drive.readonly` scope apply to this slice; they grant no permission for
 remote fixture writes/deletes or additional authorization.
 
+### Durable local workflow
+
+Use `scripts/dev_live.py` for repeated local live tests with the designated
+`syncjetty@gmail.com` account. This address identifies the expected test account;
+it grants neither browser-consent permission nor remote write/delete permission.
+The explicit permission gates and checkpoint rules in the canonical
+[isolated-session commands](#isolated-resumable-live-sessions-37) below still apply.
+
+The CLI is `python scripts/dev_live.py [--profile PATH] [--publisher PATH] COMMAND`.
+Defaults are `${XDG_STATE_HOME:-~/.local/state}/syncjetty-live` for the profile and
+`${XDG_CONFIG_HOME:-~/.config}/syncjetty/publisher.json` for publisher configuration.
+The retained session is `PROFILE/run`; the published binary is
+`PROFILE/bin/syncjetty`. Publisher configuration stays outside the session.
+
+Provision once from an existing owner-private regular, nonsymlink env file:
+
+```sh
+python scripts/dev_live.py provision --from-env /private/path/publisher.env
+python scripts/dev_live.py prepare
+```
+
+The importer accepts only literal shell assignments for
+`SYNCJETTY_GOOGLE_CLIENT_ID` and `SYNCJETTY_GOOGLE_CLIENT_SECRET`, parsed with
+`shlex`, never executed. It writes private JSON containing exactly those two keys.
+Keep values in private files; never copy them into chat or enable shell tracing.
+`prepare` builds the current checkout with the retained publisher configuration
+using `cargo build --locked --bin syncjetty --target-dir PROFILE/target`, publishes
+the binary, and initializes the session only if absent. Subsequent prepares retain
+session identity, isolated keyring namespace, gates, evidence, and SQLite state;
+they update the binary path without starting a daemon, requesting consent, or
+granting permissions.
+
+To retain an older isolated real-provider session instead of initializing a new
+one, stop its owned processes with the existing harness, then adopt it once:
+
+```sh
+python scripts/live_acceptance.py --session /path/to/old-session stop --timeout 15
+python scripts/dev_live.py adopt --session /path/to/old-session
+python scripts/dev_live.py prepare
+```
+
+Adoption requires an absent destination and rejects running owned processes or
+mounts beneath the source session. It moves, rather than copies, the session into
+`PROFILE/run`, preserving its identity, keyring namespace, approvals, evidence,
+and database while rewriting session paths and the keyring helper. Migration may
+retain previously approved mount paths. If a path is missing or replaced, use the
+TUI's `U` / `m` / `y` flow to reapprove the durable location shown by `prepare`;
+mount errors call for mount review, not OAuth setup.
+
+After prepare or adoption, forward existing harness operations through `run`:
+
+```sh
+python scripts/dev_live.py run show
+python scripts/dev_live.py run start --timeout 15
+python scripts/dev_live.py run capture --name retained
+python scripts/dev_live.py run stop --timeout 15
+```
+
+`run` forwards the remaining arguments to `live_acceptance.py` with the retained
+session path; use the canonical commands below for gates, reviewed checkpoints,
+TUI navigation, and result recording, replacing
+`python3 scripts/live_acceptance.py --session "$RUN"` with
+`python scripts/dev_live.py run`. It requires prepare/adoption first and
+never implicitly replaces retained state with a fresh session. Normal reuse
+retains authorization; actual token expiry, revocation, or new scopes may still
+require human consent. `prepare` links the actual existing relative
+`WAYLAND_DISPLAY` socket into the private runtime so desktop access survives
+isolation; it preserves the desktop session environment without Desktop settings
+changes.
+
+For an intentionally fresh isolated session, explicitly use
+`python scripts/live_acceptance.py --session /new/path init --binary /path/to/provisioned/syncjetty --kind real-provider`
+as described below. This is separate from the default retained workflow.
+
 ### Isolated, resumable live sessions (#37)
 
 `scripts/live_acceptance.py` is opt-in bookkeeping around the same fail-fast

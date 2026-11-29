@@ -19,3 +19,7 @@ Before implementing a ticket, create a dedicated branch from `main` named `ticke
 ### Review
 
 Before reviewing a diff, read `docs/reviewer-checklist.md` for Syncjetty's state and surface risks; assess Standards and Spec separately.
+
+### Live Google tests
+
+Before running live Google tests or asking for publisher OAuth values, read [Durable local workflow](docs/publisher-oauth.md#durable-local-workflow).

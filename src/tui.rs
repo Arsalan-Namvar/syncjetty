@@ -1,4 +1,4 @@
-use crate::{Account, Command, DELETION_WARNING, Discovery, Snapshot, ipc::Client};
+use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, Snapshot, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -56,8 +56,9 @@ impl View {
     }
     fn review(&mut self) {
         let Some(account) = self.account() else { self.review = None; return; };
-        if account.activated { self.review = None; return; }
+        if matches!(account.mount, MountState::Mounted | MountState::Mounting) { self.review = None; return; }
         if self.review.as_ref().is_some_and(|review| review.account_id == account.identity.id) { return; }
+        if account.activated && account.mount_identity.is_some() { return; }
         self.review = Some(Review { account_id: account.identity.id.clone(),
             mount: account.mount_path.to_string_lossy().into_owned(),
             cache_gib: (account.cache_bytes / (1024 * 1024 * 1024)).to_string(), editing: None, submitting: false });
@@ -112,10 +113,25 @@ impl View {
                 }
             }
             KeyCode::Char('m') => {
+                if self.review.is_none() {
+                    if let Some(account) = self.account().filter(|account| !matches!(account.mount, MountState::Mounted | MountState::Mounting)) {
+                        self.review = Some(Review { account_id: account.identity.id.clone(), mount: account.mount_path.to_string_lossy().into_owned(), cache_gib: (account.cache_bytes / (1024 * 1024 * 1024)).to_string(), editing: None, submitting: false });
+                    }
+                }
                 if let Some(review) = self.review.as_mut().filter(|review| !review.submitting) { review.editing = Some(Field::Mount); }
             }
             KeyCode::Char('b') => {
                 if let Some(review) = self.review.as_mut().filter(|review| !review.submitting) { review.editing = Some(Field::Cache); }
+            }
+            KeyCode::Char('M') => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    self.send(sender, Command::Mount { account_id: account.identity.id.clone() });
+                }
+            }
+            KeyCode::Char('U') => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    self.send(sender, Command::Unmount { account_id: account.identity.id.clone() });
+                }
             }
             KeyCode::Char('y') => {
                 if let Some(review) = self.review.as_ref().filter(|review| !review.submitting) {
@@ -141,14 +157,19 @@ impl View {
             KeyCode::Enter => {
                 if let Some(account) = self.account().filter(|account| account.activated) {
                     let entry = self.folder().and_then(|(id, _)| account.listings.iter().find(|listing| listing.folder_id == id))
-                        .and_then(|listing| listing.entries.get(self.selected)).filter(|entry| entry.is_folder());
+                        .and_then(|listing| listing.entries.get(self.selected));
                     if let Some(entry) = entry {
                         let account_id = account.identity.id.clone();
-                        let root = account.identity.root_id.clone();
-                        let entry = (entry.id.clone(), entry.name.clone());
-                        self.folders.entry(account_id).or_insert_with(|| vec![(root, "My Drive".into())]).push(entry);
-                        self.selected = 0;
-                        self.browse(sender, false);
+                        if entry.is_folder() {
+                            // Held names still remain navigable in the metadata browser.
+                            let root = account.identity.root_id.clone();
+                            let entry = (entry.id.clone(), entry.name.clone());
+                            self.folders.entry(account_id).or_insert_with(|| vec![(root, "My Drive".into())]).push(entry);
+                            self.selected = 0;
+                            self.browse(sender, false);
+                        } else {
+                            self.send(sender, Command::Open { account_id, entry_id: entry.id.clone() });
+                        }
                     }
                 }
             }
@@ -197,14 +218,33 @@ fn clipped_end(text: &str, width: usize) -> usize {
     end
 }
 
+fn mount_status(account: &Account) -> String {
+    match &account.mount {
+        MountState::Unmounted => "Unmounted - M mounts streamed drive".into(),
+        MountState::Mounting => "Mounting streamed drive; please wait".into(),
+        MountState::Mounted => "Mounted read-only - U safely unmounts".into(),
+        MountState::Failed(error) => format!("Mount failed: {error} - M retries; U safely unmounts"),
+    }
+}
+
+fn content_status(account: &Account, entry: &crate::Entry) -> String {
+    if entry.is_folder() { return "folder".into(); }
+    match account.downloads.iter().find(|download| download.entry_id == entry.id && download.version == entry.version).map(|download| &download.state) {
+        Some(ContentState::Downloading) => "downloading".into(),
+        Some(ContentState::Cached { bytes }) => format!("cached: {bytes} bytes"),
+        Some(ContentState::Failed(error)) => format!("read failed: {error}; Enter retries"),
+        None => "cloud-only".into(),
+    }
+}
+
 fn draw(view: &mut View) -> Result<()> {
     let (width, height) = terminal::size()?;
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive metadata only | no mounted filesystem",
+    for heading in ["Syncjetty | My Drive streamed drive | read-only",
         "c connect | Esc cancel | r reconnect | Tab account | q close interface",
-        "Up/Down select | Enter folder | Backspace parent | n next page | f retry/refresh"] {
+        "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
     view.review_visible = false;
@@ -217,11 +257,11 @@ fn draw(view: &mut View) -> Result<()> {
         if account.needs_reconnect { wrap(&mut lines, "Authorization expired or revoked. Press r to reconnect this account.", width); }
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
-            wrap(&mut lines, "Exposed storage: My Drive metadata only. Future intent: streamed access; nothing is mounted or downloaded now.", width);
+            wrap(&mut lines, "Exposed storage: My Drive streamed read-only filesystem. File reads download on demand; writes are not supported.", width);
             wrap(&mut lines, DELETION_WARNING, width);
-            wrap(&mut lines, &format!("Mount location (future, dedicated empty directory): {}", review.mount), width);
-            wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB)", review.cache_gib), width);
-            wrap(&mut lines, "m edit mount path | b edit cache GiB | y explicitly approve warning and activate metadata", width);
+            wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
+            wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); not enforced yet: downloaded contents are retained.", review.cache_gib), width);
+            wrap(&mut lines, "m edit mount path | b edit cache GiB | y explicitly approve warning and activate streamed drive", width);
             if review.submitting { wrap(&mut lines, "Submitting approval; activation is not accepted until the daemon succeeds.", width); }
             if let Some(field) = review.editing {
                 wrap(&mut lines, match field { Field::Mount => "Editing mount path: Ctrl-U clears; Backspace deletes; type path; Enter/Esc finishes.", Field::Cache => "Editing cache GiB: Ctrl-U clears; Backspace deletes; type digits; Enter/Esc finishes." }, width);
@@ -233,8 +273,9 @@ fn draw(view: &mut View) -> Result<()> {
                 lines.push("Enlarge terminal to read complete review; approval is disabled.".into());
             }
         } else if let Some((folder, name)) = view.folder() {
-            wrap(&mut lines, &format!("Configured mount location (future): {}", account.mount_path.display()), width);
-            wrap(&mut lines, &format!("Configured evictable cache budget: {} bytes", account.cache_bytes), width);
+            let mount = mount_status(account);
+            wrap(&mut lines, &format!("Mount: {mount} | {}", account.mount_path.display()), width);
+            wrap(&mut lines, &format!("Configured cache budget: {} bytes (not enforced; downloads retained)", account.cache_bytes), width);
             let hierarchy = view.folders.get(&account.identity.id)
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
@@ -255,9 +296,15 @@ fn draw(view: &mut View) -> Result<()> {
                     wrap(&mut lines, &status, width);
                     lines.push(format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" }));
                     wrap(&mut lines, &format!("Last successful page check (Unix seconds): {}", listing.last_success.map_or_else(|| "never".into(), |time| time.to_string())), width);
-                    if let Some(entry) = listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1))) {
+                    let selected_entry = listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1)));
+                    let selected_status = selected_entry.map(|entry| {
+                        let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
+                        format!("Selected: {}{hold}", content_status(account, entry))
+                    });
+                    if let Some(entry) = selected_entry {
                         wrap(&mut lines, &format!("Selected ID: {} | type: {} | size: {} | modified: {}", entry.id, entry.mime_type, entry.size.as_deref().unwrap_or("n/a"), entry.modified_time.as_deref().unwrap_or("unknown")), width);
                     }
+                    if let Some(status) = &selected_status { wrap(&mut lines, status, width); }
                     // Browsing must keep the selected entry on screen even when
                     // paths or metadata wrap. Activation reviews deliberately do
                     // not use this compact layout: approval requires every line.
@@ -267,13 +314,14 @@ fn draw(view: &mut View) -> Result<()> {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
                             "c connect | Esc cancel | r reconnect | Tab account | q close".into(),
-                            "Up/Down select | Enter folder | Backspace parent | n next | f retry".into(),
-                            "Syncjetty | My Drive metadata only | no mounted filesystem".into(),
+                            "Enter open/folder | Backspace parent | M mount | U unmount | m reapprove".into(),
+                            format!("Mount: {mount}"),
                         ];
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
-                        for context in [format!("Folder: {hierarchy} | stable ID: {folder}"), status,
-                            format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })] {
+                        let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
+                        for context in selected_status.into_iter().chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
+                            format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
                             if lines.len() >= header_budget { break; }
                             lines.push(context);
                         }
@@ -283,7 +331,8 @@ fn draw(view: &mut View) -> Result<()> {
                     let selected = view.selected.min(listing.entries.len().saturating_sub(1));
                     let start = selected.saturating_sub(visible.saturating_sub(1));
                     for (index, entry) in listing.entries.iter().enumerate().skip(start).take(visible) {
-                        lines.push(format!("{} {} {}", if index == selected { ">" } else { " " }, if entry.is_folder() { "[folder]" } else { "[file]" }, entry.name));
+                        let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
+                        lines.push(format!("{} {} {} | {}{hold}", if index == selected { ">" } else { " " }, if entry.is_folder() { "[folder]" } else { "[file]" }, entry.name, content_status(account, entry)));
                     }
                     if listing.entries.len() > visible { lines.push(format!("Scroll with Up/Down ({}/{})", selected + 1, listing.entries.len())); }
                 }

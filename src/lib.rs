@@ -1,18 +1,19 @@
 mod engine;
+mod filesystem;
 pub mod google;
 pub mod ipc;
 pub mod tui;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use engine::Engine;
 
 pub const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. This metadata-only slice cannot delete or mount files.";
+pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. This read-only streamed drive cannot change or delete cloud files.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -37,6 +38,8 @@ pub struct Entry {
     pub parents: Vec<String>,
     pub modified_time: Option<String>,
     pub size: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 impl Entry {
     pub fn is_folder(&self) -> bool {
@@ -87,6 +90,69 @@ pub struct Listing {
     pub change_cursor: Option<String>,
     #[serde(default)]
     pub replay_pending: bool,
+    #[serde(default)]
+    pub namespace_verified: bool,
+    #[serde(default)]
+    pub duplicate_names: HashSet<String>,
+    #[serde(default)]
+    pub verified_names: HashMap<String, String>,
+}
+
+impl Listing {
+    pub fn namespace_available(&self) -> bool {
+        self.namespace_verified || self.state == Discovery::Complete
+    }
+
+    pub fn hold_reason(&self, entry: &Entry) -> Option<String> {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.contains(['/', '\0']) {
+            Some("Name held: Linux-incompatible name; explicit remote rename required".into())
+        } else if self.duplicate_names.contains(&entry.name) {
+            Some("Name held: duplicate sibling name; explicit remote rename required".into())
+        } else if !self.namespace_available()
+            || (self.state != Discovery::Complete && self.verified_names.get(&entry.id) != Some(&entry.name))
+        {
+            Some("Name held until complete directory discovery rules out duplicates; retry discovery".into())
+        } else { None }
+    }
+
+    pub(crate) fn refresh_namespace(&mut self) {
+        let mut names = HashSet::with_capacity(self.entries.len());
+        self.duplicate_names.clear();
+        for entry in &self.entries {
+            if !names.insert(entry.name.as_str()) {
+                self.duplicate_names.insert(entry.name.clone());
+            }
+        }
+        if self.state == Discovery::Complete {
+            self.namespace_verified = true;
+            self.verified_names = self.entries.iter()
+                .filter(|entry| !self.duplicate_names.contains(&entry.name))
+                .map(|entry| (entry.id.clone(), entry.name.clone())).collect();
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+pub enum MountState {
+    #[default]
+    Unmounted,
+    Mounting,
+    Mounted,
+    Failed(String),
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum ContentState {
+    Downloading,
+    Cached { bytes: u64 },
+    Failed(String),
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct Download {
+    pub entry_id: String,
+    pub version: Option<String>,
+    pub state: ContentState,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -97,6 +163,12 @@ pub struct Account {
     pub activated: bool,
     pub needs_reconnect: bool,
     pub listings: Vec<Listing>,
+    #[serde(default)]
+    pub mount: MountState,
+    #[serde(default)]
+    pub downloads: Vec<Download>,
+    #[serde(default)]
+    pub mount_identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -112,6 +184,9 @@ pub enum Command {
     Cancel,
     Activate { account_id: String, mount_path: PathBuf, cache_bytes: u64, accept_deletion: bool },
     Browse { account_id: String, folder_id: String, more: bool },
+    Mount { account_id: String },
+    Unmount { account_id: String },
+    Open { account_id: String, entry_id: String },
     Snapshot,
 }
 
@@ -127,16 +202,16 @@ impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => write!(f, "Authorization cancelled"),
-            Self::Unauthorized => write!(f, "Authorization expired or revoked; reconnect this account"),
+            Self::Unauthorized => write!(f, "Authorization expired, revoked, or lacks Drive read-only permission; reconnect this account"),
             Self::Unavailable => write!(f, "Google is unavailable; retry when online"),
-            Self::InvalidResponse => write!(f, "Google returned incomplete or invalid metadata"),
+            Self::InvalidResponse => write!(f, "Google returned incomplete or invalid metadata or file contents"),
             Self::Configuration(message) => write!(f, "{message}"),
         }
     }
 }
 impl std::error::Error for ProviderError {}
 
-/// External Google adapter. Only metadata operations exist in this slice.
+/// External Google adapter. Content is published by the caller only after download succeeds.
 #[async_trait]
 pub trait Drive: Send + Sync {
     async fn authorize(&self, cancel: CancellationToken) -> Result<(Identity, Credentials), ProviderError>;
@@ -144,6 +219,11 @@ pub trait Drive: Send + Sync {
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError>;
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError>;
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError>;
+    /// Writes verified, complete contents to a new private partial path. On error,
+    /// the caller must discard any partial file; it must never publish its contents.
+    async fn download(&self, _credentials: &Credentials, _entry: &Entry, _destination: &std::path::Path) -> Result<(), ProviderError> {
+        Err(ProviderError::Configuration("This provider supports metadata only; file downloads are unavailable.".into()))
+    }
 }
 
 /// Secret Service in production; isolated credential storage in acceptance tests.

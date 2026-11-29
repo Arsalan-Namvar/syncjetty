@@ -35,7 +35,7 @@ impl Drive for Google {
     }
     async fn list(&self, value: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         assert_eq!(folder, format!("root-{}", value.access_token));
-        Ok(Page { entries: vec![Entry { id: format!("file-{}", value.access_token), name: "same-name.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("7".into()) }], next_page: None, incomplete: false })
+        Ok(Page { entries: vec![Entry { id: format!("file-{}", value.access_token), name: "same-name.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("7".into()), version: None }], next_page: None, incomplete: false })
     }
 }
 
@@ -73,6 +73,7 @@ async fn cancellation_revocation_and_wrong_identity_reconnect_preserve_account_m
     assert!(!settled(&engine).await.accounts[0].needs_reconnect);
     engine.command(browse()).await.unwrap();
     assert_eq!(settled(&engine).await.accounts[0].listings[0].entries[0].id, "file-alice");
+    assert!(engine.shutdown().await);
 }
 
 #[tokio::test]
@@ -94,6 +95,7 @@ async fn four_accounts_keep_same_named_files_and_credentials_isolated() {
     for account in snapshot.accounts {
         assert_eq!(account.listings[0].entries[0].id, format!("file-{}", account.identity.id));
     }
+    assert!(engine.shutdown().await);
 }
 
 struct DelayedSecrets {
@@ -138,4 +140,5 @@ async fn cancellation_does_not_acknowledge_while_credential_publication_is_in_fl
     engine.command(Command::Activate { account_id: "alice".into(), mount_path: temp.path().join("mount"), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
     engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root-alice".into(), more: false }).await.unwrap();
     assert_eq!(settled(&engine).await.accounts[0].listings[0].entries[0].id, "file-alice");
+    assert!(engine.shutdown().await);
 }

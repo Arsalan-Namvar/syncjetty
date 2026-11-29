@@ -15,7 +15,7 @@ impl Drive for Provider {
     async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
     async fn list(&self, _: &Credentials, _: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         let page: usize = page.unwrap_or("0").parse().unwrap();
-        Ok(Page { entries: (0..1000).map(|index| Entry { id: format!("{page}-{index}"), name: format!("{page}-{index}-{}", "x".repeat(240)), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None }).collect(), next_page: (page < 14).then(|| (page + 1).to_string()), incomplete: false })
+        Ok(Page { entries: (0..1000).map(|index| Entry { id: format!("{page}-{index}"), name: format!("{page}-{index}-{}", "x".repeat(240)), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None }).collect(), next_page: (page < 14).then(|| (page + 1).to_string()), incomplete: false })
     }
 }
 struct Vault;
@@ -49,7 +49,7 @@ async fn large_paginated_inventory_remains_controllable_after_restart() {
     let daemon = ipc::Daemon::acquire().unwrap();
     let path = daemon.state_path().to_owned();
     let engine = Engine::open(&path, deps()).unwrap();
-    let task = tokio::spawn(daemon.serve(engine));
+    let task = tokio::spawn(daemon.serve(engine.clone()));
     let client = ipc::Client::new().unwrap();
     client.request(Command::Connect { reconnect: None }).await.unwrap(); settle(&client).await;
     client.request(Command::Activate { account_id: "account".into(), mount_path: std::env::var_os("SYNCJETTY_MOUNT").unwrap().into(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
@@ -59,12 +59,14 @@ async fn large_paginated_inventory_remains_controllable_after_restart() {
     let snapshot = client.request(Command::Snapshot).await.unwrap();
     assert!(serde_json::to_vec(&snapshot).unwrap().len() > 4 * 1024 * 1024);
     assert_eq!(snapshot.accounts[0].listings[0].entries.last().unwrap().id, "14-999");
+    assert!(engine.shutdown().await);
     task.abort(); let _ = task.await;
     let daemon = ipc::Daemon::acquire().unwrap();
     let engine = Engine::open(&path, deps()).unwrap();
-    let task = tokio::spawn(daemon.serve(engine));
+    let task = tokio::spawn(daemon.serve(engine.clone()));
     let retained = client.request(Command::Cancel).await.unwrap();
     assert_eq!(retained.accounts[0].listings[0].entries.last().unwrap().name, format!("14-999-{}", "x".repeat(240)));
     assert_eq!(retained.accounts[0].listings[0].state, Discovery::Complete);
+    assert!(engine.shutdown().await);
     task.abort(); let _ = task.await;
 }

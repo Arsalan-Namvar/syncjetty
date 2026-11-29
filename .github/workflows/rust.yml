@@ -20,6 +20,12 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           rustup override set 1.100.0
+      - name: Install FUSE runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+          sudo modprobe fuse
+          test -r /dev/fuse && test -w /dev/fuse
       - name: Check all targets
         run: cargo check --all-targets --locked
       - name: Test

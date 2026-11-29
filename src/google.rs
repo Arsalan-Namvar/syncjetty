@@ -1,4 +1,4 @@
-//! Google Drive metadata-only integration and the Linux desktop Secret Service.
+//! Read-only Google Drive integration and the Linux desktop Secret Service.
 //!
 //! OAuth uses the system browser, PKCE and a bounded IPv4 loopback callback.
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
+    path::Path,
     process::{Command as ProcessCommand, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -28,7 +29,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_URL: &str = "https://www.googleapis.com/drive/v3";
-const METADATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.metadata.readonly";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +51,7 @@ impl Google {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(30))
                 .https_only(true)
                 .build()?,
             client_id: option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").filter(|id| !id.trim().is_empty()),
@@ -85,7 +87,7 @@ impl Google {
             ("client_id", client_id),
             ("redirect_uri", redirect.as_str()),
             ("response_type", "code"),
-            ("scope", METADATA_SCOPE),
+            ("scope", DRIVE_SCOPE),
             ("code_challenge", challenge.as_str()),
             ("code_challenge_method", "S256"),
             ("state", state.as_str()),
@@ -157,6 +159,19 @@ impl Google {
             root_id: root.id,
         })
     }
+
+    async fn content_metadata(&self, credentials: &Credentials, entry: &Entry) -> Result<ContentMetadata, ProviderError> {
+        let response = self.client.get(format!("{DRIVE_URL}/files/{}", entry.id))
+            .bearer_auth(&credentials.access_token)
+            .query(&[
+                ("fields", "id,mimeType,version,size,sha256Checksum,trashed,capabilities(canDownload)"),
+                ("supportsAllDrives", "true"),
+            ])
+            .send().await.map_err(|_| ProviderError::Unavailable)?;
+        let metadata: ContentMetadata = metadata_json(response).await?;
+        metadata.verify(entry)?;
+        Ok(metadata)
+    }
 }
 
 #[async_trait]
@@ -205,7 +220,7 @@ impl Drive for Google {
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("q", query.as_str()),
-                ("fields", "files(id,name,mimeType,parents,modifiedTime,size),nextPageToken,incompleteSearch"),
+                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version),nextPageToken,incompleteSearch"),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
                 ("corpora", "user"),
@@ -263,7 +278,7 @@ impl Drive for Google {
                 ("restrictToMyDrive", "true"),
                 ("includeRemoved", "true"),
                 ("includeItemsFromAllDrives", "false"),
-                ("fields", "changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,trashed)),nextPageToken,newStartPageToken"),
+                ("fields", "changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed)),nextPageToken,newStartPageToken"),
             ])
             .send().await.map_err(|_| ProviderError::Unavailable)?;
         if matches!(response.status(), StatusCode::BAD_REQUEST | StatusCode::GONE) {
@@ -307,6 +322,35 @@ impl Drive for Google {
             next_page: listing.next_page_token,
             new_start: listing.new_start_page_token,
         })
+    }
+
+    async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
+        if credentials.access_token.is_empty() {
+            return Err(ProviderError::Unauthorized);
+        }
+        if !valid_id(&entry.id) {
+            return Err(ProviderError::InvalidResponse);
+        }
+        if !ordinary_file(&entry.mime_type) {
+            return Err(unsupported_content());
+        }
+        if entry.version.as_deref().is_none_or(|version| !decimal(version)) {
+            return Err(ProviderError::Configuration("This file has no verified Drive version. Refresh discovery before opening it.".into()));
+        }
+        let before = self.content_metadata(credentials, entry).await?;
+        let response = self.client.get(format!("{DRIVE_URL}/files/{}", entry.id))
+            .bearer_auth(&credentials.access_token)
+            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+            // The metadata client's short total timeout must not limit large files.
+            // The client still enforces a 30-second stall timeout between reads.
+            .timeout(Duration::from_secs(24 * 60 * 60))
+            .send().await.map_err(|_| ProviderError::Unavailable)?;
+        stream_content(response, &before, destination).await?;
+        let after = self.content_metadata(credentials, entry).await?;
+        if before != after {
+            return Err(changed_content());
+        }
+        Ok(())
     }
 }
 
@@ -444,9 +488,12 @@ impl TokenResponse {
     fn credentials(mut self, previous: Option<&str>) -> Result<Credentials, ProviderError> {
         if !self.token_type.eq_ignore_ascii_case("Bearer") || self.access_token.is_empty()
             || self.access_token.len() > MAX_SECRET
-            || self.scope.as_ref().is_some_and(|scopes| !scopes.split_whitespace().any(|scope| scope == METADATA_SCOPE))
         {
             return Err(ProviderError::InvalidResponse);
+        }
+        if self.scope.as_ref().is_some_and(|scopes| !scopes.split_whitespace().any(|scope| scope == DRIVE_SCOPE))
+        {
+            return Err(ProviderError::Unauthorized);
         }
         let refresh_token = self.refresh_token.take()
             .filter(|token| !token.is_empty())
@@ -495,15 +542,148 @@ async fn bounded_body(mut response: Response, max: usize) -> Result<Zeroizing<Ve
 }
 
 async fn metadata_json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T, ProviderError> {
-    let status = response.status();
-    if status == StatusCode::UNAUTHORIZED { return Err(ProviderError::Unauthorized); }
-    if !status.is_success() {
-        return Err(if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
-            ProviderError::Unavailable
-        } else { ProviderError::InvalidResponse });
-    }
+    let response = check_drive_response(response).await?;
     let body = bounded_body(response, MAX_METADATA_RESPONSE).await?;
     serde_json::from_slice(&body).map_err(|_| ProviderError::InvalidResponse)
+}
+
+#[derive(Deserialize)]
+struct DriveErrorResponse { error: DriveError }
+#[derive(Deserialize)]
+struct DriveError {
+    #[serde(default)]
+    errors: Vec<DriveErrorReason>,
+}
+#[derive(Deserialize)]
+struct DriveErrorReason { reason: String }
+
+async fn check_drive_response(response: Response) -> Result<Response, ProviderError> {
+    match response.status() {
+        StatusCode::UNAUTHORIZED => Err(ProviderError::Unauthorized),
+        StatusCode::FORBIDDEN => {
+            let insufficient_scope = response.headers().get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("insufficient_scope"));
+            let body = bounded_body(response, MAX_METADATA_RESPONSE).await?;
+            let error = serde_json::from_slice::<DriveErrorResponse>(&body).ok();
+            let reasons = error.as_ref().map(|error| error.error.errors.as_slice()).unwrap_or_default();
+            if insufficient_scope || reasons.iter().any(|error| error.reason == "insufficientPermissions") {
+                Err(ProviderError::Unauthorized)
+            } else if reasons.iter().any(|error| matches!(error.reason.as_str(), "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded")) {
+                Err(ProviderError::Unavailable)
+            } else {
+                Err(ProviderError::Configuration("Google denied permission to read this file. Check sharing and download restrictions.".into()))
+            }
+        }
+        StatusCode::NOT_FOUND => Err(ProviderError::Configuration("This file is unavailable or Google no longer permits this account to read it.".into())),
+        StatusCode::TOO_MANY_REQUESTS => Err(ProviderError::Unavailable),
+        status if status.is_server_error() => Err(ProviderError::Unavailable),
+        status if status.is_success() => Ok(response),
+        _ => Err(ProviderError::InvalidResponse),
+    }
+}
+
+fn ordinary_file(mime: &str) -> bool {
+    !mime.is_empty() && !mime.starts_with("application/vnd.google-apps.")
+}
+
+fn decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn unsupported_content() -> ProviderError {
+    ProviderError::Configuration("Only ordinary Drive files can be downloaded. Folders, shortcuts and native Google documents are not supported for streamed reads.".into())
+}
+
+fn changed_content() -> ProviderError {
+    ProviderError::Configuration("This file changed on Google Drive. Refresh discovery before opening it; changed contents were not cached.".into())
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ContentMetadata {
+    id: String,
+    mime_type: String,
+    version: Option<String>,
+    size: Option<String>,
+    sha256_checksum: Option<String>,
+    trashed: bool,
+    capabilities: DownloadCapabilities,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DownloadCapabilities { can_download: bool }
+
+impl ContentMetadata {
+    fn verify(&self, entry: &Entry) -> Result<(), ProviderError> {
+        if self.id != entry.id || self.trashed {
+            return Err(ProviderError::Configuration("This Drive file was removed or is no longer readable.".into()));
+        }
+        if !self.capabilities.can_download {
+            return Err(ProviderError::Configuration("Google does not permit downloading this file. Ask its owner to allow downloads.".into()));
+        }
+        if !ordinary_file(&self.mime_type) {
+            return Err(unsupported_content());
+        }
+        if self.version.as_deref().is_none_or(|version| !decimal(version)) {
+            return Err(ProviderError::InvalidResponse);
+        }
+        if self.version != entry.version || self.mime_type != entry.mime_type
+            || entry.size.as_ref().is_some_and(|size| Some(size) != self.size.as_ref())
+        {
+            return Err(changed_content());
+        }
+        self.bytes()?;
+        if self.sha256_checksum.as_ref().is_some_and(|checksum| checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+            return Err(ProviderError::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<u64, ProviderError> {
+        self.size.as_deref().filter(|size| decimal(size))
+            .and_then(|size| size.parse().ok()).ok_or(ProviderError::InvalidResponse)
+    }
+}
+
+async fn stream_content(response: Response, metadata: &ContentMetadata, destination: &Path) -> Result<(), ProviderError> {
+    let mut response = check_drive_response(response).await?;
+    let expected = metadata.bytes()?;
+    if response.status() != StatusCode::OK
+        || response.content_length().is_some_and(|length| length != expected)
+    {
+        return Err(ProviderError::InvalidResponse);
+    }
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(destination).await.map_err(|_| local_content_error())?;
+    let mut bytes = 0u64;
+    let mut checksum = metadata.sha256_checksum.as_ref().map(|_| Sha256::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| ProviderError::Unavailable)? {
+        bytes = bytes.checked_add(chunk.len() as u64).filter(|bytes| *bytes <= expected)
+            .ok_or(ProviderError::InvalidResponse)?;
+        if let Some(checksum) = &mut checksum {
+            checksum.update(&chunk);
+        }
+        file.write_all(&chunk).await.map_err(|_| local_content_error())?;
+    }
+    if bytes != expected {
+        return Err(ProviderError::InvalidResponse);
+    }
+    if let (Some(expected), Some(checksum)) = (&metadata.sha256_checksum, checksum) {
+        let matches = checksum.finalize().iter().enumerate().all(|(index, byte)| {
+            u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16).ok() == Some(*byte)
+        });
+        if !matches {
+            return Err(ProviderError::Configuration("Google file checksum verification failed; incomplete or corrupt contents were not cached.".into()));
+        }
+    }
+    file.sync_all().await.map_err(|_| local_content_error())?;
+    Ok(())
+}
+
+fn local_content_error() -> ProviderError {
+    ProviderError::Configuration("Cannot write the private download file. Check available disk space and cache permissions.".into())
 }
 
 #[derive(Deserialize)]
@@ -551,6 +731,7 @@ struct DriveFile {
     parents: Vec<String>,
     modified_time: Option<String>,
     size: Option<String>,
+    version: Option<String>,
     #[serde(default)]
     trashed: bool,
 }
@@ -564,6 +745,7 @@ impl DriveFile {
             parents: self.parents,
             modified_time: self.modified_time,
             size: self.size,
+            version: self.version,
         }
     }
 }

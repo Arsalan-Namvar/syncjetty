@@ -1,4 +1,8 @@
-"""PTY acceptance driver: real Rust TUI, real IPC/SQLite, controlled Drive adapter."""
+"""PTY acceptance: real TUI/IPC/SQLite/FUSE, controlled Drive and isolated opener.
+
+The opener proves mounted-file reads, not default desktop application behavior.
+Set SYNCJETTY_SKIP_FUSE=1 only for an explicitly metadata-only CI run.
+"""
 import errno
 import fcntl
 import os
@@ -19,7 +23,21 @@ runtime.mkdir(mode=0o700)
 populated = root / "populated"
 populated.mkdir()
 (populated / "keep.txt").write_bytes(b"untouched user contents")
-env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / "state"))
+fixture_bin = root / "bin"
+fixture_bin.mkdir()
+opener = fixture_bin / "xdg-open"
+opener.write_text("#!" + sys.executable + "\n" + '''import os, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+contents = path.read_bytes()
+assert contents == b"streamed bytes\\0not metadata\\n", contents
+root = pathlib.Path(os.environ["SYNCJETTY_OPENER_ROOT"])
+(root / "opened-bytes").write_bytes(contents)
+(root / "opened-path").write_text(str(path))
+''')
+opener.chmod(0o700)
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / "state"),
+           PATH=str(fixture_bin) + os.pathsep + os.environ["PATH"], SYNCJETTY_OPENER_ROOT=str(root))
+exercise_fuse = os.environ.get("SYNCJETTY_SKIP_FUSE") != "1"
 
 
 def launch():
@@ -109,11 +127,31 @@ try:
     expect("Documents")
     expect("available (n)")
     key(b"n")
-    expect("Incomplete discovery")
+    expect("Complete discovery")
     expect("second-page.txt")
     key(b"\r")
+    expect("cloud-only")
+    if exercise_fuse:
+        expect("Mounted read-only")
+        key(b"\r")
+        expect("read failed:")
+        key(b"\r")
+        expect("cached: 28 bytes")
+        deadline = time.monotonic() + 8
+        while not (root / "opened-bytes").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (root / "opened-bytes").read_bytes() == b"streamed bytes\0not metadata\n"
+        assert (root / "opened-path").read_text() == str(root / "名前-é-drive" / "Documents" / "nested.txt")
+        key(b"U")
+        expect("Unmounted - M mounts")
+        key(b"m\x15" + str(root / "reapproved-drive").encode() + b"\r")
+        expect("PENDING ACTIVATION")
+        key(b"y")
+        expect("Mounted read-only")
+    key(b"\x1b[B")
+    expect("Held from mount:")
     expect("nested.txt")
-    key(b"\x1b[B\r")
+    key(b"\r")
     expect("> [file] viewport-first.txt")
     resize(10, 80)
     expect("alice@example.test")
@@ -128,14 +166,23 @@ try:
     expect("nested.txt")
     key(b"\x7f")
     expect("second-page.txt")
+    key(b"U")
+    expect("Unmounted - M mounts")
     close()
     master, process = launch()
     buffer = b""
     expect("alice@example.test")
     expect("second-page.txt")
-    expect("no mounted filesystem")
+    if exercise_fuse:
+        expect("Mounted read-only")
+    key(b"U")
+    expect("Unmounted - M mounts")
     close()
-    print("Observed real TUI: cancellation, provider failure, activation rejection/review, 2 GiB cache, loading, pagination, nested browsing, close and restart retention")
+    print("Observed real TUI: cancellation, provider failure, activation review, cache-budget limitation, pagination, held-name metadata browsing, close/restart retention")
+    if exercise_fuse:
+        print("Isolated opener evidence: Enter opened an actual FUSE file, first read failed visibly, retry returned exact bytes, cached status, safe unmount/remount; not default desktop application proof")
+    else:
+        print("SKIPPED mounted-file/opener evidence: SYNCJETTY_SKIP_FUSE=1")
 finally:
     if process.poll() is None:
         os.killpg(process.pid, signal.SIGKILL)

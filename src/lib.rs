@@ -219,6 +219,8 @@ pub struct NameMetadata {
     pub entry: Entry,
     pub can_rename: bool,
     pub can_download: bool,
+    /// Strong provider-issued entity tag for the same metadata representation;
+    /// never a Drive version number. Missing validators permit inspection only.
     pub revision: Option<String>,
 }
 

@@ -14,21 +14,25 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     path::Path,
+    pin::Pin,
     process::{Command as ProcessCommand, Stdio},
     sync::mpsc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     process::Command as AsyncCommand,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_URL: &str = "https://www.googleapis.com/drive/v3";
+const DRIVE_V2_URL: &str = "https://www.googleapis.com/drive/v2";
+const UPLOAD_V2_URL: &str = "https://www.googleapis.com/upload/drive/v2";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,9 +44,11 @@ const MAX_SECRET: usize = 16 * 1024;
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
 const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
 const REMOTE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
+const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
 
 pub struct Google {
     client: Client,
+    upload_client: Client,
     client_id: Option<&'static str>,
     client_secret: Option<&'static str>,
     #[cfg(test)]
@@ -59,12 +65,22 @@ impl Google {
                 .read_timeout(Duration::from_secs(30))
                 .https_only(true)
                 .build()?,
+            upload_client: Self::upload_client_builder().https_only(true).build()?,
             client_id: option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").filter(|id| !id.trim().is_empty()),
             client_secret: option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET")
                 .filter(|secret| !secret.is_empty()),
             #[cfg(test)]
             endpoint: None,
         })
+    }
+
+    fn upload_client_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            // A read timeout also covers waiting for response headers while
+            // sending the body, so healthy streaming uploads need their own client.
+            .timeout(Duration::from_secs(24 * 60 * 60))
     }
 
     fn drive_url(&self) -> &str {
@@ -77,6 +93,18 @@ impl Google {
         #[cfg(test)]
         if let Some(endpoint) = &self.endpoint { return endpoint; }
         UPLOAD_URL
+    }
+
+    fn metadata_url(&self) -> &str {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.endpoint { return endpoint; }
+        DRIVE_V2_URL
+    }
+
+    fn update_url(&self) -> &str {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.endpoint { return endpoint; }
+        UPLOAD_V2_URL
     }
 
     fn client_id(&self) -> Result<&'static str, ProviderError> {
@@ -199,10 +227,10 @@ impl Google {
         if !valid_id(entry_id) {
             return Err(ProviderError::InvalidResponse);
         }
-        let response = self.client.get(format!("{}/files/{entry_id}", self.drive_url()))
+        let response = self.client.get(format!("{}/files/{entry_id}", self.metadata_url()))
             .bearer_auth(&credentials.access_token)
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .query(&[("fields", REMOTE_FIELDS), ("supportsAllDrives", "true")])
+            .query(&[("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
             .send().await.map_err(|_| ProviderError::Unavailable)?;
         inspected_response(response, entry_id).await
     }
@@ -214,30 +242,31 @@ impl Google {
         if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
             return Err(ProviderError::InvalidResponse);
         }
-        // Do not pair a later GET's validator with an earlier response's metadata.
-        // If the upload response omits ETag, fetch metadata and ETag together and
-        // require exactly the version returned by the completed mutation.
-        let revision = response_revision(&response)?;
-        let body = bounded_body(response, MAX_METADATA_RESPONSE).await?;
-        let metadata: InspectedMetadata = serde_json::from_slice(&body).map_err(|_| ProviderError::InvalidResponse)?;
-        if metadata.file.id != request.entry.id || metadata.file.trashed
-            || metadata.file.version.as_deref().is_none_or(|version| !decimal(version))
-        {
-            return Err(ProviderError::InvalidResponse);
-        }
-        let completed_version = metadata.file.version.clone();
-        let inspected = if let Some(revision) = revision {
-            metadata.into_inspected(&request.entry.id, revision)?
+        // v3 creates have no resource ETag. Pair a fresh v2 resource's ETag
+        // with that same resource's metadata, only at the completed version.
+        let inspected = if request.expected_revision.is_some() {
+            let metadata: V2Metadata = serde_json::from_slice(&bounded_body(response, MAX_METADATA_RESPONSE).await?)
+                .map_err(|_| ProviderError::InvalidResponse)?;
+            metadata.into_inspected(&request.entry.id)?
         } else {
+            let metadata: InspectedMetadata = serde_json::from_slice(&bounded_body(response, MAX_METADATA_RESPONSE).await?)
+                .map_err(|_| ProviderError::InvalidResponse)?;
+            if metadata.file.id != request.entry.id || metadata.file.trashed
+                || metadata.file.version.as_deref().is_none_or(|version| !decimal(version))
+            {
+                return Err(ProviderError::InvalidResponse);
+            }
             let inspected = self.remote_metadata(credentials, &request.entry.id).await?;
-            if inspected.remote.entry.version != completed_version {
+            if inspected.remote.entry.version != metadata.file.version {
                 return Err(ProviderError::Conflict);
             }
             inspected
         };
         let entry = &inspected.remote.entry;
         if entry.name != request.entry.name || entry.parents != request.entry.parents
-            || entry.mime_type != request.entry.mime_type
+            || (entry.mime_type != request.entry.mime_type
+                && !(request.expected_revision.is_none() && request.entry.mime_type == "application/octet-stream"
+                    && ordinary_file(&entry.mime_type)))
             || (!entry.is_folder() && entry.size != request.entry.size)
         {
             return Err(ProviderError::Conflict);
@@ -314,13 +343,12 @@ impl Drive for Google {
         {
             return Err(ProviderError::InvalidResponse);
         }
-        let creating = request.expected_revision.is_none();
         if let Some(revision) = &request.expected_revision {
             if !strong_revision(revision) {
                 return Err(ProviderError::Conflict);
             }
             let current = self.inspect(credentials, &entry.id).await?;
-            if current.revision != *revision || current.entry.version != entry.version
+            if current.revision != *revision
                 || current.entry.parents != entry.parents || current.entry.name != entry.name
                 || current.entry.mime_type != entry.mime_type
             {
@@ -341,12 +369,8 @@ impl Drive for Google {
                 return Err(ProviderError::PermissionDenied("Google does not permit creating files in this folder. Check its sharing permissions.".into()));
             }
         }
-        let metadata = if creating {
-            serde_json::json!({"id": &entry.id, "name": &entry.name, "mimeType": &entry.mime_type, "parents": &entry.parents})
-        } else {
-            // Saving contents must not rename or move the remote item.
-            serde_json::json!({})
-        };
+        let metadata = serde_json::json!({"id": &entry.id, "name": &entry.name,
+            "mimeType": &entry.mime_type, "parents": &entry.parents});
         if entry.is_folder() {
             let response = self.client.post(format!("{}/files", self.drive_url()))
                 .bearer_auth(&credentials.access_token)
@@ -363,18 +387,29 @@ impl Drive for Google {
         if !source_metadata.is_file() || entry.size.as_deref().and_then(|size| size.parse::<u64>().ok()) != Some(size) {
             return Err(upload_source_error());
         }
-        let mut initiation = if creating {
-            self.client.post(format!("{}/files", self.upload_url()))
-        } else {
-            self.client.patch(format!("{}/files/{}", self.upload_url(), entry.id))
-        }.bearer_auth(&credentials.access_token)
+        if let Some(revision) = &request.expected_revision {
+            // A resumable initiation condition is not a documented final-commit
+            // condition. Replace existing contents in one conditional request.
+            let (reader, mut checksum) = UploadSource::new(file, size);
+            let response = self.upload_client.put(format!("{}/files/{}", self.update_url(), entry.id))
+                .bearer_auth(&credentials.access_token)
+                .query(&[("uploadType", "media"), ("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
+                .header(reqwest::header::IF_MATCH, revision)
+                .header(reqwest::header::CONTENT_TYPE, &entry.mime_type)
+                .header(reqwest::header::CONTENT_LENGTH, size)
+                .timeout(Duration::from_secs(24 * 60 * 60))
+                .body(reqwest::Body::wrap_stream(ReaderStream::new(reader)))
+                .send().await.map_err(|_| ProviderError::Unavailable)?;
+            let response = check_drive_response(response).await?;
+            let checksum = checksum.try_recv().map_err(|_| upload_source_error())?;
+            return self.completed_upload(credentials, response, request, Some(&checksum)).await;
+        }
+        let initiation = self.client.post(format!("{}/files", self.upload_url()))
+            .bearer_auth(&credentials.access_token)
             .query(&[("uploadType", "resumable"), ("fields", REMOTE_FIELDS), ("supportsAllDrives", "true")])
             .header("X-Upload-Content-Type", &entry.mime_type)
             .header("X-Upload-Content-Length", size)
             .json(&metadata);
-        if let Some(revision) = &request.expected_revision {
-            initiation = initiation.header(reqwest::header::IF_MATCH, revision);
-        }
         let response = initiation.send().await.map_err(|_| ProviderError::Unavailable)?;
         let response = check_drive_response(response).await?;
         if response.status() != StatusCode::OK {
@@ -396,12 +431,6 @@ impl Drive for Google {
                 .body(chunk);
             if size != 0 {
                 upload = upload.header(reqwest::header::CONTENT_RANGE, format!("bytes {offset}-{}/{size}", end - 1));
-            }
-            // The initiation check alone cannot protect a race during transfer.
-            // Keep the exact provider validator on every PUT, including commit;
-            // never retry without it or substitute Drive's output-only version.
-            if let Some(revision) = &request.expected_revision {
-                upload = upload.header(reqwest::header::IF_MATCH, revision);
             }
             let response = upload.send().await.map_err(|_| ProviderError::Unavailable)?;
             if end == size {
@@ -808,6 +837,43 @@ async fn check_drive_response(response: Response) -> Result<Response, ProviderEr
 struct GeneratedIds { ids: Vec<String>, space: String }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2Metadata {
+    id: String,
+    title: String,
+    mime_type: String,
+    #[serde(default)]
+    parents: Vec<V2Parent>,
+    modified_date: Option<String>,
+    file_size: Option<String>,
+    version: Option<String>,
+    labels: V2Labels,
+    etag: Option<String>,
+    sha256_checksum: Option<String>,
+    capabilities: WriteCapabilities,
+}
+
+#[derive(Deserialize)]
+struct V2Parent { id: String }
+
+#[derive(Deserialize)]
+struct V2Labels { trashed: bool }
+
+impl V2Metadata {
+    fn into_inspected(self, expected_id: &str) -> Result<InspectedFile, ProviderError> {
+        let revision = self.etag.filter(|etag| strong_revision(etag)).ok_or_else(missing_revision)?;
+        InspectedMetadata {
+            file: DriveFile { id: self.id, name: self.title, mime_type: self.mime_type,
+                parents: self.parents.into_iter().map(|parent| parent.id).collect(),
+                modified_time: self.modified_date, size: self.file_size, version: self.version,
+                trashed: self.labels.trashed },
+            sha256_checksum: self.sha256_checksum,
+            capabilities: self.capabilities,
+        }.into_inspected(expected_id, revision)
+    }
+}
+
+#[derive(Deserialize)]
 struct InspectedMetadata {
     #[serde(flatten)]
     file: DriveFile,
@@ -855,10 +921,9 @@ async fn inspected_response(response: Response, expected_id: &str) -> Result<Ins
     if response.status() != StatusCode::OK {
         return Err(ProviderError::InvalidResponse);
     }
-    let revision = response_revision(&response)?.ok_or_else(missing_revision)?;
     let body = bounded_body(response, MAX_METADATA_RESPONSE).await?;
-    let metadata: InspectedMetadata = serde_json::from_slice(&body).map_err(|_| ProviderError::InvalidResponse)?;
-    metadata.into_inspected(expected_id, revision)
+    let metadata: V2Metadata = serde_json::from_slice(&body).map_err(|_| ProviderError::InvalidResponse)?;
+    metadata.into_inspected(expected_id)
 }
 
 fn strong_revision(revision: &str) -> bool {
@@ -866,13 +931,6 @@ fn strong_revision(revision: &str) -> bool {
         && revision.as_bytes()[1..revision.len() - 1].iter().all(|byte| matches!(*byte, 0x21 | 0x23..=0x7e | 0x80..=0xff))
 }
 
-fn response_revision(response: &Response) -> Result<Option<String>, ProviderError> {
-    response.headers().get(reqwest::header::ETAG).map(|header| {
-        let revision = header.to_str().map_err(|_| ProviderError::InvalidResponse)?;
-        if !strong_revision(revision) { return Err(missing_revision()); }
-        Ok(revision.to_owned())
-    }).transpose()
-}
 
 fn missing_revision() -> ProviderError {
     ProviderError::Configuration("Google did not return a strong file ETag. Upload is held rather than risk an unconditional overwrite.".into())
@@ -898,6 +956,48 @@ fn checksum_matches(expected: &str, checksum: &[u8]) -> bool {
     expected.len() == checksum.len() * 2 && checksum.iter().enumerate().all(|(index, byte)| {
         u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16).ok() == Some(*byte)
     })
+}
+
+struct UploadSource {
+    file: tokio::io::Take<tokio::fs::File>,
+    remaining: u64,
+    checksum: Sha256,
+    completed: Option<tokio::sync::oneshot::Sender<[u8; 32]>>,
+}
+
+impl UploadSource {
+    fn new(file: tokio::fs::File, size: u64) -> (Self, tokio::sync::oneshot::Receiver<[u8; 32]>) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut source = Self { file: file.take(size), remaining: size, checksum: Sha256::new(), completed: Some(sender) };
+        if size == 0 { source.finish(); }
+        (source, receiver)
+    }
+
+    fn finish(&mut self) {
+        if let Some(sender) = self.completed.take() {
+            let checksum = std::mem::take(&mut self.checksum).finalize();
+            let _ = sender.send(checksum.into());
+        }
+    }
+}
+
+impl AsyncRead for UploadSource {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        match Pin::new(&mut self.file).poll_read(cx, buffer) {
+            Poll::Ready(Ok(())) => {
+                let bytes = &buffer.filled()[before..];
+                if bytes.is_empty() && self.remaining != 0 && buffer.remaining() != 0 {
+                    return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                self.checksum.update(bytes);
+                self.remaining -= bytes.len() as u64;
+                if self.remaining == 0 { self.finish(); }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
 }
 
 fn upload_source_error() -> ProviderError {
@@ -1187,10 +1287,11 @@ mod upload_tests {
         status: u16,
         headers: Vec<(&'static str, String)>,
         response: Value,
+        response_delay: Duration,
     }
 
     fn step(method: &'static str, path: &'static str, response: Value) -> Step {
-        Step { method, path, condition: None, body: None, bytes: None, status: 200, headers: vec![], response }
+        Step { method, path, condition: None, body: None, bytes: None, status: 200, headers: vec![], response, response_delay: Duration::ZERO }
     }
 
     async fn transport(mut steps: Vec<Step>) -> (Google, tokio::task::JoinHandle<()>) {
@@ -1224,6 +1325,16 @@ mod upload_tests {
                     .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned())).collect();
                 assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer controlled-account"));
                 assert_eq!(headers.get("if-match").map(String::as_str), step.condition);
+                let url = Url::parse(&format!("http://controlled{target}")).unwrap();
+                let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                if step.method == "GET" && !step.path.ends_with("generateIds") {
+                    assert_eq!(query.get("fields").map(String::as_str), Some(REMOTE_V2_FIELDS));
+                }
+                if step.method == "PUT" && step.condition.is_some() {
+                    assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
+                    assert_eq!(query.get("fields").map(String::as_str), Some(REMOTE_V2_FIELDS));
+                    assert!(!headers.contains_key("content-range"));
+                }
                 let length = headers.get("content-length").map(|length| length.parse::<usize>().unwrap()).unwrap_or(0);
                 while request.len() - header_end < length {
                     let mut bytes = [0; 8192];
@@ -1234,6 +1345,7 @@ mod upload_tests {
                 let body = &request[header_end..header_end + length];
                 if let Some(expected) = step.body { assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), expected); }
                 if let Some(expected) = step.bytes { assert_eq!(body, expected); }
+                tokio::time::sleep(step.response_delay).await;
                 let body = serde_json::to_vec(&step.response).unwrap();
                 let mut response = format!("HTTP/1.1 {} Controlled\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", step.status, body.len());
                 for (name, value) in step.headers { response.push_str(&format!("{name}: {value}\r\n")); }
@@ -1244,6 +1356,7 @@ mod upload_tests {
         });
         (Google {
             client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap(),
+            upload_client: Google::upload_client_builder().no_proxy().build().unwrap(),
             client_id: None, client_secret: None, endpoint: Some(endpoint),
         }, server)
     }
@@ -1260,6 +1373,20 @@ mod upload_tests {
             "capabilities": {"canEdit": true, "canModifyContent": true, "canAddChildren": folder}})
     }
 
+    fn v2_metadata(id: &str, version: &str, folder: bool) -> Value {
+        let mut metadata = file_metadata(id, version, folder);
+        let object = metadata.as_object_mut().unwrap();
+        let name = object.remove("name").unwrap();
+        object.insert("title".into(), name);
+        let size = object.remove("size").unwrap();
+        object.insert("fileSize".into(), size);
+        object.remove("trashed");
+        object.insert("labels".into(), json!({"trashed": false}));
+        object.insert("parents".into(), json!([{"id": "parent"}]));
+        object.insert("etag".into(), json!(format!("\"etag-{version}\"")));
+        metadata
+    }
+
     fn upload_request(create: bool) -> UploadRequest {
         UploadRequest { entry: Entry { id: "reserved-id".into(), name: "note.txt".into(), mime_type: "text/plain".into(),
             parents: vec!["parent".into()], modified_time: None, size: Some("3".into()), version: if create { None } else { Some("7".into()) } },
@@ -1268,8 +1395,7 @@ mod upload_tests {
 
     #[tokio::test]
     async fn inspect_preserves_real_version_validator_and_capabilities() {
-        let mut get = step("GET", "/upload/drive/v3/files/reserved-id", file_metadata("reserved-id", "7", false));
-        get.headers.push(("ETag", "\"etag-7\"".into()));
+        let get = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
         let (google, server) = transport(vec![get]).await;
         let remote = google.inspect(&credentials(), "reserved-id").await.unwrap();
         assert_eq!(remote.entry.version.as_deref(), Some("7"));
@@ -1282,15 +1408,14 @@ mod upload_tests {
     #[tokio::test]
     async fn reserved_file_create_uses_exact_identity_parent_and_verified_bytes() {
         let reserve = step("GET", "/upload/drive/v3/files/generateIds", json!({"ids": ["reserved-id"], "space": "drive"}));
-        let mut parent = step("GET", "/upload/drive/v3/files/parent", file_metadata("parent", "2", true));
-        parent.headers.push(("ETag", "\"parent-2\"".into()));
+        let parent = step("GET", "/upload/drive/v3/files/parent", v2_metadata("parent", "2", true));
         let mut initiate = step("POST", "/upload/drive/v3/files", Value::Null);
         initiate.body = Some(json!({"id":"reserved-id", "name":"note.txt", "mimeType":"text/plain", "parents":["parent"]}));
         initiate.headers.push(("Location", String::new()));
         let mut finish = step("PUT", "/upload/drive/v3/files", file_metadata("reserved-id", "1", false));
         finish.bytes = Some(b"abc".to_vec());
-        finish.headers.push(("ETag", "\"created-1\"".into()));
-        let (google, server) = transport(vec![reserve, parent, initiate, finish]).await;
+        let after = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "1", false));
+        let (google, server) = transport(vec![reserve, parent, initiate, finish, after]).await;
         assert_eq!(google.reserve_id(&credentials()).await.unwrap(), "reserved-id");
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("pending");
@@ -1298,23 +1423,18 @@ mod upload_tests {
         let remote = google.upload(&credentials(), &upload_request(true), &source).await.unwrap();
         assert_eq!(remote.entry.id, "reserved-id");
         assert_eq!(remote.entry.parents, ["parent"]);
-        assert_eq!(remote.revision, "\"created-1\"");
+        assert_eq!(remote.revision, "\"etag-1\"");
         server.await.unwrap();
     }
 
     #[tokio::test]
     async fn conditional_update_rejects_stale_commit_without_unconditional_retry() {
-        let mut current = step("GET", "/upload/drive/v3/files/reserved-id", file_metadata("reserved-id", "7", false));
-        current.headers.push(("ETag", "\"etag-7\"".into()));
-        let mut initiate = step("PATCH", "/upload/drive/v3/files/reserved-id", Value::Null);
-        initiate.condition = Some("\"etag-7\"");
-        initiate.body = Some(json!({}));
-        initiate.headers.push(("Location", String::new()));
-        let mut finish = step("PUT", "/upload/drive/v3/files", json!({"error":{"errors":[{"reason":"conditionNotMet"}]}}));
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", json!({"error":{"errors":[{"reason":"conditionNotMet"}]}}));
         finish.condition = Some("\"etag-7\"");
         finish.bytes = Some(b"abc".to_vec());
         finish.status = 412;
-        let (google, server) = transport(vec![current, initiate, finish]).await;
+        let (google, server) = transport(vec![current, finish]).await;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("pending");
         tokio::fs::write(&source, b"abc").await.unwrap();
@@ -1325,12 +1445,11 @@ mod upload_tests {
 
     #[tokio::test]
     async fn folder_create_uses_json_without_opening_a_content_source() {
-        let mut parent = step("GET", "/upload/drive/v3/files/parent", file_metadata("parent", "2", true));
-        parent.headers.push(("ETag", "\"parent-2\"".into()));
+        let parent = step("GET", "/upload/drive/v3/files/parent", v2_metadata("parent", "2", true));
         let mut create = step("POST", "/upload/drive/v3/files", file_metadata("reserved-id", "1", true));
         create.body = Some(json!({"id":"reserved-id", "name":"folder", "mimeType":"application/vnd.google-apps.folder", "parents":["parent"]}));
-        create.headers.push(("ETag", "\"folder-1\"".into()));
-        let (google, server) = transport(vec![parent, create]).await;
+        let after = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "1", true));
+        let (google, server) = transport(vec![parent, create, after]).await;
         let mut request = upload_request(true);
         request.entry.name = "folder".into();
         request.entry.mime_type = "application/vnd.google-apps.folder".into();
@@ -1343,8 +1462,9 @@ mod upload_tests {
     #[tokio::test]
     async fn missing_or_weak_validators_hold_instead_of_inventing_a_revision() {
         for validator in [None, Some("W/\"weak\"")] {
-            let mut get = step("GET", "/upload/drive/v3/files/reserved-id", file_metadata("reserved-id", "7", false));
-            if let Some(validator) = validator { get.headers.push(("ETag", validator.into())); }
+            let mut metadata = v2_metadata("reserved-id", "7", false);
+            metadata["etag"] = validator.map_or(Value::Null, |value| json!(value));
+            let get = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
             let (google, server) = transport(vec![get]).await;
             assert!(matches!(google.inspect(&credentials(), "reserved-id").await, Err(ProviderError::Configuration(_))));
             server.await.unwrap();
@@ -1352,19 +1472,116 @@ mod upload_tests {
     }
 
     #[tokio::test]
-    async fn conditional_update_returns_only_verified_completed_metadata() {
-        let mut current = step("GET", "/upload/drive/v3/files/reserved-id", file_metadata("reserved-id", "7", false));
-        current.headers.push(("ETag", "\"etag-7\"".into()));
-        let mut initiate = step("PATCH", "/upload/drive/v3/files/reserved-id", Value::Null);
-        initiate.condition = Some("\"etag-7\"");
-        initiate.headers.push(("Location", String::new()));
-        let mut finish = step("PUT", "/upload/drive/v3/files", file_metadata("reserved-id", "8", false));
+    async fn octet_stream_create_accepts_only_verified_ordinary_mime_normalization() {
+        for (mime, changed_field, succeeds) in [
+            ("text/plain", None, true),
+            ("application/vnd.google-apps.document", None, false),
+            ("", None, false),
+            ("text/plain", Some("sha256Checksum"), false),
+            ("text/plain", Some("name"), false),
+            ("text/plain", Some("parents"), false),
+            ("text/plain", Some("version"), false),
+            ("text/plain", Some("size"), false),
+        ] {
+            let parent = step("GET", "/upload/drive/v3/files/parent", v2_metadata("parent", "2", true));
+            let mut initiate = step("POST", "/upload/drive/v3/files", Value::Null);
+            initiate.headers.push(("Location", String::new()));
+            let mut metadata = file_metadata("reserved-id", "1", false);
+            metadata["mimeType"] = json!(mime);
+            let finish = step("PUT", "/upload/drive/v3/files", metadata);
+            let mut metadata = v2_metadata("reserved-id", "1", false);
+            metadata["mimeType"] = json!(mime);
+            match changed_field {
+                Some("sha256Checksum") => metadata["sha256Checksum"] = json!("0".repeat(64)),
+                Some("name") => metadata["title"] = json!("other.txt"),
+                Some("parents") => metadata["parents"] = json!([{"id":"other"}]),
+                Some("version") => metadata["version"] = json!("2"),
+                Some("size") => metadata["fileSize"] = json!("4"),
+                _ => {},
+            }
+            let after = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+            let (google, server) = transport(vec![parent, initiate, finish, after]).await;
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("pending");
+            tokio::fs::write(&source, b"abc").await.unwrap();
+            let mut request = upload_request(true);
+            request.entry.mime_type = "application/octet-stream".into();
+            let result = google.upload(&credentials(), &request, &source).await;
+            assert_eq!(result.is_ok(), succeeds, "mime={mime}, changed={changed_field:?}");
+            if let Ok(remote) = result { assert_eq!(remote.entry.mime_type, "text/plain"); }
+            assert_eq!(tokio::fs::read(source).await.unwrap(), b"abc");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_octet_stream_update_requires_exact_mime() {
+        let mut metadata = v2_metadata("reserved-id", "7", false);
+        metadata["mimeType"] = json!("application/octet-stream");
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "8", false));
+        finish.condition = Some("\"etag-7\"");
+        let (google, server) = transport(vec![current, finish]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("pending");
+        tokio::fs::write(&source, b"abc").await.unwrap();
+        let mut request = upload_request(false);
+        request.entry.mime_type = "application/octet-stream".into();
+        assert!(matches!(google.upload(&credentials(), &request, &source).await, Err(ProviderError::Conflict)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_streaming_upload_outlasts_metadata_read_timeout() {
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "8", false));
         finish.condition = Some("\"etag-7\"");
         finish.bytes = Some(b"abc".to_vec());
-        // A missing completion ETag requires one fresh GET of the same version.
-        let mut after = step("GET", "/upload/drive/v3/files/reserved-id", file_metadata("reserved-id", "8", false));
-        after.headers.push(("ETag", "\"etag-8\"".into()));
-        let (google, server) = transport(vec![current, initiate, finish, after]).await;
+        finish.response_delay = Duration::from_millis(100);
+        let (mut google, server) = transport(vec![current, finish]).await;
+        google.client = Client::builder().no_proxy().read_timeout(Duration::from_millis(20)).build().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("pending");
+        tokio::fs::write(&source, b"abc").await.unwrap();
+        let remote = google.upload(&credentials(), &upload_request(false), &source).await.unwrap();
+        assert_eq!(remote.entry.version.as_deref(), Some("8"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_update_uses_exact_etag_not_output_only_version() {
+        let mut metadata = v2_metadata("reserved-id", "8", false);
+        metadata["etag"] = json!("\"etag-7\"");
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "9", false));
+        finish.condition = Some("\"etag-7\"");
+        finish.bytes = Some(b"abc".to_vec());
+        let (google, server) = transport(vec![current, finish]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("pending");
+        tokio::fs::write(&source, b"abc").await.unwrap();
+        let remote = google.upload(&credentials(), &upload_request(false), &source).await.unwrap();
+        assert_eq!(remote.entry.version.as_deref(), Some("9"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_update_never_adopts_changed_etag_with_same_visible_metadata() {
+        let mut metadata = v2_metadata("reserved-id", "7", false);
+        metadata["etag"] = json!("\"changed-etag\"");
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+        let (google, server) = transport(vec![current]).await;
+        assert!(matches!(google.upload(&credentials(), &upload_request(false), Path::new("/not-opened")).await, Err(ProviderError::Conflict)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_update_returns_only_verified_completed_metadata() {
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "8", false));
+        finish.condition = Some("\"etag-7\"");
+        finish.bytes = Some(b"abc".to_vec());
+        let (google, server) = transport(vec![current, finish]).await;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("pending");
         tokio::fs::write(&source, b"abc").await.unwrap();
@@ -1375,37 +1592,31 @@ mod upload_tests {
     }
 
     #[tokio::test]
-    async fn conditional_update_preserves_validator_across_multiple_chunks() {
-        let mut current = step("GET", "/upload/drive/v3/files/reserved-id", file_metadata("reserved-id", "7", false));
-        current.headers.push(("ETag", "\"etag-7\"".into()));
-        let mut initiate = step("PATCH", "/upload/drive/v3/files/reserved-id", Value::Null);
-        initiate.condition = Some("\"etag-7\"");
-        initiate.headers.push(("Location", String::new()));
-        let mut first = step("PUT", "/upload/drive/v3/files", Value::Null);
-        first.condition = Some("\"etag-7\"");
-        first.bytes = Some(vec![b'x'; UPLOAD_CHUNK]);
-        first.status = 308;
-        first.headers.push(("Range", format!("bytes=0-{}", UPLOAD_CHUNK - 1)));
-        let mut last = step("PUT", "/upload/drive/v3/files", Value::Null);
-        last.condition = Some("\"etag-7\"");
-        last.bytes = Some(b"z".to_vec());
-        last.status = 412;
-        let (google, server) = transport(vec![current, initiate, first, last]).await;
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("pending");
+    async fn large_conditional_update_streams_one_request_and_verifies_contents() {
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
         let mut bytes = vec![b'x'; UPLOAD_CHUNK];
         bytes.push(b'z');
+        let mut metadata = v2_metadata("reserved-id", "8", false);
+        metadata["fileSize"] = json!(bytes.len().to_string());
+        metadata["sha256Checksum"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", metadata);
+        finish.condition = Some("\"etag-7\"");
+        finish.bytes = Some(bytes.clone());
+        let (google, server) = transport(vec![current, finish]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("pending");
         tokio::fs::write(&source, &bytes).await.unwrap();
         let mut request = upload_request(false);
-        request.entry.size = Some((UPLOAD_CHUNK + 1).to_string());
-        assert!(matches!(google.upload(&credentials(), &request, &source).await, Err(ProviderError::Conflict)));
+        request.entry.size = Some(bytes.len().to_string());
+        let remote = google.upload(&credentials(), &request, &source).await.unwrap();
+        assert_eq!(remote.entry.version.as_deref(), Some("8"));
+        assert_eq!(tokio::fs::read(source).await.unwrap(), bytes);
         server.await.unwrap();
     }
 
     #[tokio::test]
     async fn zero_byte_create_commits_and_verifies_empty_contents() {
-        let mut parent = step("GET", "/upload/drive/v3/files/parent", file_metadata("parent", "2", true));
-        parent.headers.push(("ETag", "\"parent-2\"".into()));
+        let parent = step("GET", "/upload/drive/v3/files/parent", v2_metadata("parent", "2", true));
         let mut initiate = step("POST", "/upload/drive/v3/files", Value::Null);
         initiate.headers.push(("Location", String::new()));
         let mut metadata = file_metadata("reserved-id", "1", false);
@@ -1413,8 +1624,11 @@ mod upload_tests {
         metadata["sha256Checksum"] = json!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         let mut finish = step("PUT", "/upload/drive/v3/files", metadata);
         finish.bytes = Some(vec![]);
-        finish.headers.push(("ETag", "\"empty-1\"".into()));
-        let (google, server) = transport(vec![parent, initiate, finish]).await;
+        let mut metadata = v2_metadata("reserved-id", "1", false);
+        metadata["fileSize"] = json!("0");
+        metadata["sha256Checksum"] = json!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        let after = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+        let (google, server) = transport(vec![parent, initiate, finish, after]).await;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("pending");
         tokio::fs::write(&source, b"").await.unwrap();
@@ -1427,20 +1641,57 @@ mod upload_tests {
 
     #[tokio::test]
     async fn changed_contents_are_not_reported_as_successful_upload() {
-        let mut parent = step("GET", "/upload/drive/v3/files/parent", file_metadata("parent", "2", true));
-        parent.headers.push(("ETag", "\"parent-2\"".into()));
+        let parent = step("GET", "/upload/drive/v3/files/parent", v2_metadata("parent", "2", true));
         let mut initiate = step("POST", "/upload/drive/v3/files", Value::Null);
         initiate.headers.push(("Location", String::new()));
         let mut metadata = file_metadata("reserved-id", "1", false);
         metadata["sha256Checksum"] = json!("0000000000000000000000000000000000000000000000000000000000000000");
-        let mut finish = step("PUT", "/upload/drive/v3/files", metadata);
-        finish.headers.push(("ETag", "\"created-1\"".into()));
-        let (google, server) = transport(vec![parent, initiate, finish]).await;
+        let finish = step("PUT", "/upload/drive/v3/files", metadata);
+        let mut metadata = v2_metadata("reserved-id", "1", false);
+        metadata["sha256Checksum"] = json!("0000000000000000000000000000000000000000000000000000000000000000");
+        let after = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+        let (google, server) = transport(vec![parent, initiate, finish, after]).await;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("pending");
         tokio::fs::write(&source, b"abc").await.unwrap();
         assert!(matches!(google.upload(&credentials(), &upload_request(true), &source).await, Err(ProviderError::Conflict)));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_completion_cannot_borrow_a_later_versions_validator() {
+        let parent = step("GET", "/upload/drive/v3/files/parent", v2_metadata("parent", "2", true));
+        let mut initiate = step("POST", "/upload/drive/v3/files", Value::Null);
+        initiate.headers.push(("Location", String::new()));
+        let finish = step("PUT", "/upload/drive/v3/files", file_metadata("reserved-id", "1", false));
+        let after = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "2", false));
+        let (google, server) = transport(vec![parent, initiate, finish, after]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("pending");
+        tokio::fs::write(&source, b"abc").await.unwrap();
+        assert!(matches!(google.upload(&credentials(), &upload_request(true), &source).await, Err(ProviderError::Conflict)));
+        assert_eq!(tokio::fs::read(source).await.unwrap(), b"abc");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_update_requires_completion_validator_version_and_hash() {
+        for (field, value) in [("etag", Value::Null), ("etag", json!("W/\"weak\"")),
+            ("version", json!("not-a-version")), ("sha256Checksum", Value::Null),
+            ("sha256Checksum", json!("0000000000000000000000000000000000000000000000000000000000000000"))] {
+            let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
+            let mut metadata = v2_metadata("reserved-id", "8", false);
+            metadata[field] = value;
+            let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", metadata);
+            finish.condition = Some("\"etag-7\"");
+            let (google, server) = transport(vec![current, finish]).await;
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("pending");
+            tokio::fs::write(&source, b"abc").await.unwrap();
+            assert!(google.upload(&credentials(), &upload_request(false), &source).await.is_err());
+            assert_eq!(tokio::fs::read(source).await.unwrap(), b"abc");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

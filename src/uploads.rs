@@ -47,7 +47,7 @@ impl Engine {
     }
 
     pub(super) async fn write_permission(&self, account_id: &str, entry_id: &str, folder: bool) -> Result<Option<RemoteFile>, i32> {
-        let (remote_id, reviewed_version) = {
+        let (remote_id, reviewed_version, baseline) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
             let upload = account.uploads.iter().find(|u| u.entry_id == entry_id);
@@ -62,13 +62,16 @@ impl Engine {
             let version = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id).and_then(|e| e.version.clone());
             if let Some(baseline) = upload.and_then(|u| u.baseline.as_ref()).filter(|r| r.entry.version == version) { return Ok(Some(baseline.clone())); }
             if let Some(remote) = remote.filter(|r| folder || r.entry.version == version) { return Ok(Some(remote.clone())); }
-            (remote_id.to_owned(), version)
+            (remote_id.to_owned(), version, upload.and_then(|u| u.baseline.clone()))
         };
         let credentials = self.write_credentials(account_id).await.map_err(|_| libc::ENETDOWN)?;
         let remote = self.0.dependencies.drive.inspect(&credentials, &remote_id).await.map_err(provider_errno)?;
         if if folder { !remote.can_add_children } else { !remote.can_edit } { return Err(libc::EACCES); }
-        // Never authorize replacing reviewed bytes with an unrelated newer ETag.
-        if !folder && remote.entry.version != reviewed_version { return Err(libc::EBUSY); }
+        // A different tag never authorizes replacing reviewed bytes. Drive can
+        // advance its output-only version while the strong resource tag is unchanged.
+        if !folder && remote.entry.version != reviewed_version
+            && baseline.as_ref().is_none_or(|baseline| !same_upload_baseline(&remote, baseline))
+        { return Err(libc::EBUSY); }
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
         account.remote_files.retain(|r| r.entry.id != remote_id);
@@ -127,7 +130,7 @@ impl Engine {
                         account.remote_files.push(remote.clone());
                         if !remote.can_edit { state.persist().map_err(|_| libc::EIO)?; return Err(libc::EACCES); }
                         let reviewed = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id).is_some_and(|e| e.version == remote.entry.version);
-                        let changed = reviewed && account.uploads.iter().find(|u| u.entry_id == entry_id).is_some_and(|u| u.baseline.as_ref() != Some(&remote));
+                        let changed = reviewed && account.uploads.iter().find(|u| u.entry_id == entry_id).is_some_and(|u| u.baseline.as_ref().is_none_or(|baseline| !same_upload_baseline(baseline, &remote)));
                         if changed {
                             exists = false;
                         }
@@ -274,7 +277,10 @@ impl Engine {
                 }
                 if let Some(attempt) = upload.attempt_generation {
                     let snapshot = self.working_path(account_id, &format!("{entry_id}-upload-{attempt}"));
-                    if remote.entry.name == upload.entry.name && remote.entry.parents == [parent.clone()] && remote.entry.mime_type == upload.entry.mime_type {
+                    let mime_matches = remote.entry.mime_type == upload.entry.mime_type
+                        || (upload.baseline.is_none() && upload.entry.mime_type == "application/octet-stream"
+                            && !remote.entry.mime_type.is_empty() && !remote.entry.mime_type.starts_with("application/vnd.google-apps."));
+                    if remote.entry.name == upload.entry.name && remote.entry.parents == [parent.clone()] && mime_matches {
                         let verified = if remote.entry.is_folder() { true } else {
                             let verification = self.working_path(account_id, &format!("{entry_id}-verify"));
                             let downloaded = self.0.dependencies.drive.download(&credentials, &remote.entry, &verification).await;
@@ -290,7 +296,7 @@ impl Engine {
                     }
                 }
                 let baseline = upload.baseline.as_ref().ok_or(ProviderError::Conflict)?;
-                if remote.revision != baseline.revision || remote.entry != baseline.entry { return Err(ProviderError::Conflict.into()); }
+                if !same_upload_baseline(&remote, baseline) { return Err(ProviderError::Conflict.into()); }
                 if !remote.can_edit { return Err(ProviderError::PermissionDenied("File is no longer writable".into()).into()); }
                 Some(remote.revision)
             }
@@ -332,10 +338,18 @@ impl Engine {
         pending.write_denied = false;
         pending.state = if pending.generation == generation { UploadState::Uploaded } else { UploadState::Pending };
         pending.entry.version = remote.entry.version.clone();
-        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry_id) { known.version = remote.entry.version.clone(); }
+        pending.entry.mime_type = remote.entry.mime_type.clone();
+        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry_id) {
+            known.version = remote.entry.version.clone();
+            known.mime_type = remote.entry.mime_type.clone();
+        }
         state.persist()?;
         Ok(())
     }
+}
+
+fn same_upload_baseline(left: &RemoteFile, right: &RemoteFile) -> bool {
+    left.revision == right.revision && same_upload_metadata(&left.entry, &right.entry)
 }
 
 fn io_errno(error: std::io::Error) -> i32 { error.raw_os_error().unwrap_or(libc::EIO) }

@@ -448,7 +448,9 @@ fn reconcile_upload_inventory(snapshot: &mut Snapshot, account_id: &str, entries
     for entry in entries {
         if let Some(upload) = account.uploads.iter().find(|u| u.remote_id.as_deref() == Some(&entry.id)) {
             if !matches!(upload.state, UploadState::Uploaded) {
-                if upload.baseline.as_ref().is_some_and(|baseline| baseline.entry != *entry) && !account.conflicts.iter().any(|c| c.entry_id == upload.entry_id) {
+                // Inventory has no ETag: version-only drift must be checked by
+                // fresh inspection before upload, not treated as a changed validator.
+                if upload.baseline.as_ref().is_some_and(|baseline| !same_upload_metadata(&baseline.entry, entry)) && !account.conflicts.iter().any(|c| c.entry_id == upload.entry_id) {
                     account.conflicts.push(PendingConflict { entry_id: upload.entry_id.clone(), reason: "Remote metadata changed while local upload is pending".into() });
                 }
                 *entry = upload.entry.clone();
@@ -461,4 +463,9 @@ fn reconcile_upload_inventory(snapshot: &mut Snapshot, account_id: &str, entries
             if id != parent.as_str() { *parent = id.to_owned(); }
         }
     }
+}
+
+fn same_upload_metadata(left: &Entry, right: &Entry) -> bool {
+    left.id == right.id && left.name == right.name && left.mime_type == right.mime_type
+        && left.parents == right.parents && left.size == right.size && left.modified_time == right.modified_time
 }

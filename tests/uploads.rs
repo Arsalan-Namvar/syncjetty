@@ -36,6 +36,7 @@ struct Cloud {
     pause_upload: AtomicBool,
     pause_download: AtomicBool,
     ambiguous_success: AtomicBool,
+    normalize_create_mime: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     download_entered: tokio::sync::Notify,
@@ -64,7 +65,7 @@ impl Cloud {
                 });
             }
         }
-        Self { items: Mutex::new(items), accounts: AtomicUsize::new(0), ids: AtomicUsize::new(0), offline: AtomicBool::new(false), fail_upload: AtomicBool::new(false), pause_upload: AtomicBool::new(false), pause_download: AtomicBool::new(false), ambiguous_success: AtomicBool::new(false), entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(), download_entered: tokio::sync::Notify::new(), download_release: tokio::sync::Notify::new() }
+        Self { items: Mutex::new(items), accounts: AtomicUsize::new(0), ids: AtomicUsize::new(0), offline: AtomicBool::new(false), fail_upload: AtomicBool::new(false), pause_upload: AtomicBool::new(false), pause_download: AtomicBool::new(false), ambiguous_success: AtomicBool::new(false), normalize_create_mime: AtomicBool::new(false), entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(), download_entered: tokio::sync::Notify::new(), download_release: tokio::sync::Notify::new() }
     }
     fn item(&self, account: &str, id: &str) -> CloudItem {
         self.items.lock().unwrap().get(&(account.into(), id.into())).unwrap().clone()
@@ -134,6 +135,9 @@ impl Drive for Cloud {
         let parent = items.get(&(credentials.access_token.clone(), request.entry.parents[0].clone())).ok_or(ProviderError::NotFound)?;
         if !parent.metadata.entry.is_folder() || !parent.metadata.can_add_children { return Err(ProviderError::PermissionDenied("Cannot add children".into())); }
         let mut metadata = RemoteFile { entry: request.entry.clone(), revision: format!("etag-upload-{}", self.ids.fetch_add(1, Ordering::SeqCst)), can_edit: true, can_add_children: true };
+        if request.expected_revision.is_none() && !request.entry.is_folder() && self.normalize_create_mime.load(Ordering::SeqCst) {
+            metadata.entry.mime_type = "text/plain".into();
+        }
         metadata.entry.version = Some(metadata.revision.clone());
         metadata.entry.size = (!metadata.entry.is_folder()).then(|| bytes.len().to_string());
         items.insert(key, CloudItem { metadata: metadata.clone(), bytes });
@@ -430,6 +434,7 @@ async fn ambiguous_create_success_reconciles_reserved_identity_without_duplicate
     if !fuse_enabled() { return; }
     let temp = tempfile::tempdir().unwrap();
     let cloud = Arc::new(Cloud::new());
+    cloud.normalize_create_mime.store(true, Ordering::SeqCst);
     let engine = open(&temp.path().join("state.sqlite"), &cloud);
     let mount = temp.path().join("drive");
     connect(&engine, "alice", &mount).await;
@@ -450,7 +455,128 @@ async fn ambiguous_create_success_reconciles_reserved_identity_without_duplicate
     assert_eq!(confirmed.len(), 1);
     assert_eq!(confirmed[0].metadata.entry.id, reserved);
     assert_eq!(confirmed[0].bytes, SAVED);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(snapshot.accounts[0].uploads[0].entry.mime_type, "text/plain");
+    assert_eq!(snapshot.accounts[0].listings[0].entries.iter().find(|e| e.name == "ambiguous.bin").unwrap().mime_type, "text/plain");
+    save(mount.join("ambiguous.bin"), b"second save").await;
+    retry(&engine, "alice").await;
+    synced(&engine, "alice").await;
+    assert_eq!(cloud.named("alice", "ambiguous.bin")[0].bytes, b"second save");
     assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn normalized_create_mime_becomes_the_baseline_for_later_saves() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Arc::new(Cloud::new());
+    cloud.normalize_create_mime.store(true, Ordering::SeqCst);
+    let engine = open(&temp.path().join("state.sqlite"), &cloud);
+    let mount = temp.path().join("drive");
+    connect(&engine, "alice", &mount).await;
+    cloud.offline.store(true, Ordering::SeqCst);
+    save(mount.join("normalized.txt"), SAVED).await;
+    cloud.offline.store(false, Ordering::SeqCst);
+    retry(&engine, "alice").await;
+    let snapshot = synced(&engine, "alice").await;
+    assert_eq!(snapshot.accounts[0].uploads[0].entry.mime_type, "text/plain");
+    assert_eq!(snapshot.accounts[0].listings[0].entries.iter().find(|e| e.name == "normalized.txt").unwrap().mime_type, "text/plain");
+    let id = cloud.named("alice", "normalized.txt")[0].metadata.entry.id.clone();
+    save(mount.join("normalized.txt"), b"second save").await;
+    retry(&engine, "alice").await;
+    synced(&engine, "alice").await;
+    let files = cloud.named("alice", "normalized.txt");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].metadata.entry.id, id);
+    assert_eq!(files[0].bytes, b"second save");
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ambiguous_normalized_create_still_rejects_changed_bytes_and_native_conversion() {
+    if !fuse_enabled() { return; }
+    for native in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let cloud = Arc::new(Cloud::new());
+        cloud.normalize_create_mime.store(true, Ordering::SeqCst);
+        let engine = open(&temp.path().join("state.sqlite"), &cloud);
+        let mount = temp.path().join("drive");
+        connect(&engine, "alice", &mount).await;
+        cloud.offline.store(true, Ordering::SeqCst);
+        save(mount.join("ambiguous.txt"), SAVED).await;
+        cloud.ambiguous_success.store(true, Ordering::SeqCst);
+        cloud.offline.store(false, Ordering::SeqCst);
+        retry(&engine, "alice").await;
+        wait_for(&engine, |s| s.accounts[0].uploads.iter().any(|u| matches!(u.state, UploadState::Failed(_)))).await;
+        let id = cloud.named("alice", "ambiguous.txt")[0].metadata.entry.id.clone();
+        if native {
+            cloud.items.lock().unwrap().get_mut(&("alice".into(), id)).unwrap().metadata.entry.mime_type = "application/vnd.google-apps.document".into();
+        } else {
+            cloud.edit_remotely("alice", &id, b"different cloud bytes");
+        }
+        retry(&engine, "alice").await;
+        wait_for(&engine, |s| !s.accounts[0].conflicts.is_empty()).await;
+        assert_eq!(read(mount.join("ambiguous.txt")).await, SAVED);
+        assert_eq!(cloud.named("alice", "ambiguous.txt").len(), 1);
+        assert!(engine.shutdown().await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_maturation_requires_the_same_tag_and_unchanged_baseline_metadata() {
+    if !fuse_enabled() { return; }
+    for change in ["version", "version-before-save", "tag", "name", "mime", "parents", "size", "modified"] {
+        let temp = tempfile::tempdir().unwrap();
+        let cloud = Arc::new(Cloud::new());
+        cloud.normalize_create_mime.store(true, Ordering::SeqCst);
+        let engine = open(&temp.path().join("state.sqlite"), &cloud);
+        let mount = temp.path().join("drive");
+        connect(&engine, "alice", &mount).await;
+        cloud.offline.store(true, Ordering::SeqCst);
+        save(mount.join("maturing.txt"), SAVED).await;
+        cloud.offline.store(false, Ordering::SeqCst);
+        retry(&engine, "alice").await;
+        synced(&engine, "alice").await;
+        let id = cloud.named("alice", "maturing.txt")[0].metadata.entry.id.clone();
+        cloud.offline.store(true, Ordering::SeqCst);
+        if change != "version-before-save" { save(mount.join("maturing.txt"), b"next local save").await; }
+        {
+            let mut items = cloud.items.lock().unwrap();
+            let item = items.get_mut(&("alice".into(), id.clone())).unwrap();
+            item.metadata.entry.version = Some("matured-version".into());
+            match change {
+                "tag" => item.metadata.revision = "different-tag".into(),
+                "name" => item.metadata.entry.name = "other.txt".into(),
+                "mime" => item.metadata.entry.mime_type = "application/octet-stream".into(),
+                "parents" => item.metadata.entry.parents = vec!["other-parent".into()],
+                "size" => item.metadata.entry.size = Some("999".into()),
+                "modified" => item.metadata.entry.modified_time = Some("later".into()),
+                _ => {},
+            }
+        }
+        if change == "version-before-save" {
+            cloud.offline.store(false, Ordering::SeqCst);
+            engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
+            support::settled(&engine).await;
+            save(mount.join("maturing.txt"), b"next local save").await;
+        }
+        cloud.offline.store(false, Ordering::SeqCst);
+        if change == "version" {
+            engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
+            support::settled(&engine).await;
+            assert!(engine.command(Command::Snapshot).await.unwrap().accounts[0].conflicts.is_empty());
+        }
+        retry(&engine, "alice").await;
+        if change == "version" || change == "version-before-save" {
+            synced(&engine, "alice").await;
+            assert_eq!(cloud.item("alice", &id).bytes, b"next local save");
+        } else {
+            wait_for(&engine, |s| !s.accounts[0].conflicts.is_empty()).await;
+            assert_eq!(cloud.item("alice", &id).bytes, SAVED);
+        }
+        assert_eq!(read(mount.join("maturing.txt")).await, b"next local save");
+        assert!(engine.shutdown().await);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

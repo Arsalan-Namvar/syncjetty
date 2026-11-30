@@ -257,7 +257,9 @@ impl Engine {
                 std::iter::once(&account.identity.root_id).chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| &entry.id))
                     .find(|id| id.as_str() != SHARED_DRIVES_ROOT && !visited.contains(*id) && remote_entry_id(account, id).is_some()
                         && !shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available)
-                        && account.listings.iter().find(|listing| &listing.folder_id == *id).is_none_or(|listing| listing.next_page.is_none() && (listing.namespace_verified || shared_drives::containing_drive(account, id).is_some())))
+                        && account.listings.iter().find(|listing| &listing.folder_id == *id).map_or_else(
+                            || shared_drives::containing_drive(account, id).is_some(),
+                            |listing| listing.next_page.is_none() && (listing.namespace_verified || shared_drives::containing_drive(account, id).is_some())))
                     .cloned()
             };
             let Some(folder) = next else { return; };

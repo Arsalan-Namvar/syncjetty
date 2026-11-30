@@ -104,6 +104,19 @@ impl Engine {
         } else { None };
         let mut state = self.0.state.lock().await;
         match command {
+            Command::OpenNativePath { path } => {
+                drop(state);
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    let result = engine.open_native_path(&path).await;
+                    if let Err(error) = &result {
+                        let mut state = engine.0.state.lock().await;
+                        state.snapshot.notice = Some(format!("Cannot open Google document: {error:#}")); state.persist()?;
+                    }
+                    result
+                }).await??;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::Snapshot => {},
             Command::Mount { account_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -191,7 +204,7 @@ impl Engine {
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
-                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default() });
+                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default(), represented_collisions: Default::default() });
                         account.listings.len() - 1
                     }
                 };

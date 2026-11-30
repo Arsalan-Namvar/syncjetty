@@ -1,10 +1,79 @@
 use std::process::Command;
 
+use syncjetty::{
+    Account, ContentState, Discovery, Download, Entry, Identity, Listing, MountState,
+    PendingConflict, PendingUpload, RemoteFile, Snapshot, UploadState,
+};
+
+// Compile against the production model so public-status schema changes reach Python.
+fn account_snapshot() -> Snapshot {
+    let entry = Entry {
+        id: "entry-b".into(), name: "entry-b".into(), mime_type: "text/plain".into(),
+        parents: vec!["root".into()], modified_time: Some("2026-11-30T10:00:00Z".into()),
+        size: Some("1".into()), version: Some("2".into()),
+    };
+    let mut entries = vec![entry.clone(), Entry { id: "entry-a".into(), name: "entry-a".into(), ..entry.clone() }];
+    for (id, mime_type) in [
+        ("native-doc", "application/vnd.google-apps.document"),
+        ("native-sheet", "application/vnd.google-apps.spreadsheet"),
+        ("native-slides", "application/vnd.google-apps.presentation"),
+    ] {
+        entries.push(Entry {
+            id: id.into(), name: id.into(), mime_type: mime_type.into(),
+            size: None, version: None, modified_time: None, ..entry.clone()
+        });
+    }
+    let remote = RemoteFile {
+        entry: entry.clone(), revision: "reviewed-etag".into(),
+        can_edit: true, can_add_children: false,
+    };
+    let upload = PendingUpload {
+        entry_id: entry.id.clone(), remote_id: Some(entry.id.clone()), parent_id: "root".into(),
+        generation: 2, state: UploadState::Failed("Permission denied".into()),
+        baseline: Some(remote.clone()), entry: entry.clone(), committed_generation: 1,
+        attempt_generation: Some(2), write_denied: true,
+    };
+    Snapshot {
+        accounts: vec![Account {
+            identity: Identity {
+                id: "account-1".into(), email: "test@example.invalid".into(),
+                name: "Dedicated test".into(), root_id: "root".into(),
+            },
+            mount_path: "/private/test-drive".into(), cache_bytes: 1024,
+            activated: true, needs_reconnect: false, mount: MountState::Unmounted,
+            mount_identity: Some((42, 17)),
+            downloads: vec![Download {
+                entry_id: "entry-a".into(), version: Some("2".into()),
+                state: ContentState::Cached { bytes: 1 },
+            }],
+            listings: vec![Listing {
+                folder_id: "root".into(), state: Discovery::Partial,
+                next_page: Some("page-2".into()), last_success: Some(10), incomplete: true,
+                change_cursor: Some("cursor-1".into()), replay_pending: false,
+                namespace_verified: true, duplicate_names: Default::default(),
+                verified_names: entries.iter().map(|item| (item.id.clone(), item.name.clone())).collect(),
+                represented_collisions: ["report.gdoc".into()].into_iter().collect(), entries,
+            }],
+            uploads: vec![upload.clone(), PendingUpload {
+                entry_id: "local-create".into(), remote_id: None, generation: 1,
+                state: UploadState::Pending, baseline: None, committed_generation: 0,
+                attempt_generation: None, write_denied: false,
+                entry: Entry { id: "local-create".into(), name: "new-file".into(), ..entry },
+                ..upload
+            }],
+            conflicts: vec![PendingConflict { entry_id: "entry-b".into(), reason: "Remote edit".into() }],
+            remote_files: vec![remote],
+        }],
+        authorizing: false, notice: None,
+    }
+}
+
 #[test]
 fn acceptance_steps_stop_on_failure() {
     let output = Command::new("python3")
         .args(["-m", "unittest", "discover", "-s", "tests/acceptance", "-v"])
         .env("SYNCJETTY_ACCEPTANCE_BINARY", env!("CARGO_BIN_EXE_syncjetty"))
+        .env("SYNCJETTY_ACCEPTANCE_SNAPSHOT", serde_json::to_string(&account_snapshot()).unwrap())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output().unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));

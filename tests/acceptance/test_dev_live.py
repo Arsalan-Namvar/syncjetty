@@ -1,4 +1,5 @@
 """Credential-free regressions at the durable live-test command-line boundary."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -98,21 +99,21 @@ class DevLiveTests(unittest.TestCase):
     def show(self):
         return json.loads(self.success(self.cli("run", "show")).stdout)
 
-    def fake_cargo(self, fail=False):
+    def fake_cargo(self, fail=False, checkout_artifacts=False):
         record = self.root / "cargo.json"
         cargo = self.bin / "cargo"
         cargo.write_text(
             f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
-            f"record = {{'argv': sys.argv[1:], 'env': {{k: os.environ.get(k) for k in {list(PUBLISHER)!r}}}}}\n"
+            f"record = {{'argv': sys.argv[1:], 'cwd': str(pathlib.Path.cwd()), 'env': {{k: os.environ.get(k) for k in {list(PUBLISHER)!r}}}}}\n"
             f"with os.fdopen(os.open({str(record)!r}, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:\n"
             "    json.dump(record, f)\n"
             + ("sys.exit(7)\n" if fail else
                "target = pathlib.Path(sys.argv[sys.argv.index('--target-dir') + 1])\n"
-               f"assert target == pathlib.Path({str(self.profile / 'target')!r})\n"
+               f"assert target == pathlib.Path({str(self.profile / 'target')!r}) / __import__('hashlib').sha256(os.fsencode(pathlib.Path.cwd().resolve())).hexdigest()[:16]\n"
                "binary = target / os.environ.get('CARGO_BUILD_TARGET', '') / 'debug' / 'syncjetty'\n"
                "binary.parent.mkdir(parents=True, exist_ok=True)\n"
-               f"binary.write_text({ADAPTER!r})\n"
-               "binary.chmod(0o700)\n"
+               + ("if not binary.exists():\n    binary.write_text((pathlib.Path.cwd() / 'artifact').read_text())\n" if checkout_artifacts else f"binary.write_text({ADAPTER!r})\n")
+               + "binary.chmod(0o700)\n"
                "print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'syncjetty'}, 'executable': str(binary)}))\n"))
         cargo.chmod(0o700)
         return record
@@ -175,7 +176,7 @@ class DevLiveTests(unittest.TestCase):
         self.assertEqual(build["env"], PUBLISHER)
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
         self.assertEqual(build["argv"], ["build", "--locked", "--bin", "syncjetty",
-                                         "--target-dir", str(self.profile / "target"), "--message-format=json"])
+                                         "--target-dir", str(self.profile / "target" / hashlib.sha256(os.fsencode(REPO.resolve())).hexdigest()[:16]), "--message-format=json"])
         first = self.show()
         self.assertEqual(first["binary"], str(self.profile / "bin" / "syncjetty"))
         self.assertTrue(os.access(first["binary"], os.X_OK))
@@ -202,6 +203,53 @@ class DevLiveTests(unittest.TestCase):
         self.assertEqual(json.loads(publisher.read_text()), PUBLISHER)
         self.assertEqual(publisher.stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.root / "default-state" / "syncjetty-live" / "run").exists())
+
+    def test_prepare_isolates_checkout_artifacts_and_records_provenance(self):
+        self.success(self.provision())
+        record = self.fake_cargo(checkout_artifacts=True)
+        targets = []
+        retained_id = None
+        for index in range(2):
+            checkout = self.root / f"checkout-{index}"
+            scripts = checkout / "scripts"
+            scripts.mkdir(parents=True)
+            for source in (DEV, LIVE, REPO / "scripts" / "acceptance_step.py"):
+                (scripts / source.name).write_bytes(source.read_bytes())
+            artifact = ADAPTER + f"# checkout {index}\n"
+            (checkout / "artifact").write_text(artifact)
+            (checkout / ".gitignore").write_text("__pycache__/\n")
+            def git(*args):
+                return self.success(subprocess.run(
+                    ["git", "-C", str(checkout), *args], env=self.env,
+                    capture_output=True, text=True, timeout=5)).stdout.strip()
+            git("init", "--quiet")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture")
+            revision = git("rev-parse", "HEAD")
+            if index:
+                (checkout / "dirty-marker").write_text("untracked fixture\n")
+            prepared = self.success(self.command(scripts / DEV.name, "--profile", self.profile,
+                                                 "--publisher", self.publisher, "prepare"))
+            self.assert_no_credentials(prepared)
+            build = json.loads(record.read_text())
+            targets.append(build["argv"][build["argv"].index("--target-dir") + 1])
+            self.assertEqual(build["cwd"], str(checkout))
+            session = self.show()
+            self.assertEqual(Path(session["binary"]).read_text(), artifact)
+            expected = {"checkout": str(checkout.resolve()), "revision": revision,
+                        "dirty": bool(index), "sha256": hashlib.sha256(artifact.encode()).hexdigest()}
+            self.assertEqual(session["provenance"], expected)
+            published = self.profile / "bin" / "provenance.json"
+            self.assertEqual(json.loads(published.read_text()), expected)
+            self.assertEqual(published.stat().st_mode & 0o777, 0o600)
+            for value in PUBLISHER.values():
+                self.assertNotIn(value, published.read_text())
+            if retained_id is not None:
+                self.assertEqual(session["id"], retained_id)
+            retained_id = session["id"]
+        self.assertNotEqual(*targets)
+
 
     def test_prepare_refuses_running_session_without_replacing_binary_or_identity(self):
         self.success(self.provision())

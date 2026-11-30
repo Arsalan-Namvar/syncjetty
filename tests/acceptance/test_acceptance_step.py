@@ -22,29 +22,103 @@ SNAPSHOT = {
     "authorizing": False,
     "notice": None,
 }
-STABLE_SNAPSHOT = {
-    "accounts": [{
-        "identity": {"id": "account-1", "email": "test@example.invalid",
-                     "name": "Dedicated test", "root_id": "root"},
-        "mount_path": "/private/test-drive", "cache_bytes": 1024,
-        "activated": True, "needs_reconnect": False,
-        "mount": "Unmounted", "mount_identity": [42, 17],
-        "downloads": [{"entry_id": "entry-a", "version": "2", "state": {"Cached": {"bytes": 1}}}],
-        "listings": [{
-            "folder_id": "root", "state": "Partial", "next_page": "page-2",
-            "last_success": 10, "incomplete": True,
-            "change_cursor": "cursor-1", "replay_pending": False,
-            "namespace_verified": True, "duplicate_names": [],
-            "verified_names": {"entry-a": "entry-a", "entry-b": "entry-b"},
-            "entries": [
-                {"id": identifier, "name": identifier, "mime_type": "text/plain",
-                 "parents": ["root"], "modified_time": None, "size": "1", "version": "2"}
-                for identifier in ("entry-b", "entry-a")
-            ],
-        }],
-    }],
-    "authorizing": False, "notice": None,
-}
+RUN_COMMAND = "Run: cargo test --locked --test acceptance_runner"
+if not os.environ.get("SYNCJETTY_ACCEPTANCE_BINARY") or not os.environ.get("SYNCJETTY_ACCEPTANCE_SNAPSHOT"):
+    raise RuntimeError(f"Acceptance tests require the Cargo wrapper. {RUN_COMMAND}")
+
+# The Cargo wrapper constructs and serializes the real Rust Snapshot, not a second
+# hand-maintained copy of its JSON schema.
+STABLE_SNAPSHOT = json.loads(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
+sys.path.insert(0, str(RUNNER.parent))
+from acceptance_step import public_snapshot
+
+
+class PublicSnapshotContractTests(unittest.TestCase):
+    def test_rust_serialized_account_is_accepted_without_losing_fields(self):
+        snapshot = public_snapshot(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
+        self.assertEqual(snapshot, STABLE_SNAPSHOT)
+        account = snapshot["accounts"][0]
+        self.assertEqual(account["mount_identity"], [42, 17])
+        self.assertEqual(account["downloads"][0]["state"], {"Cached": {"bytes": 1}})
+        listing = account["listings"][0]
+        self.assertEqual(listing["represented_collisions"], ["report.gdoc"])
+        self.assertEqual(listing["change_cursor"], "cursor-1")
+        entries = {entry["id"]: entry for entry in listing["entries"]}
+        for identifier, kind in (("native-doc", "document"), ("native-sheet", "spreadsheet"),
+                                 ("native-slides", "presentation")):
+            self.assertEqual(entries[identifier]["mime_type"], f"application/vnd.google-apps.{kind}")
+            self.assertIsNone(entries[identifier]["size"])
+            self.assertIsNone(entries[identifier]["version"])
+        self.assertEqual(entries["entry-b"]["modified_time"], "2026-11-30T10:00:00Z")
+        failed, pending = account["uploads"]
+        self.assertEqual(failed["state"], {"Failed": "Permission denied"})
+        self.assertEqual(failed["attempt_generation"], 2)
+        self.assertEqual(failed["committed_generation"], 1)
+        self.assertTrue(failed["write_denied"])
+        self.assertEqual(failed["baseline"], account["remote_files"][0])
+        self.assertEqual(failed["baseline"]["revision"], "reviewed-etag")
+        self.assertTrue(failed["baseline"]["can_edit"])
+        self.assertFalse(failed["baseline"]["can_add_children"])
+        self.assertEqual(pending["state"], "Pending")
+        self.assertIsNone(pending["remote_id"])
+        self.assertIsNone(pending["baseline"])
+        self.assertIsNone(pending["attempt_generation"])
+        self.assertFalse(pending["write_denied"])
+        self.assertEqual(account["conflicts"], [{"entry_id": "entry-b", "reason": "Remote edit"}])
+
+    def test_invalid_mutations_of_rust_snapshot_are_strictly_rejected(self):
+        account = ("accounts", 0)
+        listing = (*account, "listings", 0)
+        upload = (*account, "uploads", 0)
+        remote = (*account, "remote_files", 0)
+        for path, value in (
+            (("secret",), "not-public"),
+            ((*account, "secret"), "not-public"),
+            ((*account, "cache_bytes"), True),
+            ((*account, "mount_identity"), [42, -1]),
+            ((*account, "downloads", 0, "state"), {"Cached": {"bytes": True}}),
+            ((*listing, "represented_collisions"), [{"secret": "not-public"}]),
+            ((*listing, "verified_names"), {"entry-b": False}),
+            ((*listing, "entries", 2, "mime_type"), 42),
+            ((*listing, "entries", 2, "secret"), "not-public"),
+            ((*listing, "entries", 2, "parents"), [False]),
+            ((*upload, "generation"), -1),
+            ((*upload, "attempt_generation"), True),
+            ((*upload, "committed_generation"), "1"),
+            ((*upload, "write_denied"), 1),
+            ((*upload, "state"), "Unrecognized"),
+            ((*upload, "state"), {"Failed": 17}),
+            ((*upload, "entry", "version"), 2),
+            ((*upload, "baseline", "secret"), "not-public"),
+            ((*upload, "baseline", "can_edit"), "true"),
+            ((*remote, "entry", "size"), 1),
+            ((*remote, "revision"), None),
+            ((*account, "conflicts", 0, "reason"), None),
+            ((*account, "conflicts", 0, "secret"), "not-public"),
+        ):
+            with self.subTest(path=path):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                target = snapshot
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
+
+    def test_required_rust_fields_cannot_disappear(self):
+        for path in (("accounts", 0, "identity", "id"),
+                     ("accounts", 0, "uploads", 0, "entry"),
+                     ("accounts", 0, "uploads", 0, "baseline"),
+                     ("accounts", 0, "conflicts", 0, "reason"),
+                     ("accounts", 0, "remote_files", 0, "revision")):
+            with self.subTest(path=path):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                target = snapshot
+                for key in path[:-1]:
+                    target = target[key]
+                del target[path[-1]]
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
 
 
 class AcceptanceStepTests(unittest.TestCase):
@@ -313,14 +387,7 @@ class AcceptanceStepTests(unittest.TestCase):
     def test_evidence_preserves_uploads_and_rejects_unknown_nested_fields(self):
         snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
         account = snapshot["accounts"][0]
-        item = account["listings"][0]["entries"][0]
-        remote = {"entry": item, "revision": "reviewed-etag", "can_edit": True, "can_add_children": False}
-        account["remote_files"] = [remote]
-        account["conflicts"] = [{"entry_id": item["id"], "reason": "Remote edit"}]
-        account["uploads"] = [{"entry_id": item["id"], "remote_id": item["id"], "parent_id": "root",
-                               "generation": 2, "state": {"Failed": "Permission denied"},
-                               "baseline": remote, "entry": item, "committed_generation": 1,
-                               "attempt_generation": 2, "write_denied": True}]
+        remote = account["remote_files"][0]
         self.checkpoint.write_text(json.dumps(snapshot))
         self.snapshot.write_text(json.dumps(snapshot))
         evidence = self.root / "upload-evidence"
@@ -418,7 +485,8 @@ class AcceptanceStepTests(unittest.TestCase):
 
 class ActualTuiAcceptanceTests(unittest.TestCase):
     def test_failed_checkpoint_keeps_actual_tui_open_then_matching_checkpoint_quits(self):
-        binary = os.environ["SYNCJETTY_ACCEPTANCE_BINARY"]
+        binary = os.environ.get("SYNCJETTY_ACCEPTANCE_BINARY")
+        self.assertTrue(binary, RUN_COMMAND)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = root / "runtime"

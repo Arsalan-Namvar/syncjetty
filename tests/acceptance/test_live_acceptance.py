@@ -1,5 +1,6 @@
 """Credential-free checks through the resumable acceptance CLI."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -223,6 +224,62 @@ class LiveAcceptanceTests(unittest.TestCase):
         for file in self.session.rglob("*"):
             if file.is_file():
                 self.assertNotIn(secret, file.read_text())
+
+
+    def test_prepared_binary_tampering_blocks_execution_and_preserves_provenance(self):
+        self.init()
+        path = self.session / "session.json"
+        data = json.loads(path.read_text())
+        provenance = {"checkout": str(self.root), "revision": None, "dirty": None,
+                      "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest()}
+        data["provenance"] = provenance
+        path.write_text(json.dumps(data))
+        captured = self.cli("capture", "--name", "identified")
+        self.assertEqual(captured.returncode, 0, captured.stderr)
+        self.assertEqual(json.loads((Path(captured.stdout.strip()).parent / "provenance.json").read_text()), provenance)
+        marker = self.root / "unexpected-execution"
+        self.binary.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+        for command in (("capture", "--name", "replaced"), ("start", "--timeout", "0.2")):
+            self.assertNotEqual(self.cli(*command).returncode, 0)
+            self.assertEqual(self.cli("handle", "--disposition", "investigated").returncode, 0)
+        self.assertFalse(marker.exists())
+
+    def test_startup_failure_categories_do_not_retain_raw_output(self):
+        for category, status in (("schema rejection", "print('secret-provider-response')"),
+                                 ("nonzero status", "print('secret-provider-response'); sys.exit(3)"),
+                                 ("transport unavailable", "time.sleep(2)"),
+                                 ("daemon exited", "print('unused')")):
+            with self.subTest(category=category):
+                self.session = self.root / category.replace(" ", "-")
+                daemon = "sys.exit(1)" if category == "daemon exited" else "time.sleep(3)"
+                self.binary.write_text(f"#!{sys.executable}\nimport sys,time\nif sys.argv[1] == 'daemon':\n print('Permission denied: secret-token', flush=True)\n {daemon}\nelse:\n {status}\n")
+                self.init()
+                try:
+                    result = self.cli("start", "--timeout", "0.3")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(category, result.stderr)
+                    self.assertIn(str(self.session / "evidence"), result.stderr)
+                    diagnostic = json.loads((self.session / "evidence/startup.json").read_text())
+                    self.assertEqual(diagnostic["category"], category)
+                finally:
+                    self.assertEqual(self.cli("stop", "--timeout", "1").returncode, 0)
+                log = self.session / "evidence/daemon.log"
+                deadline = time.monotonic() + 1
+                while not log.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("permission denied", log.read_text())
+                self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+                for evidence in (self.session / "evidence").iterdir():
+                    self.assertNotIn("secret-token", evidence.read_text())
+                    self.assertNotIn("secret-provider-response", evidence.read_text())
+
+    def test_diagnostic_stream_is_bounded_and_redacts_partial_lines(self):
+        result = subprocess.run([sys.executable, str(HARNESS), "--diagnostic-stream"],
+                                input=b"secret-token" * 100000, capture_output=True, timeout=3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(len(result.stdout), 0)
+        self.assertLessEqual(len(result.stdout), 65536)
+        self.assertNotIn(b"secret-token", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

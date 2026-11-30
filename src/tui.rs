@@ -499,7 +499,9 @@ pub async fn run(client: Client) -> Result<()> {
                 }
             }
             if last_draw.elapsed() >= Duration::from_millis(75) { draw(&mut view)?; last_draw = Instant::now(); }
-            while event::poll(Duration::ZERO)? {
+            // The level-triggered Unix backend needs a positive timeout; it
+            // retains keyboard readiness when a resize is delivered first.
+            while event::poll(Duration::from_millis(1))? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         if !view.key(key, &commands) { return Ok(()); }

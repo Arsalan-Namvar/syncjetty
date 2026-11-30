@@ -23,6 +23,9 @@ struct Provider {
 }
 #[async_trait]
 impl Drive for Provider {
+    async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if folder == "root-alice" { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
     async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("caught-up".into()) })
@@ -42,7 +45,7 @@ impl Drive for Provider {
             return Err(ProviderError::Unavailable);
         }
         Ok(Page {
-            entries: vec![Entry { id: if page.is_none() { "file-one" } else { "file-two" }.into(), name: if page.is_none() { "budget.txt" } else { "notes.txt" }.into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("12".into()), version: None }],
+            entries: vec![Entry { id: if page.is_none() { "file-one" } else { "file-two" }.into(), name: if page.is_none() { "budget.txt" } else { "notes.txt" }.into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("12".into()), version: None, content_revision: None }],
             next_page: if page.is_none() { Some("page-two".into()) } else { None },
             incomplete: page.is_none() && *self.incomplete.lock().unwrap(),
         })
@@ -130,6 +133,9 @@ struct MovingDrive {
 }
 #[async_trait]
 impl Drive for MovingDrive {
+    async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if folder == "root" { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
     async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
         Ok((Identity { id: "moving".into(), email: "moving@example.test".into(), name: "Moving".into(), root_id: "root".into() }, Credentials { access_token: "access".into(), refresh_token: "refresh".into() }))
     }
@@ -145,8 +151,8 @@ impl Drive for MovingDrive {
     async fn changes(&self, _: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
         if self.fail_replay.load(std::sync::atomic::Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
         let changes = match cursor {
-            "before-enumeration" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "arrived-during-enumeration.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None }), removed: false }],
-            "replay-page-2" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "renamed-during-replay.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None }), removed: false }],
+            "before-enumeration" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "arrived-during-enumeration.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None, content_revision: None }), removed: false }],
+            "replay-page-2" => vec![MetadataChange { id: "arrival".into(), entry: Some(Entry { id: "arrival".into(), name: "renamed-during-replay.txt".into(), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None, content_revision: None }), removed: false }],
             _ => vec![],
         };
         Ok(ChangesPage { changes, next_page: (cursor == "before-enumeration").then(|| "replay-page-2".into()), new_start: (cursor != "before-enumeration").then(|| "caught-up".into()) })

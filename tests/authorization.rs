@@ -18,6 +18,10 @@ struct Google {
 }
 #[async_trait]
 impl Drive for Google {
+    async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if self.revoked.load(Ordering::SeqCst) { return Err(ProviderError::Unauthorized); }
+        if folder == format!("root-{}", credentials.access_token) { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
     async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("caught-up".into()) })
@@ -35,7 +39,7 @@ impl Drive for Google {
     }
     async fn list(&self, value: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         assert_eq!(folder, format!("root-{}", value.access_token));
-        Ok(Page { entries: vec![Entry { id: format!("file-{}", value.access_token), name: "same-name.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("7".into()), version: None }], next_page: None, incomplete: false })
+        Ok(Page { entries: vec![Entry { id: format!("file-{}", value.access_token), name: "same-name.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("7".into()), version: None, content_revision: None }], next_page: None, incomplete: false })
     }
 }
 

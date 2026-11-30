@@ -6,15 +6,34 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct Keyring(Mutex<Option<Credentials>>);
 impl CredentialStore for Keyring {
-    fn load(&self, _: &str) -> anyhow::Result<Credentials> { self.0.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("locked")) }
-    fn save(&self, _: &str, value: &Credentials) -> anyhow::Result<()> { *self.0.lock().unwrap() = Some(value.clone()); Ok(()) }
+    fn load(&self, _: &str) -> anyhow::Result<Credentials> {
+        if let Some(value) = self.0.lock().unwrap().clone() { return Ok(value); }
+        let path = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("fixture-credentials");
+        std::fs::read(path)?;
+        Ok(Credentials { access_token: "access".into(), refresh_token: "refresh".into() })
+    }
+    fn save(&self, _: &str, value: &Credentials) -> anyhow::Result<()> {
+        *self.0.lock().unwrap() = Some(value.clone());
+        let path = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("fixture-credentials");
+        std::fs::write(path, b"authorized fixture")?;
+        Ok(())
+    }
 }
 struct DriveFixture(AtomicUsize, AtomicUsize);
 #[async_trait]
 impl Drive for DriveFixture {
+    async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if matches!(folder, "my-root" | "folder" | "deep") { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
-    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
-        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("caught-up".into()) })
+    async fn changes(&self, credentials: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        if root.join("discovery-denied").exists() { return Err(ProviderError::PermissionDenied("Fixture access revoked; data retained".into())); }
+        let changes = if std::env::var_os("SYNCJETTY_OPENER_ROOT").is_some() {
+            let entry = self.inspect(credentials, "nested").await?.entry;
+            vec![MetadataChange { id: entry.id.clone(), entry: Some(entry), removed: false }]
+        } else { vec![] };
+        Ok(ChangesPage { changes, next_page: None, new_start: Some("caught-up".into()) })
     }
     async fn authorize(&self, cancel: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
         match self.0.fetch_add(1, Ordering::SeqCst) {
@@ -46,7 +65,7 @@ impl Drive for DriveFixture {
         Ok(RemoteFile { entry: Entry { id: entry_id.into(), name: name.into(), mime_type: mime.into(),
             parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
             size: (entry_id == "nested").then(|| std::fs::metadata(root.join("remote-bytes")).map_or(28, |metadata| metadata.len()).to_string()),
-            modified_time: None, version: Some(version.clone()) }, revision: version, can_edit: true, can_add_children: true })
+            modified_time: None, version: Some(version.clone()), content_revision: None }, revision: version, can_edit: true, can_add_children: true })
     }
     async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
@@ -64,14 +83,14 @@ impl Drive for DriveFixture {
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }
             else if page.is_some() { ("second", "second-page.txt", "text/plain", None) }
             else { ("folder", "Documents", "application/vnd.google-apps.folder", Some("page-2".into())) };
-        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: (id == "nested").then(|| "28".into()), modified_time: None, version: Some("fixture-v1".into()) }];
+        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: (id == "nested").then(|| "28".into()), modified_time: None, version: Some("fixture-v1".into()), content_revision: None }];
         if id == "nested" {
             entries[0] = self.inspect(credentials, id).await?.entry;
         }
         if folder == "folder" {
-            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()) });
+            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None });
         } else if folder == "deep" {
-            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()) });
+            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None });
         }
         Ok(Page { entries, next_page: next, incomplete: false })
     }

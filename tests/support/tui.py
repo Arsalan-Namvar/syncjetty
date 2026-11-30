@@ -201,6 +201,16 @@ try:
     buffer = b""
     expect("alice@example.test")
     expect("second-page.txt")
+    (root / "discovery-denied").touch()
+    key(b"f")
+    expect("Discovery paused")
+    expect("Fixture access revoked")
+    resize(10, 100)
+    expect("Discovery paused")
+    (root / "discovery-denied").unlink()
+    resize(48, 160)
+    key(b"f")
+    expect("Complete discovery")
     if exercise_fuse:
         expect("Mounted - U safely unmounts")
         expect("Pending conflict")

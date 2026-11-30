@@ -13,7 +13,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use engine::Engine;
 
 pub const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. This slice uploads creates and edits, but does not propagate deletions.";
+pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. Confirmed remote deletions remove nonconflicting streamed entries permanently; filesystem deletion is not yet supported.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -40,6 +40,9 @@ pub struct Entry {
     pub size: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
+    /// Provider checksum of ordinary-file contents, independent of metadata versions.
+    #[serde(default)]
+    pub content_revision: Option<String>,
 }
 impl Entry {
     pub fn is_folder(&self) -> bool {
@@ -78,6 +81,8 @@ pub struct Page {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct MetadataChange {
     pub id: String,
+    /// With `removed`, present metadata positively confirms current trash. Absent
+    /// metadata is access uncertainty; a provider 404 never confirms deletion.
     pub entry: Option<Entry>,
     pub removed: bool,
 }
@@ -109,6 +114,9 @@ pub struct Listing {
     pub incomplete: bool,
     #[serde(default)]
     pub change_cursor: Option<String>,
+    /// Start of a changes check retained while uncertain observations need replay.
+    #[serde(default)]
+    pub retry_cursor: Option<String>,
     #[serde(default)]
     pub replay_pending: bool,
     #[serde(default)]
@@ -245,6 +253,12 @@ pub struct Account {
     pub conflicts: Vec<PendingConflict>,
     #[serde(default)]
     pub remote_files: Vec<RemoteFile>,
+    #[serde(default)]
+    pub discovery_holds: HashMap<String, String>,
+    #[serde(default)]
+    pub pending_deletions: Vec<Entry>,
+    #[serde(default)]
+    pub cached_entries: Vec<Entry>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -313,6 +327,8 @@ pub struct NameMetadata {
 pub trait Drive: Send + Sync {
     async fn authorize(&self, cancel: CancellationToken) -> Result<(Identity, Credentials), ProviderError>;
     async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError>;
+    /// Positively verify the selected folder's current identity and access.
+    async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError>;
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError>;
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError>;
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError>;

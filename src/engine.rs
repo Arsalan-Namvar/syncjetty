@@ -7,6 +7,9 @@ use tokio::sync::Mutex;
 mod stream;
 #[path = "uploads.rs"]
 mod uploads;
+#[path = "discovery.rs"]
+mod discovery;
+use discovery::{apply_observations, reconcile_observed_entry};
 
 #[derive(Clone)]
 pub struct Engine(Arc<Shared>);
@@ -18,7 +21,7 @@ struct Shared {
     state: Mutex<State>,
     publication: Mutex<()>,
     dependencies: Dependencies,
-    mounts: StdMutex<HashMap<String, fuser::BackgroundSession>>,
+    mounts: StdMutex<HashMap<String, MountedSession>>,
     lifecycle: Mutex<()>,
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
@@ -26,6 +29,11 @@ struct Shared {
     sync: Mutex<()>,
     sync_worker_started: std::sync::atomic::AtomicBool,
 }
+struct MountedSession {
+    session: fuser::BackgroundSession,
+    namespace: Arc<StdMutex<crate::filesystem::Namespace>>,
+}
+
 struct State {
     database: Connection,
     snapshot: Snapshot,
@@ -228,24 +236,27 @@ impl Engine {
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
-                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default(), represented_collisions: Default::default() });
+                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, retry_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default(), represented_collisions: Default::default() });
                         account.listings.len() - 1
                     }
                 };
                 let listing = &mut account.listings[index];
                 anyhow::ensure!(listing.state != Discovery::Loading, "This folder is already loading");
-                let page = if more {
+                if more {
                     anyhow::ensure!(listing.next_page.is_some() || listing.replay_pending, "No next page or interrupted replay; refresh instead");
-                    listing.next_page.clone()
-                } else { None };
+                }
+                let page = listing.next_page.clone();
                 if listing.state == Discovery::Complete {
                     listing.namespace_verified = true;
                 }
                 if !more {
-                    listing.next_page = None;
-                    listing.incomplete = false;
-                    listing.change_cursor = None;
-                    listing.replay_pending = false;
+                    if listing.change_cursor.is_some() && listing.namespace_verified && !listing.incomplete {
+                        listing.replay_pending = true;
+                        if let Some(retry) = &listing.retry_cursor { listing.change_cursor = Some(retry.clone()); }
+                    } else if listing.next_page.is_none() && !listing.replay_pending {
+                        listing.incomplete = false;
+                        listing.change_cursor = None;
+                    }
                 }
                 listing.state = Discovery::Loading;
                 state.persist()?;
@@ -412,7 +423,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new() });
             }
             Ok(())
         })();
@@ -430,6 +441,7 @@ impl Engine {
             let mut state = self.0.state.lock().await;
             let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) else { return; };
             if matches!(error, ProviderError::Unauthorized) { account.needs_reconnect = true; }
+            account.discovery_holds.insert(folder_id.clone(), format!("Discovery paused: {error}; last-known data retained"));
             if let Some(listing) = account.listings.iter_mut().find(|l| l.folder_id == folder_id) {
                 listing.state = Discovery::Failed(error.to_string());
             }
@@ -454,19 +466,28 @@ impl Engine {
             .map_err(|_| ProviderError::Unavailable)?
             .map_err(|_| ProviderError::Configuration("Cannot securely save refreshed authorization; unlock the desktop keyring".into()))?;
         drop(publication);
-        let (cursor, replay, remote_folder_id) = {
+        let (cursor, replay, remote_folder_id, root_id) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
             let remote_folder_id = remote_entry_id(account, folder_id).ok_or_else(|| ProviderError::Configuration("Folder is still pending upload; retry after it reaches Drive".into()))?.to_owned();
             let listing = find_listing(&state.snapshot, account_id, folder_id)?;
-            (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id)
+            (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id, account.identity.root_id.clone())
         };
+        self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?;
+        if root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
         if cursor.is_none() {
             if page.is_some() || replay {
                 return Err(ProviderError::Configuration("This inventory predates changes tracking; refresh discovery from its first page".into()));
             }
             // Capture and commit the baseline BEFORE any files.list request.
-            let cursor = self.0.dependencies.drive.start_changes(&credentials).await?;
+            let retry = {
+                let state = self.0.state.lock().await;
+                find_listing(&state.snapshot, account_id, folder_id)?.retry_cursor.clone()
+            };
+            let cursor = match retry {
+                Some(cursor) => cursor,
+                None => self.0.dependencies.drive.start_changes(&credentials).await?,
+            };
             let mut state = self.0.state.lock().await;
             find_listing_mut(&mut state.snapshot, account_id, folder_id)?.change_cursor = Some(cursor);
             persist_discovery(&mut state)?;
@@ -484,11 +505,23 @@ impl Engine {
             listing.next_page = page.next_page;
             listing.incomplete |= page.incomplete;
             listing.replay_pending = listing.next_page.is_none();
-            listing.state = if listing.replay_pending { Discovery::Loading } else { Discovery::Partial };
+            // Previously exposed namespaces stay readable while Browse is in flight.
+            listing.state = Discovery::Loading;
             listing.refresh_namespace();
             let more = listing.next_page.is_some();
+            if page.incomplete {
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                account.discovery_holds.insert(folder_id.into(), "Incomplete inventory; uploads paused until complete discovery succeeds".into());
+            }
             persist_discovery(&mut state)?;
-            if more { return Ok(()); }
+            drop(state);
+            self.invalidate_namespace(account_id).await.map_err(|_| ProviderError::Configuration("Mounted directory invalidation failed; retry discovery".into()))?;
+            if more {
+                let mut state = self.0.state.lock().await;
+                find_listing_mut(&mut state.snapshot, account_id, folder_id)?.state = Discovery::Partial;
+                persist_discovery(&mut state)?;
+                return Ok(());
+            }
         }
         loop {
             let cursor = {
@@ -498,41 +531,61 @@ impl Engine {
             let changes = self.0.dependencies.drive.changes(&credentials, &cursor).await?;
             if changes.next_page.is_some() == changes.new_start.is_some()
                 || changes.next_page.as_ref() == Some(&cursor)
-                || changes.changes.iter().any(|change| change.id.is_empty() || (!change.removed && change.entry.as_ref().is_none_or(|entry| entry.id != change.id))) {
+                || changes.changes.iter().any(|change| change.id.is_empty() || change.entry.as_ref().is_some_and(|entry| entry.id != change.id) || (!change.removed && change.entry.is_none())) {
                 return Err(ProviderError::InvalidResponse);
             }
+            // A root disappearing during replay cannot authorize any removals.
+            if root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
+            self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?;
+            let (observed, outside) = self.resolve_change_ancestry(account_id, &credentials, changes.changes).await?;
             let mut state = self.0.state.lock().await;
-            let mut incoming = changes.changes.iter().filter_map(|c| c.entry.clone()).collect::<Vec<_>>();
-            reconcile_upload_inventory(&mut state.snapshot, account_id, &mut incoming);
-            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-            let mut changes = changes;
-            for change in &mut changes.changes {
-                if let Some(entry) = change.entry.as_mut() {
-                    let id = mount_entry_id(account, &entry.id);
-                    if let Some(current) = incoming.iter().find(|e| e.id == id) { *entry = current.clone(); }
-                }
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            if !account.listings.iter().find(|l| l.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.incomplete {
+                account.discovery_holds.remove(folder_id);
             }
-            let listing = find_listing_mut(&mut state.snapshot, account_id, folder_id)?;
-            let mut entries = Vec::new();
-            for change in changes.changes {
-                if change.removed {
-                    // Removed includes loss of access: never infer a destructive deletion.
-                    listing.incomplete = true;
-                } else if let Some(entry) = change.entry {
-                    if entry.parents.iter().any(|parent| parent == folder_id) { entries.push(entry); }
-                    else if listing.entries.iter().any(|known| known.id == entry.id) { listing.incomplete = true; }
-                }
+            {
+                let listing = account.listings.iter_mut().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?;
+                if listing.retry_cursor.is_none() { listing.retry_cursor = Some(cursor.clone()); }
             }
-            merge_entries(&mut listing.entries, entries);
+            apply_observations(account, observed, &outside);
+            let paused = account.discovery_holds.iter().find(|(held, _)| {
+                discovery::scope_held(account, folder_id)
+                    || account.listings.iter().find(|listing| listing.folder_id == folder_id).is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == **held && !entry.is_folder()))
+            }).map(|(_, reason)| reason.clone());
+            let listing = account.listings.iter_mut().find(|l| l.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?;
             let finished = changes.next_page.is_none();
             listing.change_cursor = changes.next_page.or(changes.new_start);
             listing.replay_pending = !finished;
             if finished {
-                listing.state = if listing.incomplete { Discovery::Partial } else { Discovery::Complete };
-                listing.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+                listing.state = if listing.incomplete { Discovery::Partial }
+                    else if let Some(reason) = paused { Discovery::Failed(format!("Paused: {reason}")) }
+                    else { Discovery::Complete };
+                if listing.state == Discovery::Complete && account.discovery_holds.is_empty() { listing.retry_cursor = None; }
+            }
+            if finished && !listing.incomplete {
+                let result = listing.state.clone();
+                listing.state = Discovery::Complete;
+                listing.refresh_namespace();
+                listing.state = result;
             }
             listing.refresh_namespace();
+            let publication_state = listing.state.clone();
+            // Keep freshness behind kernel invalidation, without blocking lookups
+            // against the namespace_verified publication they need to drain.
+            listing.state = Discovery::Loading;
             persist_discovery(&mut state)?;
+            drop(state);
+            self.invalidate_namespace(account_id).await.map_err(|_| ProviderError::Configuration("Mounted directory invalidation failed; retry discovery".into()))?;
+            self.finish_remote_deletions(account_id).await.map_err(|_| ProviderError::Configuration("Remote deletion cleanup is pending; fix local storage and retry".into()))?;
+            if finished {
+                let mut state = self.0.state.lock().await;
+                let listing = find_listing_mut(&mut state.snapshot, account_id, folder_id)?;
+                listing.state = publication_state;
+                if listing.state == Discovery::Complete {
+                    listing.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+                }
+                persist_discovery(&mut state)?;
+            }
             if finished { return Ok(()); }
         }
     }
@@ -597,22 +650,7 @@ fn mount_entry_id<'a>(account: &'a Account, remote_id: &'a str) -> &'a str {
 fn reconcile_upload_inventory(snapshot: &mut Snapshot, account_id: &str, entries: &mut Vec<Entry>) {
     let Some(account) = snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) else { return; };
     for entry in entries {
-        if let Some(upload) = account.uploads.iter().find(|u| u.remote_id.as_deref() == Some(&entry.id)) {
-            if !matches!(upload.state, UploadState::Uploaded) {
-                // Inventory has no ETag: version-only drift must be checked by
-                // fresh inspection before upload, not treated as a changed validator.
-                if upload.baseline.as_ref().is_some_and(|baseline| !same_upload_metadata(&baseline.entry, entry)) && !account.conflicts.iter().any(|c| c.entry_id == upload.entry_id) {
-                    account.conflicts.push(PendingConflict { entry_id: upload.entry_id.clone(), reason: "Remote metadata changed while local upload is pending".into() });
-                }
-                *entry = upload.entry.clone();
-            } else { entry.id = upload.entry_id.clone(); }
-        }
-        let id = mount_entry_id(account, &entry.id);
-        if id != entry.id { entry.id = id.to_owned(); }
-        for parent in &mut entry.parents {
-            let id = mount_entry_id(account, parent);
-            if id != parent.as_str() { *parent = id.to_owned(); }
-        }
+        reconcile_observed_entry(account, entry);
     }
 }
 

@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::FileExt;
 
 impl Engine {
-    fn working_path(&self, account: &str, entry: &str) -> PathBuf {
+    pub(super) fn working_path(&self, account: &str, entry: &str) -> PathBuf {
         self.0.cache.join(format!("pending-{:x}", Sha256::digest(serde_json::to_vec(&(account, entry)).expect("string identities serialize"))))
     }
 
@@ -16,14 +16,20 @@ impl Engine {
                 let Some(engine) = weak.upgrade() else { break; };
                 if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { break; }
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
-                for id in ids { engine.sync_uploads(&id).await; }
+                for id in ids {
+                    engine.poll_discovery(&id).await;
+                    engine.sync_uploads(&id).await;
+                }
             }
         });
     }
 
     pub(super) fn enqueue_sync(&self, account: String) {
         let engine = self.clone();
-        tokio::spawn(async move { engine.sync_uploads(&account).await; });
+        tokio::spawn(async move {
+            engine.poll_discovery(&account).await;
+            engine.sync_uploads(&account).await;
+        });
     }
 
     pub(super) async fn write_credentials(&self, account: &str) -> Result<Credentials> {
@@ -94,7 +100,7 @@ impl Engine {
         use rand::RngCore;
         rand::rngs::OsRng.try_fill_bytes(&mut random).map_err(|_| libc::EIO)?;
         let id = format!("local-{:x}", Sha256::digest(random));
-        let entry = Entry { id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None };
+        let entry = Entry { id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None, content_revision: None };
         let path = self.working_path(account_id, &id);
         let file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
         file.sync_all().map_err(io_errno)?;
@@ -104,7 +110,7 @@ impl Engine {
         account.uploads.push(PendingUpload { entry_id: id.clone(), remote_id: None, parent_id: parent.into(), generation: 1, state: UploadState::Pending, baseline: None, entry: entry.clone(), committed_generation: 0, attempt_generation: None, write_denied: false });
         let listing = account.listings.iter_mut().find(|l| l.folder_id == parent).ok_or(libc::EIO)?;
         listing.entries.push(entry.clone()); listing.refresh_namespace();
-        if folder { account.listings.push(Listing { folder_id: id, entries: vec![], state: Discovery::Complete, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: true, duplicate_names: Default::default(), represented_collisions: Default::default(), verified_names: Default::default() }); }
+        if folder { account.listings.push(Listing { folder_id: id, entries: vec![], state: Discovery::Complete, next_page: None, last_success: None, incomplete: false, change_cursor: None, retry_cursor: None, replay_pending: false, namespace_verified: true, duplicate_names: Default::default(), represented_collisions: Default::default(), verified_names: Default::default() }); }
         state.persist().map_err(|_| libc::EIO)?;
         Ok(entry)
     }
@@ -189,7 +195,7 @@ impl Engine {
         let account_state = state.snapshot.accounts.iter().find(|a| a.identity.id == account).context("Unknown account")?;
         let Some(upload) = account_state.uploads.iter().find(|u| u.entry_id == entry) else { return Ok(None); };
         let known = account_state.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry);
-        if matches!(upload.state, UploadState::Uploaded) && known.is_some_and(|e| upload.baseline.as_ref().is_some_and(|b| b.entry.version != e.version)) { return Ok(None); }
+        if matches!(upload.state, UploadState::Uploaded) && known.is_some_and(|e| upload.baseline.as_ref().is_some_and(|b| !discovery::same_content(&b.entry, e))) { return Ok(None); }
         Ok(Some(fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(self.working_path(account, entry))?))
     }
 
@@ -198,7 +204,7 @@ impl Engine {
         let ids = {
             let state = self.0.state.lock().await;
             let Some(account) = state.snapshot.accounts.iter().find(|a| a.identity.id == account && !a.needs_reconnect) else { return; };
-            account.uploads.iter().filter(|u| !matches!(u.state, UploadState::Uploaded) && !account.conflicts.iter().any(|c| c.entry_id == u.entry_id)).map(|u| u.entry_id.clone()).collect::<Vec<_>>()
+            account.uploads.iter().filter(|u| !matches!(u.state, UploadState::Uploaded) && !account.conflicts.iter().any(|c| c.entry_id == u.entry_id) && !discovery::scope_held(account, &u.entry_id)).map(|u| u.entry_id.clone()).collect::<Vec<_>>()
         };
         for id in ids {
             if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
@@ -296,7 +302,26 @@ impl Engine {
                     }
                 }
                 let baseline = upload.baseline.as_ref().ok_or(ProviderError::Conflict)?;
-                if !same_upload_baseline(&remote, baseline) { return Err(ProviderError::Conflict.into()); }
+                if !same_upload_baseline(&remote, baseline) {
+                    if baseline.entry.content_revision.is_none() || !discovery::same_content(&remote.entry, &baseline.entry) {
+                        return Err(ProviderError::Conflict.into());
+                    }
+                    // Only bytes are pending: merge an independent Drive rename/move and use its fresh validator.
+                    upload.entry.name = remote.entry.name.clone();
+                    upload.entry.parents = remote.entry.parents.clone();
+                    upload.parent_id = remote.entry.parents.first().cloned().ok_or(ProviderError::InvalidResponse)?;
+                    let mut state = self.0.state.lock().await;
+                    let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+                    let pending = account.uploads.iter_mut().find(|u| u.entry_id == entry_id).context("Missing pending upload")?;
+                    pending.entry.name = upload.entry.name.clone();
+                    pending.entry.parents = upload.entry.parents.clone();
+                    pending.parent_id = upload.parent_id.clone();
+                    pending.baseline = Some(remote.clone());
+                    let parent_id = mount_entry_id(account, &upload.parent_id).to_owned();
+                    let pending = account.uploads.iter_mut().find(|u| u.entry_id == entry_id).context("Missing pending upload")?;
+                    pending.parent_id = parent_id;
+                    state.persist()?;
+                }
                 if !remote.can_edit { return Err(ProviderError::PermissionDenied("File is no longer writable".into()).into()); }
                 Some(remote.revision)
             }
@@ -309,6 +334,7 @@ impl Engine {
             let _guard = lock.lock().await;
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+            anyhow::ensure!(!account.conflicts.iter().any(|conflict| conflict.entry_id == entry_id) && !discovery::scope_held(account, entry_id), "Upload held for discovery or conflict review");
             upload = account.uploads.iter().find(|u| u.entry_id == entry_id).cloned().context("Missing pending upload")?;
             snapshot = self.working_path(account_id, &format!("{entry_id}-upload-{}", upload.generation));
             let source = self.working_path(account_id, entry_id);
@@ -320,7 +346,8 @@ impl Engine {
             pending.attempt_generation = Some(upload.generation);
             state.persist()?;
         }
-        let mut entry = upload.entry.clone(); entry.id = remote_id; entry.parents = vec![parent];
+        let mut entry = upload.entry.clone(); entry.id = remote_id;
+        entry.parents = vec![if upload.parent_id.starts_with("local-") { parent } else { upload.parent_id.clone() }];
         if !entry.is_folder() { entry.size = Some(fs::metadata(&snapshot)?.len().to_string()); }
         let result = self.0.dependencies.drive.upload(&credentials, &UploadRequest { entry, expected_revision: expected }, &snapshot).await;
         let remote = result?;
@@ -339,9 +366,11 @@ impl Engine {
         pending.state = if pending.generation == generation { UploadState::Uploaded } else { UploadState::Pending };
         pending.entry.version = remote.entry.version.clone();
         pending.entry.mime_type = remote.entry.mime_type.clone();
+        pending.entry.content_revision = remote.entry.content_revision.clone();
         for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry_id) {
             known.version = remote.entry.version.clone();
             known.mime_type = remote.entry.mime_type.clone();
+            known.content_revision = remote.entry.content_revision.clone();
         }
         state.persist()?;
         Ok(())

@@ -29,9 +29,10 @@ impl Engine {
             let metadata = fs::metadata(&path)?;
             anyhow::ensure!(account.mount_identity == Some((metadata.dev(), metadata.ino())), "Approved mount directory was replaced or predates streaming activation; select/reapprove its location before mounting");
             anyhow::ensure!(metadata.uid() == unsafe { libc::geteuid() }, "Mount directory must belong to this user");
-            let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id);
+            let namespace = Arc::new(StdMutex::new(crate::filesystem::Namespace::default()));
+            let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id, namespace.clone());
             let session = tokio::task::spawn_blocking(move || fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])).await??;
-            self.0.mounts.lock().unwrap().insert(id.to_owned(), session);
+            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace });
             Ok::<_, anyhow::Error>(())
         }.await;
         let mut state = self.0.state.lock().await;
@@ -53,7 +54,7 @@ impl Engine {
         let success = result.as_ref().is_ok_and(|output| output.status.success());
         if success {
             let session = self.0.mounts.lock().unwrap().remove(id);
-            if let Some(session) = session { let _ = tokio::task::spawn_blocking(move || session.join()).await; }
+            if let Some(mount) = session { let _ = tokio::task::spawn_blocking(move || mount.session.join()).await; }
         }
         let mut state = self.0.state.lock().await;
         if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == id) {
@@ -75,6 +76,33 @@ impl Engine {
         }
         true
     }
+    pub(super) async fn invalidate_namespace(&self, account_id: &str) -> Result<()> {
+        let mounted = self.0.mounts.lock().unwrap().get(account_id).map(|mount| (mount.session.notifier(), mount.namespace.clone()));
+        let Some((notifier, namespace)) = mounted else { return Ok(()); };
+        let invalidations = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
+            let invalidations = namespace.lock().unwrap().take_invalidations(account.listings.iter().filter(|listing| listing.namespace_available())
+                .flat_map(|listing| listing.entries.iter().filter(|entry| listing.hold_reason(entry).is_none()).map(|entry| (listing.folder_id.as_str(), entry))));
+            invalidations
+        };
+        if invalidations.is_empty() { return Ok(()); }
+        // Kernel invalidation can wait for an in-flight lookup: hold no state,
+        // namespace or mount lock, and keep the async runtime available to FUSE.
+        // Published, previously exposed parents stay namespace-readable before
+        // this await, so their lookups never depend on discovery finishing.
+        let result = tokio::task::spawn_blocking(move || {
+            let error = invalidations.iter().find_map(|entry| notifier.inval_entry(entry.parent, std::ffi::OsStr::new(&entry.name)).err());
+            if let Some(error) = error { return Err((invalidations, error)); }
+            Ok(())
+        }).await?;
+        if let Err((invalidations, error)) = result {
+            namespace.lock().unwrap().restore(invalidations);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn filesystem_listing(&self, account_id: &str, folder_id: &str) -> Result<Vec<Entry>> {
         // FUSE consumes a complete namespace, unlike the UI's paginated metadata view.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -137,7 +165,7 @@ impl Engine {
             }
             (entry, remote_entry, cached)
         };
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, &entry.version))?));
+        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, entry.content_revision.as_ref().or(entry.version.as_ref())))?));
         let complete = self.0.cache.join(&key);
         let partial = self.0.cache.join(format!("{key}.partial"));
         if cached {
@@ -150,6 +178,9 @@ impl Engine {
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
             account.downloads.retain(|d| d.entry_id != entry_id);
             account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Downloading });
+            if !account.cached_entries.iter().any(|cached| cached.id == entry.id && cached.content_revision.as_ref().or(cached.version.as_ref()) == entry.content_revision.as_ref().or(entry.version.as_ref())) {
+                account.cached_entries.push(entry.clone());
+            }
             state.persist()?;
         }
         let _ = fs::remove_file(&partial);

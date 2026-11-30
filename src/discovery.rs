@@ -1,0 +1,265 @@
+use super::*;
+
+// Checksums identify bytes; Drive's version/ETag also changes for names and permissions.
+pub(super) fn same_content(left: &Entry, right: &Entry) -> bool {
+    left.mime_type == right.mime_type && left.size == right.size
+        && match (&left.content_revision, &right.content_revision) {
+            (Some(left), Some(right)) => left == right,
+            _ => left.version == right.version,
+        }
+}
+
+fn hold_conflict(account: &mut Account, id: &str, reason: &str) {
+    if !account.conflicts.iter().any(|conflict| conflict.entry_id == id) {
+        account.conflicts.push(PendingConflict { entry_id: id.into(), reason: reason.into() });
+    }
+}
+
+pub(super) fn reconcile_observed_entry(account: &mut Account, entry: &mut Entry) {
+    if let Some(index) = account.uploads.iter().position(|upload| upload.remote_id.as_deref() == Some(&entry.id)) {
+        let upload = &account.uploads[index];
+        if !matches!(upload.state, UploadState::Uploaded) {
+            if upload.baseline.as_ref().is_some_and(|baseline| baseline.entry.content_revision.is_some() && !same_content(&baseline.entry, entry)) {
+                let id = upload.entry_id.clone();
+                hold_conflict(account, &id, "Both local and Drive contents changed; local upload retained for review");
+            } else if upload.baseline.as_ref().is_some_and(|baseline| same_content(&baseline.entry, entry)) {
+                let upload = &mut account.uploads[index];
+                // The local operation changes bytes, not placement. Preserve independent remote organization.
+                upload.entry.name = entry.name.clone();
+                upload.entry.parents = entry.parents.clone();
+                upload.parent_id = entry.parents.first().cloned().unwrap_or_else(|| upload.parent_id.clone());
+            }
+            *entry = account.uploads[index].entry.clone();
+        } else {
+            entry.id = upload.entry_id.clone();
+        }
+    }
+    let id = mount_entry_id(account, &entry.id);
+    if id != entry.id { entry.id = id.to_owned(); }
+    for parent in &mut entry.parents {
+        let id = mount_entry_id(account, parent);
+        if id != parent.as_str() { *parent = id.to_owned(); }
+    }
+}
+
+fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
+    let mut affected = HashSet::from([id.to_owned()]);
+    loop {
+        let mut added = false;
+        for entry in account.listings.iter().flat_map(|listing| &listing.entries) {
+            if entry.parents.iter().any(|parent| affected.contains(parent)) {
+                added |= affected.insert(entry.id.clone());
+            }
+        }
+        if !added { return affected; }
+    }
+}
+
+pub(super) fn scope_held(account: &Account, id: &str) -> bool {
+    if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == account.identity.root_id || affected_entries(account, &listing.folder_id).contains(id))) { return true; }
+    account.discovery_holds.keys().any(|held| {
+        let local = mount_entry_id(account, held);
+        local == account.identity.root_id || affected_entries(account, local).contains(id)
+    })
+}
+
+fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
+    let affected = affected_entries(account, id);
+    let pending = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id)
+        && !matches!(upload.state, UploadState::Uploaded)).map(|upload| upload.entry_id.clone()).collect::<Vec<_>>();
+    if !pending.is_empty() {
+        for id in pending { hold_conflict(account, &id, reason); }
+        return;
+    }
+    for cached in &account.cached_entries {
+        if affected.contains(&cached.id) && !account.pending_deletions.contains(cached) {
+            account.pending_deletions.push(cached.clone());
+        }
+    }
+    for listing in &mut account.listings {
+        for entry in &listing.entries {
+            if affected.contains(&entry.id) && !account.pending_deletions.contains(entry) {
+                account.pending_deletions.push(entry.clone());
+            }
+        }
+        listing.entries.retain(|entry| !affected.contains(&entry.id));
+    }
+    account.listings.retain(|listing| !affected.contains(&listing.folder_id));
+    account.downloads.retain(|download| !affected.contains(&download.entry_id));
+    let remote_ids = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id)).filter_map(|upload| upload.remote_id.clone()).collect::<HashSet<_>>();
+    account.remote_files.retain(|remote| !affected.contains(&remote.entry.id) && !remote_ids.contains(&remote.entry.id));
+    account.uploads.retain(|upload| !affected.contains(&upload.entry_id));
+}
+
+pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataChange>, outside: &HashSet<String>) {
+    for change in changes {
+        let id = mount_entry_id(account, &change.id).to_owned();
+        let known = account.listings.iter().any(|listing| listing.folder_id == id || listing.entries.iter().any(|entry| entry.id == id));
+        if change.removed {
+            if account.listings.iter().any(|listing| listing.incomplete) {
+                account.discovery_holds.insert(id, "Incomplete inventory cannot confirm destructive changes; retry complete discovery".into());
+                continue;
+            }
+            if id == account.identity.root_id {
+                account.discovery_holds.insert(id, "Storage root disappeared or access was lost; data retained, reconnect or restore access".into());
+            } else if known {
+                if change.entry.is_some() {
+                    account.discovery_holds.remove(&id);
+                    if !scope_held(account, &id) {
+                        remove_observed_entry(account, &id, "Drive deletion versus local edit; pending upload retained for explicit review");
+                    }
+                } else {
+                    account.discovery_holds.insert(id, "Drive removal is ambiguous (deletion or lost access); data retained until current state is confirmed".into());
+                }
+            }
+            continue;
+        }
+        let Some(mut entry) = change.entry else { continue; };
+        if id == account.identity.root_id { continue; }
+        if !account.listings.iter().any(|listing| listing.folder_id == id && listing.incomplete) {
+            account.discovery_holds.remove(&id);
+        }
+        let previous = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == id).cloned();
+        if let Some(previous) = &previous {
+            if same_content(previous, &entry) {
+                for download in account.downloads.iter_mut().filter(|download| download.entry_id == id) {
+                    download.version = entry.version.clone();
+                }
+            }
+        }
+        // Only identities reachable from this account's streamed root enter its namespace.
+        let in_scope = entry.parents.iter().any(|parent| {
+            let local = mount_entry_id(account, parent);
+            local == account.identity.root_id || account.listings.iter().flat_map(|listing| &listing.entries).any(|entry| entry.id == local && entry.is_folder())
+        });
+        if !in_scope {
+            if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == id && !matches!(upload.state, UploadState::Uploaded)
+                && upload.baseline.as_ref().is_some_and(|baseline| baseline.entry.content_revision.is_none() && !same_upload_metadata(&baseline.entry, &entry))) {
+                let id = upload.entry_id.clone();
+                hold_conflict(account, &id, "Drive placement changed without a verifiable content baseline; pending local edit retained for review");
+            }
+            if known && outside.contains(&id) && !scope_held(account, &id) {
+                remove_observed_entry(account, &id, "Drive move outside streamed scope versus local edit; pending upload retained for review");
+            } else if known {
+                account.discovery_holds.insert(id, "Drive placement is uncertain; local data retained until ancestry is accessible".into());
+            }
+            continue;
+        }
+        reconcile_observed_entry(account, &mut entry);
+        // A moved item disappears from the old parent without changing identity.
+        for listing in &mut account.listings {
+            if entry.parents.contains(&listing.folder_id) {
+                merge_entries(&mut listing.entries, vec![entry.clone()]);
+            } else {
+                listing.entries.retain(|known| known.id != entry.id);
+            }
+        }
+    }
+    for listing in &mut account.listings { listing.refresh_namespace(); }
+}
+
+impl Engine {
+    pub(super) async fn resolve_change_ancestry(&self, account_id: &str, credentials: &Credentials, changes: Vec<MetadataChange>) -> Result<(Vec<MetadataChange>, HashSet<String>), ProviderError> {
+        let (root, mut known) = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            (account.identity.root_id.clone(), account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| remote_entry_id(account, &entry.id).unwrap_or(&entry.id).to_owned()).collect::<HashSet<_>>())
+        };
+        known.insert(root);
+        let mut resolved = Vec::new();
+        let mut outside = HashSet::new();
+        for change in changes {
+            if !change.removed {
+                if let Some(entry) = &change.entry {
+                    let mut parents = entry.parents.clone();
+                    let mut ancestors = Vec::new();
+                    let mut visited = HashSet::new();
+                    let mut accessible = true;
+                    let mut connected = false;
+                    while let Some(parent) = parents.pop() {
+                        if known.contains(&parent) { connected = true; continue; }
+                        if !visited.insert(parent.clone()) { accessible = false; break; }
+                        match self.0.dependencies.drive.inspect(credentials, &parent).await {
+                            Ok(remote) if remote.entry.id == parent && remote.entry.is_folder() => {
+                                parents.extend(remote.entry.parents.iter().cloned());
+                                ancestors.push(remote.entry);
+                            }
+                            Err(ProviderError::Unauthorized) => return Err(ProviderError::Unauthorized),
+                            _ => { accessible = false; break; }
+                        }
+                    }
+                    if connected && accessible {
+                        for ancestor in ancestors.into_iter().rev() {
+                            known.insert(ancestor.id.clone());
+                            resolved.push(MetadataChange { id: ancestor.id.clone(), entry: Some(ancestor), removed: false });
+                        }
+                        if entry.is_folder() { known.insert(entry.id.clone()); }
+                    } else if accessible {
+                        outside.insert(change.id.clone());
+                    }
+                }
+            }
+            resolved.push(change);
+        }
+        Ok((resolved, outside))
+    }
+
+    pub(super) async fn finish_remote_deletions(&self, account_id: &str) -> Result<()> {
+        loop {
+            let entry = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == account_id)
+                .and_then(|account| account.pending_deletions.first()).cloned();
+            let Some(entry) = entry else { return Ok(()); };
+            let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry.id.clone())).or_default().clone();
+            let _guard = lock.lock().await;
+            let token = entry.content_revision.as_ref().or(entry.version.as_ref());
+            let key = format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, token))?));
+            for path in [self.0.cache.join(&key), self.0.cache.join(format!("{key}.partial")), self.working_path(account_id, &entry.id)] {
+                match fs::remove_file(path) {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            fs::File::open(&self.0.cache)?.sync_all()?;
+            let mut state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id) {
+                account.pending_deletions.retain(|pending| pending != &entry);
+                account.cached_entries.retain(|cached| cached != &entry);
+            }
+            state.persist()?;
+        }
+    }
+
+    pub(super) async fn poll_discovery(&self, account_id: &str) {
+        if self.finish_remote_deletions(account_id).await.is_err() { return; }
+        let mut visited = HashSet::new();
+        loop {
+            let next = {
+                let state = self.0.state.lock().await;
+                let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect) else { return; };
+                if account.listings.iter().any(|listing| listing.state == Discovery::Loading) { return; }
+                std::iter::once(&account.identity.root_id).chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| &entry.id))
+                    .find(|id| !visited.contains(*id) && remote_entry_id(account, id).is_some()
+                        && account.listings.iter().find(|listing| &listing.folder_id == *id).is_none_or(|listing| listing.namespace_verified && listing.next_page.is_none()))
+                    .cloned()
+            };
+            let Some(folder) = next else { return; };
+            visited.insert(folder.clone());
+            if self.command(Command::Browse { account_id: account_id.into(), folder_id: folder.clone(), more: false }).await.is_err() { return; }
+            loop {
+                if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
+                let snapshot = self.command(Command::Snapshot).await;
+                let Ok(snapshot) = snapshot else { return; };
+                let Some(listing) = snapshot.accounts.iter().find(|account| account.identity.id == account_id).and_then(|account| account.listings.iter().find(|listing| listing.folder_id == folder)) else { return; };
+                if listing.state == Discovery::Loading {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                } else if listing.next_page.is_some() || listing.replay_pending {
+                    if matches!(listing.state, Discovery::Failed(_)) { break; }
+                    if self.command(Command::Browse { account_id: account_id.into(), folder_id: folder.clone(), more: true }).await.is_err() { break; }
+                } else { break; }
+            }
+        }
+    }
+}
+
+use sha2::Digest;

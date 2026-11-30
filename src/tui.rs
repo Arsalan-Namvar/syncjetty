@@ -345,6 +345,9 @@ fn draw(view: &mut View) -> Result<()> {
             wrap(&mut lines, &format!("Configured cache budget: {} bytes (not enforced; downloads retained)", account.cache_bytes), width);
             let sync = sync_status(account);
             if let Some(status) = &sync { wrap(&mut lines, status, width); }
+            for (identity, reason) in &account.discovery_holds {
+                wrap(&mut lines, &format!("Discovery paused | ID: {identity} | {reason}"), width);
+            }
             let hierarchy = view.folders.get(&account.identity.id)
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
@@ -364,7 +367,7 @@ fn draw(view: &mut View) -> Result<()> {
                     };
                     wrap(&mut lines, &status, width);
                     lines.push(format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" }));
-                    wrap(&mut lines, &format!("Last successful page check (Unix seconds): {}", listing.last_success.map_or_else(|| "never".into(), |time| time.to_string())), width);
+                    wrap(&mut lines, &format!("Last successful check (Unix seconds): {}", listing.last_success.map_or_else(|| "never".into(), |time| time.to_string())), width);
                     let selected_entry = listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1)));
                     let selected_status = selected_entry.map(|entry| {
                         let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
@@ -396,7 +399,8 @@ fn draw(view: &mut View) -> Result<()> {
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
-                        for context in sync.into_iter().chain(selected_status).chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
+                        let discovery = account.discovery_holds.iter().next().map(|(identity, reason)| format!("Discovery paused | ID: {identity} | {reason}"));
+                        for context in discovery.into_iter().chain(sync).chain(selected_status).chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
                             format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
                             if lines.len() >= header_budget { break; }
                             lines.push(context);

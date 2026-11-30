@@ -27,6 +27,10 @@ impl CredentialStore for Vault {
 struct DriveFixture { transfers: AtomicUsize, interrupted: std::sync::atomic::AtomicBool, offline: std::sync::atomic::AtomicBool, authorizations: AtomicUsize }
 #[async_trait]
 impl Drive for DriveFixture {
+    async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
+        if matches!(folder, "root" | "folder") { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
     async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
         let revision = self.authorizations.fetch_add(1, Ordering::SeqCst) + 1;
         Ok((Identity { id: "account".into(), email: "reader@example.test".into(), name: "Reader".into(), root_id: "root".into() }, Credentials { access_token: "account".into(), refresh_token: revision.to_string() }))
@@ -40,7 +44,7 @@ impl Drive for DriveFixture {
     async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
         let names = if folder == "folder" { vec![("nested", "nested.bin")] } else if page.is_none() { vec![("folder", "Folder"), ("first", "duplicate"), ("bad", "../unsafe"), ("file", "exact.bin")] } else { vec![("second", "duplicate"), ("denied", "denied.bin"), ("broken", "broken.bin")] };
-        Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()) }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
+        Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()), content_revision: None }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
     }
     async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         let (name, parent, folder) = match id {
@@ -53,7 +57,7 @@ impl Drive for DriveFixture {
             _ => return Err(ProviderError::NotFound),
         };
         Ok(RemoteFile {
-            entry: Entry { id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| CONTENT.len().to_string()), version: Some("1".into()) },
+            entry: Entry { id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| CONTENT.len().to_string()), version: Some("1".into()), content_revision: None },
             revision: "etag-1".into(), can_edit: true, can_add_children: true,
         })
     }

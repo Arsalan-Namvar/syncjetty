@@ -92,12 +92,12 @@ def public_snapshot(raw):
             raise ValueError("invalid public status state")
 
     def entry(value):
-        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version",))
+        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version", "content_revision"))
         for key in ("id", "name", "mime_type"):
             text(value[key])
         for parent in sequence(value["parents"]):
             text(parent)
-        for key in ("modified_time", "size", "version"):
+        for key in ("modified_time", "size", "version", "content_revision"):
             text(value.get(key), nullable=True)
 
     def remote_file(value):
@@ -112,7 +112,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files"))
+               ("mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -121,6 +121,16 @@ def public_snapshot(raw):
             raise ValueError("invalid public status cache budget")
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
+        holds = account.get("discovery_holds", {})
+        if not isinstance(holds, dict):
+            raise ValueError("invalid discovery holds")
+        for identity, reason in holds.items():
+            text(identity)
+            text(reason)
+        for deleted in sequence(account.get("pending_deletions", [])):
+            entry(deleted)
+        for cached in sequence(account.get("cached_entries", [])):
+            entry(cached)
         if "mount" in account:
             variant_state(account["mount"], ("Unmounted", "Mounting", "Mounted"))
         if account.get("mount_identity") is not None:
@@ -164,10 +174,11 @@ def public_snapshot(raw):
                 remote_file(upload["baseline"])
         for listing in sequence(account["listings"]):
             fields(listing, ("folder_id", "entries", "state", "next_page", "last_success"),
-                   ("change_cursor", "incomplete", "replay_pending", "namespace_verified", "duplicate_names", "verified_names", "represented_collisions"))
+                   ("change_cursor", "retry_cursor", "incomplete", "replay_pending", "namespace_verified", "duplicate_names", "verified_names", "represented_collisions"))
             text(listing["folder_id"])
             text(listing["next_page"], nullable=True)
             text(listing.get("change_cursor"), nullable=True)
+            text(listing.get("retry_cursor"), nullable=True)
             for key in ("incomplete", "replay_pending", "namespace_verified"):
                 if key in listing:
                     boolean(listing[key])

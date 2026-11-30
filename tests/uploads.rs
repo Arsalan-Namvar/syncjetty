@@ -48,6 +48,7 @@ fn entry(id: &str, name: &str, parent: &str, folder: bool) -> Entry {
         mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
         parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
         modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()), version: Some("1".into()),
+        content_revision: None,
     }
 }
 impl Cloud {
@@ -84,14 +85,20 @@ impl Cloud {
 }
 #[async_trait]
 impl Drive for Cloud {
+    async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if self.inspect(credentials, folder).await?.entry.is_folder() { Ok(()) } else { Err(ProviderError::InvalidResponse) }
+    }
     async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
         let id = if self.accounts.fetch_add(1, Ordering::SeqCst) == 0 { "alice" } else { "bob" };
         Ok((Identity { id: id.into(), email: format!("{id}@example.test"), name: id.into(), root_id: "root".into() }, Credentials { access_token: id.into(), refresh_token: id.into() }))
     }
     async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("start".into()) }
-    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
-        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("next".into()) })
+    async fn changes(&self, credentials: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+        if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
+        let changes = self.items.lock().unwrap().iter().filter(|((owner, _), _)| owner == &credentials.access_token)
+            .map(|(_, item)| MetadataChange { id: item.metadata.entry.id.clone(), entry: Some(item.metadata.entry.clone()), removed: false }).collect();
+        Ok(ChangesPage { changes, next_page: None, new_start: Some("next".into()) })
     }
     async fn list(&self, credentials: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }

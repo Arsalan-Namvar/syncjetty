@@ -11,6 +11,7 @@ fn account_snapshot() -> Snapshot {
         id: "entry-b".into(), name: "entry-b".into(), mime_type: "text/plain".into(),
         parents: vec!["root".into()], modified_time: Some("2026-11-30T10:00:00Z".into()),
         size: Some("1".into()), version: Some("2".into()),
+        content_revision: None,
     };
     let mut entries = vec![entry.clone(), Entry { id: "entry-a".into(), name: "entry-a".into(), ..entry.clone() }];
     for (id, mime_type) in [
@@ -49,7 +50,7 @@ fn account_snapshot() -> Snapshot {
             listings: vec![Listing {
                 folder_id: "root".into(), state: Discovery::Partial,
                 next_page: Some("page-2".into()), last_success: Some(10), incomplete: true,
-                change_cursor: Some("cursor-1".into()), replay_pending: false,
+                change_cursor: Some("cursor-1".into()), retry_cursor: None, replay_pending: false,
                 namespace_verified: true, duplicate_names: Default::default(),
                 verified_names: entries.iter().map(|item| (item.id.clone(), item.name.clone())).collect(),
                 represented_collisions: ["report.gdoc".into()].into_iter().collect(), entries,
@@ -63,6 +64,7 @@ fn account_snapshot() -> Snapshot {
             }],
             conflicts: vec![PendingConflict { entry_id: "entry-b".into(), reason: "Remote edit".into() }],
             remote_files: vec![remote],
+            discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
         }],
         authorizing: false, notice: None,
     }

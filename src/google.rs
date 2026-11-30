@@ -33,7 +33,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_URL: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_V2_URL: &str = "https://www.googleapis.com/drive/v2";
-const NAME_FIELDS_V2: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,etag,labels(trashed),capabilities(canRename,canDownload)";
+const NAME_FIELDS_V2: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,etag,labels(trashed),sha256Checksum,md5Checksum,capabilities(canRename,canDownload)";
 const UPLOAD_V2_URL: &str = "https://www.googleapis.com/upload/drive/v2";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -45,8 +45,9 @@ const MAX_METADATA_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_SECRET: usize = 16 * 1024;
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
 const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
-const REMOTE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
-const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
+const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum";
+const REMOTE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
+const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
 
 pub struct Google {
     client: Client,
@@ -109,6 +110,18 @@ impl Google {
         #[cfg(test)]
         if let Some(endpoint) = &self.endpoint { return endpoint; }
         UPLOAD_V2_URL
+    }
+
+    async fn current_file(&self, credentials: &Credentials, id: &str) -> Result<DriveFile, ProviderError> {
+        if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
+        if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
+        let response = self.client.get(format!("{}/files/{id}", self.drive_url()))
+            .bearer_auth(&credentials.access_token)
+            .query(&[("fields", FILE_FIELDS), ("supportsAllDrives", "true")])
+            .send().await.map_err(|_| ProviderError::Unavailable)?;
+        let file: DriveFile = metadata_json(response).await?;
+        if file.id != id || !file.valid() { return Err(ProviderError::InvalidResponse); }
+        Ok(file)
     }
 
     fn client_id(&self) -> Result<&'static str, ProviderError> {
@@ -276,7 +289,7 @@ impl Google {
             return Err(ProviderError::Conflict);
         }
         if let Some(checksum) = checksum {
-            let expected = inspected.sha256_checksum.as_deref().ok_or(ProviderError::InvalidResponse)?;
+            let expected = entry.content_revision.as_deref().ok_or(ProviderError::InvalidResponse)?;
             if !checksum_matches(expected, checksum) {
                 return Err(ProviderError::Conflict);
             }
@@ -316,6 +329,21 @@ impl Drive for Google {
             .map_err(|_| ProviderError::Unavailable)?;
         decode_token(response).await?.credentials(Some(&credentials.refresh_token))
     }
+    async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
+        if !valid_id(folder) { return Err(ProviderError::InvalidResponse); }
+        let response = self.client.get(format!("{}/files/{folder}", self.drive_url()))
+            .bearer_auth(&credentials.access_token)
+            .query(&[("fields", "id,mimeType,trashed"), ("supportsAllDrives", "true")])
+            .send().await.map_err(|_| ProviderError::Unavailable)?;
+        let scope: ScopeMetadata = metadata_json(response).await?;
+        if scope.id != folder || scope.mime_type != "application/vnd.google-apps.folder" {
+            return Err(ProviderError::InvalidResponse);
+        }
+        if scope.trashed { return Err(ProviderError::NotFound); }
+        Ok(())
+    }
+
 
     async fn inspect(&self, credentials: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {
         Ok(self.remote_metadata(credentials, entry_id).await?.remote)
@@ -460,13 +488,8 @@ impl Drive for Google {
     }
 
     async fn native_document(&self, credentials: &Credentials, id: &str) -> Result<Entry, ProviderError> {
-        if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
-        let response = self.client.get(format!("{DRIVE_URL}/files/{id}"))
-            .bearer_auth(&credentials.access_token)
-            .query(&[("fields", "id,name,mimeType,parents,modifiedTime,size,version,trashed"), ("supportsAllDrives", "true")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
-        let file: DriveFile = metadata_json(response).await?;
-        if file.id != id || file.trashed { return Err(ProviderError::Configuration("Document is deleted or inaccessible".into())); }
+        let file = self.current_file(credentials, id).await?;
+        if file.trashed { return Err(ProviderError::NotFound); }
         let entry = file.into_entry();
         if entry.native_kind().is_none() { return Err(ProviderError::Configuration("Entry is no longer a supported Google document; refresh metadata".into())); }
         Ok(entry)
@@ -481,11 +504,11 @@ impl Drive for Google {
             return Err(ProviderError::Unauthorized);
         }
         let query = format!("'{folder}' in parents and trashed = false");
-        let mut request = self.client.get(format!("{DRIVE_URL}/files"))
+        let mut request = self.client.get(format!("{}/files", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("q", query.as_str()),
-                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version),nextPageToken,incompleteSearch"),
+                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum),nextPageToken,incompleteSearch"),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
                 ("corpora", "user"),
@@ -498,8 +521,7 @@ impl Drive for Google {
         let response = request.send().await.map_err(|_| ProviderError::Unavailable)?;
         let listing: FileList = metadata_json(response).await?;
         if listing.files.len() > 1000 || listing.files.iter().any(|file| {
-            !valid_id(&file.id) || file.mime_type.is_empty()
-                || file.parents.iter().any(|id| !valid_id(id))
+            !file.valid() || file.trashed
                 || !file.parents.iter().any(|id| id == folder)
         }) || listing.next_page_token.as_ref().is_some_and(|token| !valid_page_token(token)) {
             return Err(ProviderError::InvalidResponse);
@@ -516,7 +538,7 @@ impl Drive for Google {
             return Err(ProviderError::Unauthorized);
         }
         // User-scoped token: getStartPageToken has no restrictToMyDrive parameter.
-        let response = self.client.get(format!("{DRIVE_URL}/changes/startPageToken"))
+        let response = self.client.get(format!("{}/changes/startPageToken", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", "startPageToken")])
             .send().await.map_err(|_| ProviderError::Unavailable)?;
@@ -534,7 +556,7 @@ impl Drive for Google {
         if credentials.access_token.is_empty() {
             return Err(ProviderError::Unauthorized);
         }
-        let response = self.client.get(format!("{DRIVE_URL}/changes"))
+        let response = self.client.get(format!("{}/changes", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("pageToken", cursor),
@@ -543,7 +565,7 @@ impl Drive for Google {
                 ("restrictToMyDrive", "true"),
                 ("includeRemoved", "true"),
                 ("includeItemsFromAllDrives", "false"),
-                ("fields", "changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed)),nextPageToken,newStartPageToken"),
+                ("fields", "changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum)),nextPageToken,newStartPageToken"),
             ])
             .send().await.map_err(|_| ProviderError::Unavailable)?;
         if matches!(response.status(), StatusCode::BAD_REQUEST | StatusCode::GONE) {
@@ -565,20 +587,29 @@ impl Drive for Google {
                 return Err(ProviderError::InvalidResponse);
             }
             if let Some(file) = &change.file {
-                if !valid_id(&file.id) || file.id != change.file_id || file.mime_type.is_empty()
-                    || file.parents.iter().any(|id| !valid_id(id))
+                if !file.valid() || file.id != change.file_id
                 {
                     return Err(ProviderError::InvalidResponse);
                 }
             } else if !change.removed {
                 return Err(ProviderError::InvalidResponse);
             }
-            // Removal can mean lost access; trash is also uncertainty, never
-            // authorization to delete local or remote contents.
-            let removed = change.removed || change.file.as_ref().is_some_and(|file| file.trashed);
+            // The change log exposes current state, not a historical delete replay.
+            // A removed event can also mean lost access. Only readable, current
+            // trashed metadata is positive deletion evidence; 404 is ambiguous.
+            let file = if change.removed || change.file.as_ref().is_some_and(|file| file.trashed) {
+                match self.current_file(credentials, &change.file_id).await {
+                    Ok(file) => Some(file),
+                    Err(ProviderError::NotFound | ProviderError::PermissionDenied(_)) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                change.file
+            };
+            let removed = file.as_ref().is_none_or(|file| file.trashed);
             changes.push(MetadataChange {
                 id: change.file_id,
-                entry: if removed { None } else { change.file.map(DriveFile::into_entry) },
+                entry: file.map(DriveFile::into_entry),
                 removed,
             });
         }
@@ -891,6 +922,7 @@ struct V2Metadata {
     labels: V2Labels,
     etag: Option<String>,
     sha256_checksum: Option<String>,
+    md5_checksum: Option<String>,
     capabilities: WriteCapabilities,
 }
 
@@ -907,8 +939,7 @@ impl V2Metadata {
             file: DriveFile { id: self.id, name: self.title, mime_type: self.mime_type,
                 parents: self.parents.into_iter().map(|parent| parent.id).collect(),
                 modified_time: self.modified_date, size: self.file_size, version: self.version,
-                trashed: self.labels.trashed },
-            sha256_checksum: self.sha256_checksum,
+                trashed: self.labels.trashed, sha256_checksum: self.sha256_checksum, md5_checksum: self.md5_checksum },
             capabilities: self.capabilities,
         }.into_inspected(expected_id, revision)
     }
@@ -919,8 +950,6 @@ struct InspectedMetadata {
     #[serde(flatten)]
     file: DriveFile,
     capabilities: WriteCapabilities,
-    #[serde(rename = "sha256Checksum")]
-    sha256_checksum: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -932,7 +961,7 @@ struct WriteCapabilities {
     can_modify_content: Option<bool>,
 }
 
-struct InspectedFile { remote: RemoteFile, sha256_checksum: Option<String> }
+struct InspectedFile { remote: RemoteFile }
 
 impl InspectedMetadata {
     fn into_inspected(self, expected_id: &str, revision: String) -> Result<InspectedFile, ProviderError> {
@@ -940,7 +969,7 @@ impl InspectedMetadata {
             || self.file.parents.iter().any(|parent| !valid_id(parent))
             || self.file.version.as_deref().is_none_or(|version| !decimal(version))
             || self.file.size.as_deref().is_some_and(|size| !decimal(size))
-            || self.sha256_checksum.as_deref().is_some_and(|checksum| checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || self.file.sha256_checksum.as_deref().is_some_and(|checksum| checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err(ProviderError::InvalidResponse);
         }
@@ -952,7 +981,6 @@ impl InspectedMetadata {
             && (entry.is_folder() || self.capabilities.can_modify_content == Some(true));
         Ok(InspectedFile {
             remote: RemoteFile { entry, revision, can_edit, can_add_children: self.capabilities.can_add_children },
-            sha256_checksum: self.sha256_checksum,
         })
     }
 }
@@ -1158,6 +1186,9 @@ struct User { permission_id: String, email_address: String, display_name: String
 struct Root { id: String, mime_type: String }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ScopeMetadata { id: String, mime_type: String, trashed: bool }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FileList {
     #[serde(default)]
     files: Vec<DriveFile>,
@@ -1194,13 +1225,20 @@ struct DriveFile {
     modified_time: Option<String>,
     size: Option<String>,
     version: Option<String>,
-    #[serde(default)]
+    sha256_checksum: Option<String>,
+    md5_checksum: Option<String>,
     trashed: bool,
 }
 
 impl DriveFile {
+    fn valid(&self) -> bool {
+        valid_id(&self.id) && !self.mime_type.is_empty()
+            && self.parents.iter().all(|id| valid_id(id))
+    }
+
     fn into_entry(self) -> Entry {
         Entry {
+            content_revision: content_revision(&self.mime_type, self.sha256_checksum, self.md5_checksum),
             id: self.id,
             name: self.name,
             mime_type: self.mime_type,
@@ -1210,6 +1248,10 @@ impl DriveFile {
             version: self.version,
         }
     }
+}
+
+fn content_revision(mime: &str, sha256: Option<String>, md5: Option<String>) -> Option<String> {
+    if ordinary_file(mime) { sha256.or(md5) } else { None }
 }
 
 /// Stores only the long-lived refresh token in the desktop's Secret Service.
@@ -1430,7 +1472,7 @@ mod upload_tests {
 
     fn upload_request(create: bool) -> UploadRequest {
         UploadRequest { entry: Entry { id: "reserved-id".into(), name: "note.txt".into(), mime_type: "text/plain".into(),
-            parents: vec!["parent".into()], modified_time: None, size: Some("3".into()), version: if create { None } else { Some("7".into()) } },
+            parents: vec!["parent".into()], modified_time: None, size: Some("3".into()), version: if create { None } else { Some("7".into()) }, content_revision: None },
             expected_revision: if create { None } else { Some("\"etag-7\"".into()) } }
     }
 
@@ -1766,6 +1808,8 @@ struct NameFileV2 {
     modified_date: Option<String>,
     file_size: Option<String>,
     version: Option<String>,
+    sha256_checksum: Option<String>,
+    md5_checksum: Option<String>,
     etag: Option<String>,
     labels: NameLabelsV2,
     capabilities: NameCapabilitiesV2,
@@ -1800,6 +1844,7 @@ async fn parse_name_metadata(response: Response, id: &str) -> Result<NameMetadat
     }
     Ok(NameMetadata {
         entry: Entry {
+            content_revision: content_revision(&file.mime_type, file.sha256_checksum, file.md5_checksum),
             id: file.id, name: file.title, mime_type: file.mime_type,
             parents: file.parents.into_iter().map(|parent| parent.id).collect(),
             modified_time: file.modified_date, size: file.file_size, version: file.version,
@@ -1823,7 +1868,7 @@ mod name_metadata_tests {
         }).to_string()
     }
 
-    async fn server(replies: Vec<(u16, String)>) -> (Google, tokio::task::JoinHandle<Vec<String>>) {
+    pub(super) async fn server(replies: Vec<(u16, String)>) -> (Google, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -1929,5 +1974,224 @@ mod name_metadata_tests {
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
+
+    fn credentials() -> Credentials {
+        Credentials { access_token: "discovery-account".into(), refresh_token: String::new() }
+    }
+
+    #[tokio::test]
+    async fn start_cursor_uses_account_credentials_and_isolated_drive_endpoint() {
+        let (google, task) = server(vec![(200, json!({"startPageToken":"start-cursor"}))]).await;
+        assert_eq!(google.start_changes(&credentials()).await.unwrap(), "start-cursor");
+        assert_request(&task.await.unwrap()[0], "changes/startPageToken", &["startPageToken"]);
+    }
+
+    #[tokio::test]
+    async fn empty_credentials_and_invalid_scope_are_rejected_without_requests() {
+        let (google, task) = server(vec![]).await;
+        task.await.unwrap();
+        let empty = Credentials { access_token: String::new(), refresh_token: String::new() };
+        assert!(matches!(google.verify_scope(&empty, "root").await, Err(ProviderError::Unauthorized)));
+        assert!(matches!(google.verify_scope(&credentials(), "bad/id").await, Err(ProviderError::InvalidResponse)));
+    }
+
+    fn file(id: &str, trashed: bool) -> Value {
+        json!({"id": id, "name": "current.txt", "mimeType": "text/plain", "parents": ["root"],
+            "size": "3", "version": "7", "trashed": trashed, "sha256Checksum": SHA256, "md5Checksum": MD5})
+    }
+
+    fn changes(change: Value) -> Value {
+        json!({"changes": [change], "newStartPageToken": "next-cursor"})
+    }
+
+    async fn server(replies: Vec<(u16, Value)>) -> (Google, tokio::task::JoinHandle<Vec<String>>) {
+        let (mut google, server) = super::name_metadata_tests::server(
+            replies.into_iter().map(|(status, body)| (status, body.to_string())).collect()).await;
+        google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+        (google, server)
+    }
+
+    fn assert_request(request: &str, path: &str, fields: &[&str]) {
+        assert!(request.starts_with(&format!("GET /drive/v3/{path}?")));
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer discovery-account\r\n"));
+        let target = request.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+        let url = Url::parse(&format!("http://controlled{target}")).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let mask = query.get("fields").unwrap();
+        for field in fields { assert!(mask.contains(field), "missing {field} in {mask}"); }
+    }
+
+    #[tokio::test]
+    async fn scope_requires_exact_accessible_untrashed_folder() {
+        let (google, task) = server(vec![(200, json!({"id":"root", "mimeType":"application/vnd.google-apps.folder", "trashed":false}))]).await;
+        google.verify_scope(&credentials(), "root").await.unwrap();
+        let requests = task.await.unwrap();
+        assert_request(&requests[0], "files/root", &["id", "mimeType", "trashed"]);
+        assert!(requests[0].contains("supportsAllDrives=true"));
+        for body in [
+            json!({"id":"other", "mimeType":"application/vnd.google-apps.folder", "trashed":false}),
+            json!({"id":"root", "mimeType":"text/plain", "trashed":false}),
+            json!({"id":"root", "mimeType":"application/vnd.google-apps.folder"}),
+        ] {
+            let (google, task) = server(vec![(200, body)]).await;
+            assert!(matches!(google.verify_scope(&credentials(), "root").await, Err(ProviderError::InvalidResponse)));
+            task.await.unwrap();
+        }
+        let (google, task) = server(vec![(200, json!({"id":"root", "mimeType":"application/vnd.google-apps.folder", "trashed":true}))]).await;
+        assert!(matches!(google.verify_scope(&credentials(), "root").await, Err(ProviderError::NotFound)));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scope_preserves_access_and_offline_failures() {
+        for status in [404, 403, 401, 503] {
+            let (google, task) = server(vec![(status, json!({}))]).await;
+            let error = google.verify_scope(&credentials(), "root").await.unwrap_err();
+            assert!(matches!((status, error), (404, ProviderError::NotFound)
+                | (403, ProviderError::PermissionDenied(_)) | (401, ProviderError::Unauthorized)
+                | (503, ProviderError::Unavailable)));
+            task.await.unwrap();
+        }
+        let (mut google, task) = server(vec![]).await;
+        task.await.unwrap();
+        assert!(matches!(google.verify_scope(&credentials(), "root").await, Err(ProviderError::Unavailable)));
+        google.endpoint = None;
+        assert_eq!(google.drive_url(), "https://www.googleapis.com/drive/v3");
+    }
+
+    #[tokio::test]
+    async fn removed_event_uses_current_restored_state_instead_of_replaying_delete() {
+        let mut current = file("held", false);
+        current["parents"] = json!(["new-parent"]);
+        let (google, task) = server(vec![
+            (200, changes(json!({"fileId":"held", "removed":true, "file":file("held", true)}))), (200, current),
+        ]).await;
+        let page = google.changes(&credentials(), "cursor").await.unwrap();
+        assert!(!page.changes[0].removed);
+        let entry = page.changes[0].entry.as_ref().unwrap();
+        assert_eq!(entry.parents, vec!["new-parent"]);
+        assert_eq!(entry.content_revision.as_deref(), Some(SHA256));
+        assert_eq!(page.new_start.as_deref(), Some("next-cursor"));
+        let requests = task.await.unwrap();
+        assert_request(&requests[0], "changes", &["sha256Checksum", "md5Checksum", "trashed"]);
+        assert_request(&requests[1], "files/held", &["sha256Checksum", "md5Checksum", "trashed"]);
+    }
+
+    #[tokio::test]
+    async fn removed_and_trashed_events_require_current_positive_trash_metadata() {
+        for change in [json!({"fileId":"held", "removed":true}), json!({"fileId":"held", "file":file("held", true)})] {
+            let (google, task) = server(vec![(200, changes(change)), (200, file("held", true))]).await;
+            let page = google.changes(&credentials(), "cursor").await.unwrap();
+            assert!(page.changes[0].removed);
+            let entry = page.changes[0].entry.as_ref().unwrap();
+            assert_eq!(entry.id, "held");
+            assert_eq!(entry.content_revision.as_deref(), Some(SHA256));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn not_found_and_permission_loss_stay_ambiguous_despite_old_trash_metadata() {
+        for status in [404, 403] {
+            let (google, task) = server(vec![
+                (200, changes(json!({"fileId":"held", "removed":true, "file":file("held", true)}))), (status, json!({})),
+            ]).await;
+            let page = google.changes(&credentials(), "cursor").await.unwrap();
+            assert!(page.changes[0].removed);
+            assert!(page.changes[0].entry.is_none());
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_or_unavailable_current_state_cannot_confirm_deletion() {
+        for (status, body) in [
+            (200, file("wrong-id", true)), (200, json!({"id":"held", "trashed":true})),
+            (401, json!({})), (503, json!({})),
+        ] {
+            let (google, task) = server(vec![(200, changes(json!({"fileId":"held", "removed":true}))), (status, body)]).await;
+            assert!(matches!(google.changes(&credentials(), "cursor").await,
+                Err(ProviderError::InvalidResponse | ProviderError::Unauthorized | ProviderError::Unavailable)));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn list_and_changes_preserve_checksums_without_using_metadata_versions() {
+        let sha = file("sha", false);
+        let mut md5 = file("md5", false);
+        md5.as_object_mut().unwrap().remove("sha256Checksum");
+        let mut native = file("native", false);
+        native["mimeType"] = json!("application/vnd.google-apps.document");
+        let (google, task) = server(vec![
+            (200, json!({"files":[sha.clone(), md5.clone(), native.clone()], "incompleteSearch":false})),
+            (200, json!({"changes":[{"fileId":"sha", "file":sha}, {"fileId":"md5", "file":md5}, {"fileId":"native", "file":native}], "newStartPageToken":"next"})),
+        ]).await;
+        let listing = google.list(&credentials(), "root", None).await.unwrap();
+        let page = google.changes(&credentials(), "cursor").await.unwrap();
+        for entries in [listing.entries, page.changes.into_iter().map(|change| change.entry.unwrap()).collect()] {
+            assert_eq!(entries[0].content_revision.as_deref(), Some(SHA256));
+            assert_eq!(entries[1].content_revision.as_deref(), Some(MD5));
+            assert_eq!(entries[2].content_revision, None);
+            assert!(entries.iter().all(|entry| entry.version.as_deref() == Some("7")));
+        }
+        for request in task.await.unwrap() { assert!(request.contains("sha256Checksum") && request.contains("md5Checksum")); }
+    }
+
+    #[tokio::test]
+    async fn native_validation_preserves_browser_links_without_content_revision() {
+        let mut native = file("native", false);
+        native["mimeType"] = json!("application/vnd.google-apps.document");
+        let (google, task) = server(vec![(200, native)]).await;
+        let entry = google.native_document(&credentials(), "native").await.unwrap();
+        assert!(entry.native_kind().is_some());
+        assert_eq!(entry.content_revision, None);
+        assert_request(&task.await.unwrap()[0], "files/native", &["sha256Checksum", "md5Checksum"]);
+    }
+
+    #[tokio::test]
+    async fn name_and_remote_inspection_preserve_sha256_and_md5_fallback() {
+        for (sha, expected) in [(Some(SHA256), SHA256), (None, MD5)] {
+            let body = json!({"id":"held", "title":"current.txt", "mimeType":"text/plain",
+                "parents":[{"id":"root"}], "fileSize":"3", "version":"7", "etag":"\"strong\"",
+                "labels":{"trashed":false}, "sha256Checksum":sha, "md5Checksum":MD5,
+                "capabilities":{"canRename":true, "canDownload":true, "canEdit":true, "canModifyContent":true}});
+            let (google, task) = server(vec![(200, body.clone()), (200, body)]).await;
+            assert_eq!(google.name_metadata(&credentials(), "held").await.unwrap().entry.content_revision.as_deref(), Some(expected));
+            assert_eq!(google.inspect(&credentials(), "held").await.unwrap().entry.content_revision.as_deref(), Some(expected));
+            for request in task.await.unwrap() { assert!(request.contains("sha256Checksum") && request.contains("md5Checksum")); }
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_current_trash_metadata_never_confirms_deletion() {
+        let mut incomplete = file("held", true);
+        incomplete.as_object_mut().unwrap().remove("trashed");
+        let (google, task) = server(vec![(200, changes(json!({"fileId":"held", "removed":true}))), (200, incomplete)]).await;
+        assert!(matches!(google.changes(&credentials(), "cursor").await, Err(ProviderError::InvalidResponse)));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn name_and_remote_native_metadata_never_gain_blob_content_revisions() {
+        let body = json!({"id":"held", "title":"Document", "mimeType":"application/vnd.google-apps.document",
+            "parents":[{"id":"root"}], "version":"7", "etag":"\"strong\"",
+            "labels":{"trashed":false}, "sha256Checksum":SHA256, "md5Checksum":MD5,
+            "capabilities":{"canRename":true, "canDownload":false, "canEdit":true, "canModifyContent":false}});
+        let (google, task) = server(vec![(200, body.clone()), (200, body)]).await;
+        assert_eq!(google.name_metadata(&credentials(), "held").await.unwrap().entry.content_revision, None);
+        assert_eq!(google.inspect(&credentials(), "held").await.unwrap().entry.content_revision, None);
+        task.await.unwrap();
     }
 }

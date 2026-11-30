@@ -68,7 +68,7 @@ impl StreamedFs {
         let namespace = self.namespace.clone();
         loop {
             let epoch = namespace.lock().unwrap().epoch;
-            let entries = self.runtime.block_on(engine.filesystem_listing(&self.account, &parent.id)).map_err(|_| libc::EIO)?;
+            let entries = self.runtime.block_on(engine.filesystem_listing(&self.account, &parent.id)).map_err(|error| error.downcast_ref::<std::io::Error>().and_then(|error| error.raw_os_error()).unwrap_or(libc::EIO))?;
             let mut registry = namespace.lock().unwrap();
             // A listing already in flight must not reintroduce a name just invalidated.
             if registry.epoch != epoch { continue; }

@@ -141,7 +141,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries"))
+               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -150,6 +150,7 @@ def public_snapshot(raw):
             raise ValueError("invalid public status cache budget")
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
+        boolean(account.get("work_offline", False))
         holds = account.get("discovery_holds", {})
         if not isinstance(holds, dict):
             raise ValueError("invalid discovery holds")

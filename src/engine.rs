@@ -19,6 +19,28 @@ pub(crate) struct EngineRef(Weak<Shared>);
 impl EngineRef {
     pub(crate) fn upgrade(&self) -> Option<Engine> { self.0.upgrade().map(Engine) }
 }
+
+tokio::task_local! {
+    static PROVIDER_POLICY: (Engine, Arc<str>, bool);
+}
+
+/// Google operations can contain several HTTP requests. Recheck the account at
+/// each request boundary without changing the public provider interface.
+pub(crate) async fn provider_request_allowed() -> Result<(), ProviderError> {
+    let policy = PROVIDER_POLICY.try_with(Clone::clone).ok();
+    match policy {
+        Some((engine, account_id, reconnecting)) => {
+            if reconnecting {
+                let state = engine.0.state.lock().await;
+                let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id.as_ref()).ok_or(ProviderError::InvalidResponse)?;
+                if account.work_offline { Err(ProviderError::Unavailable) } else { Ok(()) }
+            } else {
+                engine.network_available(&account_id).await
+            }
+        }
+        None => Ok(()), // Standalone adapters and new-account authorization have no account scope.
+    }
+}
 struct Shared {
     state: Mutex<State>,
     publication: Mutex<()>,
@@ -69,6 +91,31 @@ impl State {
 }
 
 impl Engine {
+    /// A request already started may finish after switching offline. Every next
+    /// provider phase checks the durable account policy before it starts.
+    async fn provider_call<T>(&self, account_id: &str, request: impl Future<Output = Result<T, ProviderError>>) -> Result<T, ProviderError> {
+        self.network_available(account_id).await?;
+        let result = PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id), false), request).await;
+        // Requests admitted before an offline switch may publish their exact
+        // result; dropping an upload future could hide a committed remote write.
+        if matches!(&result, Err(ProviderError::Unauthorized)) {
+            let mut state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id) {
+                account.needs_reconnect = true;
+            }
+            persist_discovery(&mut state)?;
+        }
+        result
+    }
+
+    async fn network_available(&self, account_id: &str) -> Result<(), ProviderError> {
+        let state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+        if account.work_offline { return Err(ProviderError::Unavailable); }
+        if account.needs_reconnect { return Err(ProviderError::Unauthorized); }
+        Ok(())
+    }
+
     /// The daemon owns the exclusive state-directory lock. No network work during open.
     pub fn open(path: &Path, dependencies: Dependencies) -> Result<Self> {
         if !path.exists() {
@@ -144,6 +191,17 @@ impl Engine {
                 drop(state); self.conflict_owned(account_id, entry_id, Some((review, choice))).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
+            Command::SetOffline { account_id, offline } => {
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
+                account.work_offline = offline;
+                state.snapshot.notice = Some(if offline {
+                    "Working offline. Cached contents and local saves remain available; requests already started may finish.".into()
+                } else {
+                    "Working online. Pending work will reconcile with current Drive state; reconnect in the browser if authorization is paused.".into()
+                });
+                state.persist()?;
+                if !offline { self.enqueue_sync(account_id); }
+            },
             Command::ReviewName { account_id, entry_id } => {
                 drop(state); self.resolve_name_owned(account_id, entry_id, None, None).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
@@ -158,6 +216,9 @@ impl Engine {
             },
             Command::SyncNow { account_id } => {
                 anyhow::ensure!(state.snapshot.accounts.iter().any(|account| account.identity.id == account_id && account.activated), "Unknown activated account");
+                let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).unwrap();
+                if account.work_offline { return Err(std::io::Error::from_raw_os_error(libc::ENETDOWN).into()); }
+                anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before retrying");
                 self.enqueue_sync(account_id);
             },
             Command::Mount { account_id } => {
@@ -204,6 +265,7 @@ impl Engine {
                 anyhow::ensure!(!state.snapshot.authorizing, "Authorization already in progress; Esc cancels");
                 if let Some(id) = &reconnect {
                     anyhow::ensure!(state.snapshot.accounts.iter().any(|a| &a.identity.id == id), "Unknown account");
+                    anyhow::ensure!(!state.snapshot.accounts.iter().any(|account| &account.identity.id == id && account.work_offline), "Turn off Work offline before reconnecting in the browser");
                 } else {
                     anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
                 }
@@ -241,6 +303,10 @@ impl Engine {
                 anyhow::ensure!(!state.snapshot.authorizing, "Finish or cancel authorization before browsing");
                 let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
                 anyhow::ensure!(account.activated, "Review and activate the account first");
+                if account.work_offline {
+                    if account.listings.iter().any(|listing| listing.folder_id == folder_id && listing.namespace_available()) { return Ok(state.snapshot.clone()); }
+                    return Err(std::io::Error::from_raw_os_error(libc::ENETDOWN).into());
+                }
                 anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before retrying");
                 anyhow::ensure!(!account.listings.iter().any(|l| l.state == Discovery::Loading), "Account discovery is already loading; wait before browsing another folder");
                 anyhow::ensure!(folder_id == account.identity.root_id || account.listings.iter().flat_map(|l| &l.entries).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
@@ -301,7 +367,6 @@ impl Engine {
     }
 
     async fn resolve_name(&self, account_id: &str, entry_id: &str, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
-        let _publication = self.0.publication.lock().await;
         let (expected, parent) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
@@ -315,23 +380,18 @@ impl Engine {
             }
             (entry.clone(), listing.folder_id.clone())
         };
-        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned();
-        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
-        let credentials = self.0.dependencies.drive.refresh(&credentials).await?;
-        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned(); let saved = credentials.clone();
-        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
-        drop(_publication);
-        let metadata = self.0.dependencies.drive.name_metadata(&credentials, entry_id).await?;
+        let credentials = self.write_credentials(account_id).await?;
+        let metadata = self.provider_call(account_id, self.0.dependencies.drive.name_metadata(&credentials, entry_id)).await?;
         anyhow::ensure!(metadata.entry == expected, "Remote identity or metadata changed; refresh before resolving names");
         if let Some(name) = name {
             anyhow::ensure!(metadata.can_rename, "Remote owner does not permit renaming; inspection download remains available when permitted");
             let mut page = None;
             loop {
-                let siblings = self.0.dependencies.drive.list(&credentials, &parent, page.as_deref()).await?;
+                let siblings = self.provider_call(account_id, self.0.dependencies.drive.list(&credentials, &parent, page.as_deref())).await?;
                 anyhow::ensure!(!siblings.incomplete && !siblings.entries.iter().any(|e| e.id != entry_id && e.name == name), "Remote sibling collision or incomplete discovery; refresh before rename");
                 page = siblings.next_page; if page.is_none() { break; }
             }
-            let changed = self.0.dependencies.drive.rename(&credentials, &metadata, name).await?;
+            let changed = self.provider_call(account_id, self.0.dependencies.drive.rename(&credentials, &metadata, name)).await?;
             anyhow::ensure!(changed.id == expected.id && changed.name == name && changed.parents == expected.parents && changed.mime_type == expected.mime_type, "Rename result changed identity; refresh metadata");
             {
                 let mut state = self.0.state.lock().await;
@@ -382,7 +442,7 @@ impl Engine {
             let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
             let partial = pinned.join(format!(".syncjetty-inspection-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
             let result = async {
-                self.0.dependencies.drive.download(&credentials, &expected, &partial).await?;
+                self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &expected, &partial)).await?;
                 let output = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
                 anyhow::ensure!(output.metadata()?.is_file() && output.metadata()?.len() == expected.size.as_deref().context("Missing inspection size")?.parse::<u64>()?, "Incomplete inspection download");
                 output.sync_all()?;
@@ -405,7 +465,13 @@ impl Engine {
     }
 
     async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>) {
-        let authorized = self.0.dependencies.drive.authorize(cancel.clone()).await;
+        let authorization = self.0.dependencies.drive.authorize(cancel.clone());
+        let authorized = match &reconnect {
+            // Authorization must bypass the auth pause it is repairing, but
+            // switching offline during browser consent blocks the next HTTP call.
+            Some(account_id) => PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id.as_str()), true), authorization).await,
+            None => authorization.await,
+        };
         let _publication = self.0.publication.lock().await;
         {
             let state = self.0.state.lock().await;
@@ -418,6 +484,10 @@ impl Engine {
                 anyhow::ensure!(id == &identity.id, "Reconnection returned a different Google account; existing account is unchanged");
             }
             if cancel.is_cancelled() { bail!("Authorization cancelled"); }
+            {
+                let state = self.0.state.lock().await;
+                anyhow::ensure!(!state.snapshot.accounts.iter().any(|account| account.identity.id == identity.id && account.work_offline), "Authorization completed while working offline; turn online and reconnect again");
+            }
             let store = self.0.dependencies.credentials.clone();
             let id = identity.id.clone();
             tokio::task::spawn_blocking(move || store.save(&id, &credentials)).await?
@@ -434,7 +504,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new() });
             }
             Ok(())
         })();
@@ -463,20 +533,9 @@ impl Engine {
     }
 
     async fn discover(&self, account_id: &str, folder_id: &str, page: Option<&str>) -> Result<(), ProviderError> {
-        let publication = self.0.publication.lock().await;
-        let store = self.0.dependencies.credentials.clone();
-        let id = account_id.to_owned();
-        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await
-            .map_err(|_| ProviderError::Unavailable)?
-            .map_err(|_| ProviderError::Configuration("Unlock the desktop keyring, then retry or reconnect".into()))?;
-        let credentials = self.0.dependencies.drive.refresh(&credentials).await?;
-        let store = self.0.dependencies.credentials.clone();
-        let id = account_id.to_owned();
-        let saved = credentials.clone();
-        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await
-            .map_err(|_| ProviderError::Unavailable)?
-            .map_err(|_| ProviderError::Configuration("Cannot securely save refreshed authorization; unlock the desktop keyring".into()))?;
-        drop(publication);
+        let credentials = self.write_credentials(account_id).await.map_err(|error| {
+            error.downcast_ref::<ProviderError>().cloned().unwrap_or_else(|| ProviderError::Configuration("Unlock the desktop keyring, then retry or reconnect".into()))
+        })?;
         let (cursor, replay, remote_folder_id, root_id) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
@@ -484,8 +543,23 @@ impl Engine {
             let listing = find_listing(&state.snapshot, account_id, folder_id)?;
             (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id, account.identity.root_id.clone())
         };
-        self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?;
-        if root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
+        self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id)).await?;
+        if root_id != remote_folder_id { self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &root_id)).await?; }
+        // Discovery establishes the durable permission baseline, including the
+        // root (which never appears among its own children), for offline creates.
+        match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_folder_id)).await {
+            Ok(remote) => {
+                if remote.entry.id != remote_folder_id || !remote.entry.is_folder() { return Err(ProviderError::InvalidResponse); }
+                let mut state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                account.remote_files.retain(|known| known.entry.id != remote_folder_id);
+                account.remote_files.push(remote);
+                persist_discovery(&mut state)?;
+            }
+            // Metadata-only adapters may not implement write inspection.
+            Err(ProviderError::Configuration(_)) => {},
+            Err(error) => return Err(error),
+        }
         if cursor.is_none() {
             if page.is_some() || replay {
                 return Err(ProviderError::Configuration("This inventory predates changes tracking; refresh discovery from its first page".into()));
@@ -497,14 +571,14 @@ impl Engine {
             };
             let cursor = match retry {
                 Some(cursor) => cursor,
-                None => self.0.dependencies.drive.start_changes(&credentials).await?,
+                None => self.provider_call(account_id, self.0.dependencies.drive.start_changes(&credentials)).await?,
             };
             let mut state = self.0.state.lock().await;
             find_listing_mut(&mut state.snapshot, account_id, folder_id)?.change_cursor = Some(cursor);
             persist_discovery(&mut state)?;
         }
         if !replay {
-            let page = self.0.dependencies.drive.list(&credentials, &remote_folder_id, page).await?;
+            let page = self.provider_call(account_id, self.0.dependencies.drive.list(&credentials, &remote_folder_id, page)).await?;
             if page.entries.iter().any(|entry| entry.id.is_empty() || !entry.parents.iter().any(|id| id == &remote_folder_id)) {
                 return Err(ProviderError::InvalidResponse);
             }
@@ -539,15 +613,15 @@ impl Engine {
                 let state = self.0.state.lock().await;
                 find_listing(&state.snapshot, account_id, folder_id)?.change_cursor.clone().ok_or(ProviderError::InvalidResponse)?
             };
-            let changes = self.0.dependencies.drive.changes(&credentials, &cursor).await?;
+            let changes = self.provider_call(account_id, self.0.dependencies.drive.changes(&credentials, &cursor)).await?;
             if changes.next_page.is_some() == changes.new_start.is_some()
                 || changes.next_page.as_ref() == Some(&cursor)
                 || changes.changes.iter().any(|change| change.id.is_empty() || change.entry.as_ref().is_some_and(|entry| entry.id != change.id) || (!change.removed && change.entry.is_none())) {
                 return Err(ProviderError::InvalidResponse);
             }
             // A root disappearing during replay cannot authorize any removals.
-            if root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
-            self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?;
+            if root_id != remote_folder_id { self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &root_id)).await?; }
+            self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id)).await?;
             let (observed, outside) = self.resolve_change_ancestry(account_id, &credentials, changes.changes).await?;
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
@@ -668,4 +742,72 @@ fn reconcile_upload_inventory(snapshot: &mut Snapshot, account_id: &str, entries
 fn same_upload_metadata(left: &Entry, right: &Entry) -> bool {
     left.id == right.id && left.name == right.name && left.mime_type == right.mime_type
         && left.parents == right.parents && left.size == right.size && left.modified_time == right.modified_time
+}
+
+#[cfg(test)]
+mod request_policy_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct UnusedCredentials;
+    impl CredentialStore for UnusedCredentials {
+        fn load(&self, _: &str) -> Result<Credentials> { unreachable!("Scoped adapter regression does not load credentials") }
+        fn save(&self, _: &str, _: &Credentials) -> Result<()> { unreachable!("Scoped adapter regression does not save credentials") }
+    }
+
+    #[tokio::test]
+    async fn switching_offline_during_upload_inspection_blocks_the_next_http_mutation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut bytes = [0; 1024];
+                let count = socket.read(&mut bytes).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&bytes[..count]);
+                if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") { break; }
+            }
+            assert!(String::from_utf8_lossy(&request).starts_with("GET /files/parent?"));
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            let body = serde_json::json!({"id":"parent", "title":"parent", "mimeType":"application/vnd.google-apps.folder",
+                "parents":[], "version":"1", "etag":"\"parent-tag\"", "labels":{"trashed":false},
+                "capabilities":{"canEdit":true,"canModifyContent":true,"canAddChildren":true}}).to_string();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err(), "Offline policy must prevent the subsequent folder-create HTTP request");
+        });
+        let google = Arc::new(crate::google::Google::controlled_http(endpoint));
+        let directory = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&directory.path().join("state.sqlite"), Dependencies { drive: google.clone(), credentials: Arc::new(UnusedCredentials) }).unwrap();
+        {
+            let mut state = engine.0.state.lock().await;
+            state.snapshot.accounts.push(Account {
+                identity: Identity { id: "account".into(), root_id: "parent".into(), email: "controlled@example.test".into(), name: "Controlled".into() },
+                mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false,
+                listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
+                remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
+            });
+            state.persist().unwrap();
+        }
+        let running = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let credentials = Credentials { access_token: "controlled".into(), refresh_token: "controlled".into() };
+                let upload = UploadRequest { entry: Entry { id: "reserved".into(), name: "new-folder".into(), mime_type: "application/vnd.google-apps.folder".into(),
+                    parents: vec!["parent".into()], size: None, modified_time: None, version: None, content_revision: None }, expected_revision: None };
+                engine.provider_call("account", google.upload(&credentials, &upload, Path::new("/not-opened-for-folders"))).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx).await.unwrap().unwrap();
+        let snapshot = engine.command(Command::SetOffline { account_id: "account".into(), offline: true }).await.unwrap();
+        assert!(snapshot.accounts[0].work_offline);
+        release_tx.send(()).unwrap();
+        assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(2), running).await.unwrap().unwrap(), Err(ProviderError::Unavailable)));
+        server.await.unwrap();
+    }
 }

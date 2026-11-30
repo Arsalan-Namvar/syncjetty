@@ -286,6 +286,8 @@ pub struct Account {
     pub cache_bytes: u64,
     pub activated: bool,
     pub needs_reconnect: bool,
+    #[serde(default)]
+    pub work_offline: bool,
     pub listings: Vec<Listing>,
     #[serde(default)]
     pub mount: MountState,
@@ -329,6 +331,7 @@ pub enum Command {
     SyncNow { account_id: String },
     ReviewConflict { account_id: String, entry_id: String },
     ResolveConflict { account_id: String, entry_id: String, review: ConflictReview, choice: ConflictChoice },
+    SetOffline { account_id: String, offline: bool },
     OpenNativePath { path: PathBuf },
     Snapshot,
 }

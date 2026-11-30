@@ -39,10 +39,18 @@ impl Drive for DriveFixture {
         match self.0.fetch_add(1, Ordering::SeqCst) {
             0 => { cancel.cancelled().await; Err(ProviderError::Cancelled) },
             1 => Err(ProviderError::Unavailable),
-            _ => Ok((Identity { id: "alice".into(), email: "alice@example.test".into(), name: "名前-é-Alice".into(), root_id: "my-root".into() }, Credentials { access_token: "access".into(), refresh_token: "refresh".into() })),
+            _ => {
+                let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+                let _ = std::fs::remove_file(root.join("authorization-revoked"));
+                Ok((Identity { id: "alice".into(), email: "alice@example.test".into(), name: "名前-é-Alice".into(), root_id: "my-root".into() }, Credentials { access_token: "access".into(), refresh_token: "refresh".into() }))
+            },
         }
     }
-    async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
+    async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> {
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        if root.join("authorization-revoked").exists() { return Err(ProviderError::Unauthorized); }
+        Ok(value.clone())
+    }
     async fn download(&self, _: &Credentials, entry: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
         if entry.id != "nested" {
             return Err(ProviderError::Configuration("This fixture only serves nested.txt".into()));
@@ -57,9 +65,11 @@ impl Drive for DriveFixture {
     }
     async fn inspect(&self, _: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        let deep_name = "long-breadcrumb-".repeat(40);
         let (name, parent, mime) = match entry_id {
             "my-root" => ("My Drive", "", "application/vnd.google-apps.folder"),
             "folder" => ("Documents", "my-root", "application/vnd.google-apps.folder"),
+            "deep" => (deep_name.as_str(), "folder", "application/vnd.google-apps.folder"),
             "nested" => ("nested.txt", "folder", "text/plain"),
             _ => return Err(ProviderError::NotFound),
         };
@@ -85,7 +95,7 @@ impl Drive for DriveFixture {
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }
             else if page.is_some() { ("second", "second-page.txt", "text/plain", None) }
             else { ("folder", "Documents", "application/vnd.google-apps.folder", Some("page-2".into())) };
-        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: (id == "nested").then(|| "28".into()), modified_time: None, version: Some("fixture-v1".into()), content_revision: None }];
+        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: match id { "nested" => Some("28".into()), "second" => Some("17".into()), _ => None }, modified_time: None, version: Some("fixture-v1".into()), content_revision: None }];
         if id == "nested" {
             entries[0] = self.inspect(credentials, id).await?.entry;
         }

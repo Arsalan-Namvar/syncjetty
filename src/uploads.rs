@@ -173,6 +173,9 @@ impl Engine {
         if account.remote_files.iter().any(|r| r.entry.id == remote_id && !r.can_edit) { return Err(libc::EACCES); }
         if account.uploads.iter().any(|u| u.entry_id == entry && u.write_denied) { return Err(libc::EACCES); }
         let upload = account.uploads.iter_mut().find(|u| u.entry_id == entry).ok_or(libc::EBADF)?;
+        let current = fs::symlink_metadata(self.working_path(account_id, entry)).map_err(io_errno)?;
+        let opened = file.metadata().map_err(io_errno)?;
+        if current.dev() != opened.dev() || current.ino() != opened.ino() { return Err(libc::ESTALE); }
         // Persist intent before changing the only local copy. A crash after bytes
         // settle but before the response leaves durable pending work, never clean.
         upload.generation += 1;
@@ -212,7 +215,7 @@ impl Engine {
                 let mut state = self.0.state.lock().await;
                 if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account) {
                     let conflict = error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Conflict | ProviderError::NotFound));
-                    if conflict && !account.conflicts.iter().any(|c| c.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.clone(), reason: error.to_string() }); }
+                    if conflict && !account.conflicts.iter().any(|c| c.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.clone(), reason: error.to_string(), review: None, journal: None }); }
                     if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Unauthorized)) { account.needs_reconnect = true; }
                     if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::PermissionDenied(_))) {
                         let denied_parent = account.uploads.iter().find(|u| u.entry_id == id && u.baseline.is_none()).map(|u| u.parent_id.clone());
@@ -242,6 +245,13 @@ impl Engine {
     }
 
     async fn upload_one(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        let transfer = self.0.transfers.lock().unwrap().entry((account_id.into(), entry_id.into())).or_default().clone();
+        let Ok(_transfer) = transfer.try_lock() else { return Ok(()); };
+        {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Missing account")?;
+            if account.conflicts.iter().any(|conflict| conflict.entry_id == entry_id) || discovery::scope_held(account, entry_id) { return Ok(()); }
+        }
         let credentials = self.write_credentials(account_id).await?;
         let mut upload = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).and_then(|a| a.uploads.iter().find(|u| u.entry_id == entry_id)).cloned().context("Missing pending upload")?;
         let parent = {

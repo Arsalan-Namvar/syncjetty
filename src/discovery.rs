@@ -11,13 +11,17 @@ pub(super) fn same_content(left: &Entry, right: &Entry) -> bool {
 
 fn hold_conflict(account: &mut Account, id: &str, reason: &str) {
     if !account.conflicts.iter().any(|conflict| conflict.entry_id == id) {
-        account.conflicts.push(PendingConflict { entry_id: id.into(), reason: reason.into() });
+        account.conflicts.push(PendingConflict { entry_id: id.into(), reason: reason.into(), review: None, journal: None });
     }
 }
 
 pub(super) fn reconcile_observed_entry(account: &mut Account, entry: &mut Entry) {
     if let Some(index) = account.uploads.iter().position(|upload| upload.remote_id.as_deref() == Some(&entry.id)) {
         let upload = &account.uploads[index];
+        if account.conflicts.iter().any(|conflict| conflict.entry_id == upload.entry_id) {
+            *entry = upload.entry.clone();
+            return;
+        }
         if !matches!(upload.state, UploadState::Uploaded) {
             if upload.baseline.as_ref().is_some_and(|baseline| baseline.entry.content_revision.is_some() && !same_content(&baseline.entry, entry)) {
                 let id = upload.entry_id.clone();

@@ -47,10 +47,12 @@ impl Drive for DriveFixture {
         if entry.id != "nested" {
             return Err(ProviderError::Configuration("This fixture only serves nested.txt".into()));
         }
-        if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+        if self.1.fetch_add(1, Ordering::SeqCst) == 0 && !std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("remote-bytes").exists() {
             return Err(ProviderError::Unavailable);
         }
-        tokio::fs::write(destination, b"streamed bytes\0not metadata\n").await
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        let bytes = std::fs::read(root.join("remote-bytes")).unwrap_or_else(|_| b"streamed bytes\0not metadata\n".to_vec());
+        tokio::fs::write(destination, bytes).await
             .map_err(|error| ProviderError::Configuration(error.to_string()))
     }
     async fn inspect(&self, _: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {

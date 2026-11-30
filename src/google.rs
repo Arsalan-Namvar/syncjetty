@@ -630,13 +630,14 @@ impl Drive for Google {
     async fn rename(&self, credentials: &Credentials, expected: &NameMetadata, name: &str) -> Result<Entry, ProviderError> {
         let revision = expected.revision.as_deref().filter(|value| strong_etag(value)).ok_or_else(|| ProviderError::Configuration("Google omitted a strong conditional rename ETag; inspection remains available, no rename attempted".into()))?;
         let current = self.name_metadata(credentials, &expected.entry.id).await?;
-        if current.entry != expected.entry || current.revision != expected.revision || !expected.can_rename || !current.can_rename { return Err(ProviderError::Configuration("Remote item changed or rename permission was removed; refresh before retrying".into())); }
+        if !expected.can_rename || !current.can_rename { return Err(ProviderError::PermissionDenied("Remote rename permission was removed; refresh before retrying".into())); }
+        if current.entry != expected.entry || current.revision != expected.revision { return Err(ProviderError::Conflict); }
         let response = self.client.patch(format!("{}/files/{}", self.drive_v2_url, expected.entry.id))
             .bearer_auth(&credentials.access_token).header(reqwest::header::IF_MATCH, revision)
             .query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
             .json(&serde_json::json!({"title":name})).send().await.map_err(|_| ProviderError::Unavailable)?;
         if response.status() == StatusCode::PRECONDITION_FAILED {
-            return Err(ProviderError::Configuration("Remote item changed during rename; refresh before retrying".into()));
+            return Err(ProviderError::Conflict);
         }
         let metadata = parse_name_metadata(response, &expected.entry.id).await?;
         if metadata.entry.name != name || metadata.entry.parents != expected.entry.parents || metadata.entry.mime_type != expected.entry.mime_type {
@@ -1942,7 +1943,7 @@ mod name_metadata_tests {
     async fn changed_etag_without_visible_metadata_change_blocks_patch() {
         let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"concurrent\"")))]).await;
         let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
-        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("refresh before retrying"));
+        assert!(matches!(google.rename(&credentials(), &metadata, "changed").await, Err(ProviderError::Conflict)));
         assert_eq!(server.await.unwrap().len(), 2);
     }
 
@@ -1970,7 +1971,7 @@ mod name_metadata_tests {
     async fn stale_patch_precondition_fails_without_unconditional_retry() {
         let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"base\""))), (412, "{}".into())]).await;
         let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
-        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("changed during rename"));
+        assert!(matches!(google.rename(&credentials(), &metadata, "changed").await, Err(ProviderError::Conflict)));
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));

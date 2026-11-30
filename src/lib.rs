@@ -230,8 +230,54 @@ pub struct PendingUpload {
     pub write_denied: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum ConflictChoice { KeepLocal, KeepDrive, KeepBoth }
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct ConflictReview {
+    pub local: Entry,
+    pub local_generation: u64,
+    pub local_digest: String,
+    pub remote: RemoteFile,
+}
+
+/// Durable intent and immutable sources survive uncertain provider completion.
 #[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct PendingConflict { pub entry_id: String, pub reason: String }
+pub struct ConflictJournal {
+    pub choice: ConflictChoice,
+    pub original: ConflictReview,
+    pub local_source: String,
+    pub copies: Vec<ConflictCopy>,
+    pub drive_source: Option<String>,
+    pub drive_digest: Option<String>,
+    pub drive_remote: Option<RemoteFile>,
+    #[serde(default)]
+    pub rename_from: Option<RemoteFile>,
+    #[serde(default)]
+    pub rename_result: Option<RemoteFile>,
+    pub original_attempt: Option<RemoteFile>,
+    pub original_result: Option<RemoteFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ConflictCopy {
+    pub source: String,
+    pub digest: String,
+    pub remote: RemoteFile,
+    pub entry: Entry,
+    pub attempted: bool,
+    pub completed: Option<RemoteFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PendingConflict {
+    pub entry_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ConflictReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<ConflictJournal>,
+}
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Account {
@@ -283,6 +329,8 @@ pub enum Command {
     InspectName { account_id: String, entry_id: String, destination: PathBuf },
     ReviewName { account_id: String, entry_id: String },
     SyncNow { account_id: String },
+    ReviewConflict { account_id: String, entry_id: String },
+    ResolveConflict { account_id: String, entry_id: String, review: ConflictReview, choice: ConflictChoice },
     SetOffline { account_id: String, offline: bool },
     OpenNativePath { path: PathBuf },
     Snapshot,

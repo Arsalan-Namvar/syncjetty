@@ -64,7 +64,14 @@ class PublicSnapshotContractTests(unittest.TestCase):
         self.assertIsNone(pending["baseline"])
         self.assertIsNone(pending["attempt_generation"])
         self.assertFalse(pending["write_denied"])
-        self.assertEqual(account["conflicts"], [{"entry_id": "entry-b", "reason": "Remote edit"}])
+        conflict = account["conflicts"][0]
+        self.assertEqual(conflict["entry_id"], "entry-b")
+        self.assertEqual(conflict["reason"], "Remote edit")
+        self.assertEqual(conflict["review"]["local_generation"], 2)
+        self.assertEqual(conflict["review"]["remote"], failed["baseline"])
+        self.assertEqual(conflict["journal"]["choice"], "KeepBoth")
+        self.assertIsNone(conflict["journal"]["copies"][0]["completed"])
+        self.assertTrue(conflict["journal"]["copies"][0]["attempted"])
 
     def test_invalid_mutations_of_rust_snapshot_are_strictly_rejected(self):
         account = ("accounts", 0)
@@ -95,6 +102,10 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*remote, "revision"), None),
             ((*account, "conflicts", 0, "reason"), None),
             ((*account, "conflicts", 0, "secret"), "not-public"),
+            ((*account, "conflicts", 0, "review", "local_generation"), -1),
+            ((*account, "conflicts", 0, "review", "secret"), "not-public"),
+            ((*account, "conflicts", 0, "journal", "choice"), "Unrecognized"),
+            ((*account, "conflicts", 0, "journal", "copies", 0, "attempted"), 1),
         ):
             with self.subTest(path=path):
                 snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))

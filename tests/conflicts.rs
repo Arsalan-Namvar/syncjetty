@@ -1025,8 +1025,9 @@ async fn retry_of_partial_keep_both_never_replaces_an_acknowledged_edit_to_its_d
     cloud.hide_files.store(false, Ordering::SeqCst);
     cloud.fail_upload.store(true, Ordering::SeqCst);
     sync(&engine, "alice").await;
-    engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
-    support::settled(&engine).await;
+    wait_for(&engine, |snapshot| account(snapshot, "alice").listings.iter().any(|listing| {
+        listing.entries.iter().any(|entry| entry.id == copy.metadata.entry.id)
+    })).await;
     assert_eq!(read(mount.join(&copy.metadata.entry.name)).await, DRIVE);
     save(mount.join(&copy.metadata.entry.name), NEWER).await;
     *cloud.fail_upload_id.lock().unwrap() = Some(copy.metadata.entry.id.clone());

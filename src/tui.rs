@@ -136,6 +136,11 @@ impl View {
                     self.send(sender, Command::Connect { reconnect: Some(account.identity.id.clone()) });
                 }
             }
+            KeyCode::Char('o') => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    self.send(sender, Command::SetOffline { account_id: account.identity.id.clone(), offline: !account.work_offline });
+                }
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 let count = self.snapshot.accounts.len();
                 if count > 0 {
@@ -254,6 +259,12 @@ fn clipped_end(text: &str, width: usize) -> usize {
     end
 }
 
+fn connection_status(account: &Account) -> &'static str {
+    if account.work_offline { "Work offline - o reconnects network; cached files and pending saves retained" }
+    else if account.needs_reconnect { "Authorization paused - r reconnects in browser; pending work retained" }
+    else { "Online - o works offline" }
+}
+
 fn mount_status(account: &Account) -> String {
     match &account.mount {
         MountState::Unmounted => "Unmounted - M mounts streamed drive".into(),
@@ -307,7 +318,7 @@ fn draw(view: &mut View) -> Result<()> {
     let height = usize::from(height);
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive streamed drive | durable local saves and background uploads",
-        "c connect | Esc cancel | r reconnect | Tab account | q close interface",
+        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | q close interface",
         "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
@@ -321,7 +332,7 @@ fn draw(view: &mut View) -> Result<()> {
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name), width);
         wrap(&mut lines, &format!("Stable account ID: {}", account.identity.id), width);
-        if account.needs_reconnect { wrap(&mut lines, "Authorization expired or revoked. Press r to reconnect this account.", width); }
+        wrap(&mut lines, connection_status(account), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
             wrap(&mut lines, "Exposed storage: My Drive streamed filesystem. Reads download on demand; ordinary-file saves are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review.", width);
@@ -392,9 +403,9 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "c connect | Esc cancel | r reconnect | Tab account | q close".into(),
-                            "Enter open/folder | Backspace parent | s sync/retry | M mount | U unmount".into(),
-                            format!("Mount: {mount}"),
+                            "r browser reconnect | o offline/online | Tab account | q close".into(),
+                            connection_status(account).into(),
+                            format!("Mount: {mount} | Enter open | s sync | M mount | U unmount"),
                         ];
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
@@ -480,7 +491,7 @@ pub async fn run(client: Client) -> Result<()> {
                 }
             }
             view.review();
-            if let Some(account) = view.account().filter(|account| account.activated) {
+            if let Some(account) = view.account().filter(|account| account.activated && !account.work_offline && !account.needs_reconnect) {
                 let folder = view.folder().unwrap().0.to_owned();
                 if !view.requested.contains(&(account.identity.id.clone(), folder.clone()))
                     && !account.listings.iter().any(|listing| listing.folder_id == folder && !matches!(listing.state, Discovery::NotStarted)) {

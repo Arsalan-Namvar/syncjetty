@@ -45,14 +45,27 @@ const MAX_METADATA_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_SECRET: usize = 16 * 1024;
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
 const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum";
 const REMOTE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
 const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
+
+trait PolicySend {
+    async fn policy_send(self) -> Result<Response, ProviderError>;
+}
+
+impl PolicySend for reqwest::RequestBuilder {
+    async fn policy_send(self) -> Result<Response, ProviderError> {
+        crate::engine::provider_request_allowed().await?;
+        self.send().await.map_err(|_| ProviderError::Unavailable)
+    }
+}
 
 pub struct Google {
     client: Client,
     drive_v2_url: Cow<'static, str>,
     upload_client: Client,
+    upload_idle_timeout: Duration,
     client_id: Option<&'static str>,
     client_secret: Option<&'static str>,
     #[cfg(test)]
@@ -71,6 +84,7 @@ impl Google {
                 .build()?,
             drive_v2_url: DRIVE_V2_URL.into(),
             upload_client: Self::upload_client_builder().https_only(true).build()?,
+            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
             client_id: option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").filter(|id| !id.trim().is_empty()),
             client_secret: option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET")
                 .filter(|secret| !secret.is_empty()),
@@ -100,6 +114,17 @@ impl Google {
         UPLOAD_URL
     }
 
+    #[cfg(test)]
+    pub(crate) fn controlled_http(endpoint: String) -> Self {
+        Self {
+            client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(2)).build().unwrap(),
+            upload_client: Self::upload_client_builder().no_proxy().build().unwrap(),
+            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
+            drive_v2_url: endpoint.clone().into(), endpoint: Some(endpoint),
+            client_id: None, client_secret: None,
+        }
+    }
+
     fn metadata_url(&self) -> &str {
         #[cfg(test)]
         if let Some(endpoint) = &self.endpoint { return endpoint; }
@@ -118,7 +143,7 @@ impl Google {
         let response = self.client.get(format!("{}/files/{id}", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", FILE_FIELDS), ("supportsAllDrives", "true")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let file: DriveFile = metadata_json(response).await?;
         if file.id != id || !file.valid() { return Err(ProviderError::InvalidResponse); }
         Ok(file)
@@ -191,8 +216,7 @@ impl Google {
         if let Some(secret) = self.client_secret {
             form.push(("client_secret", secret));
         }
-        let response = self.client.post(TOKEN_URL).form(&form).send().await
-            .map_err(|_| ProviderError::Unavailable)?;
+        let response = self.client.post(TOKEN_URL).form(&form).policy_send().await?;
         let token = decode_token(response).await?;
         let credentials = token.credentials(None)?;
         let identity = self.identity(&credentials).await?;
@@ -203,12 +227,12 @@ impl Google {
         let about = self.client.get(format!("{DRIVE_URL}/about"))
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", "user(permissionId,emailAddress,displayName)")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let about: About = metadata_json(about).await?;
         let root = self.client.get(format!("{DRIVE_URL}/files/root"))
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", "id,mimeType"), ("supportsAllDrives", "true")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let root: Root = metadata_json(root).await?;
         if !valid_id(&about.user.permission_id) || !valid_id(&root.id)
             || about.user.email_address.is_empty() || about.user.display_name.is_empty()
@@ -231,7 +255,7 @@ impl Google {
                 ("fields", "id,mimeType,version,size,sha256Checksum,trashed,capabilities(canDownload)"),
                 ("supportsAllDrives", "true"),
             ])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let metadata: ContentMetadata = metadata_json(response).await?;
         metadata.verify(entry)?;
         Ok(metadata)
@@ -248,7 +272,7 @@ impl Google {
             .bearer_auth(&credentials.access_token)
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .query(&[("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         inspected_response(response, entry_id).await
     }
 
@@ -325,8 +349,7 @@ impl Drive for Google {
         if let Some(secret) = self.client_secret {
             form.push(("client_secret", secret));
         }
-        let response = self.client.post(TOKEN_URL).form(&form).send().await
-            .map_err(|_| ProviderError::Unavailable)?;
+        let response = self.client.post(TOKEN_URL).form(&form).policy_send().await?;
         decode_token(response).await?.credentials(Some(&credentials.refresh_token))
     }
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
@@ -335,7 +358,7 @@ impl Drive for Google {
         let response = self.client.get(format!("{}/files/{folder}", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", "id,mimeType,trashed"), ("supportsAllDrives", "true")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let scope: ScopeMetadata = metadata_json(response).await?;
         if scope.id != folder || scope.mime_type != "application/vnd.google-apps.folder" {
             return Err(ProviderError::InvalidResponse);
@@ -356,7 +379,7 @@ impl Drive for Google {
         let response = self.client.get(format!("{}/files/generateIds", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[("count", "1"), ("space", "drive"), ("type", "files")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let mut generated: GeneratedIds = metadata_json(response).await?;
         if generated.ids.len() != 1 || generated.space != "drive" || !valid_id(&generated.ids[0]) {
             return Err(ProviderError::InvalidResponse);
@@ -407,7 +430,7 @@ impl Drive for Google {
             let response = self.client.post(format!("{}/files", self.drive_url()))
                 .bearer_auth(&credentials.access_token)
                 .query(&[("fields", REMOTE_FIELDS), ("supportsAllDrives", "true")])
-                .json(&metadata).send().await.map_err(|_| ProviderError::Unavailable)?;
+                .json(&metadata).policy_send().await?;
             return self.completed_upload(credentials, response, request, None).await;
         }
         // The engine supplies an immutable, durable per-generation source. Open
@@ -422,8 +445,8 @@ impl Drive for Google {
         if let Some(revision) = &request.expected_revision {
             // A resumable initiation condition is not a documented final-commit
             // condition. Replace existing contents in one conditional request.
-            let (reader, mut checksum) = UploadSource::new(file, size);
-            let response = self.upload_client.put(format!("{}/files/{}", self.update_url(), entry.id))
+            let (reader, mut checksum, progress) = UploadSource::new(file, size);
+            let upload = self.upload_client.put(format!("{}/files/{}", self.update_url(), entry.id))
                 .bearer_auth(&credentials.access_token)
                 .query(&[("uploadType", "media"), ("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
                 .header(reqwest::header::IF_MATCH, revision)
@@ -431,7 +454,19 @@ impl Drive for Google {
                 .header(reqwest::header::CONTENT_LENGTH, size)
                 .timeout(Duration::from_secs(24 * 60 * 60))
                 .body(reqwest::Body::wrap_stream(ReaderStream::new(reader)))
-                .send().await.map_err(|_| ProviderError::Unavailable)?;
+                .policy_send();
+            tokio::pin!(upload);
+            let response = loop {
+                let deadline = *progress.borrow() + self.upload_idle_timeout;
+                tokio::select! {
+                    result = &mut upload => break result?,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if progress.borrow().elapsed() >= self.upload_idle_timeout {
+                            return Err(ProviderError::Unavailable);
+                        }
+                    }
+                }
+            };
             let response = check_drive_response(response).await?;
             let checksum = checksum.try_recv().map_err(|_| upload_source_error())?;
             return self.completed_upload(credentials, response, request, Some(&checksum)).await;
@@ -442,7 +477,7 @@ impl Drive for Google {
             .header("X-Upload-Content-Type", &entry.mime_type)
             .header("X-Upload-Content-Length", size)
             .json(&metadata);
-        let response = initiation.send().await.map_err(|_| ProviderError::Unavailable)?;
+        let response = initiation.policy_send().await?;
         let response = check_drive_response(response).await?;
         if response.status() != StatusCode::OK {
             return Err(ProviderError::InvalidResponse);
@@ -464,7 +499,7 @@ impl Drive for Google {
             if size != 0 {
                 upload = upload.header(reqwest::header::CONTENT_RANGE, format!("bytes {offset}-{}/{size}", end - 1));
             }
-            let response = upload.send().await.map_err(|_| ProviderError::Unavailable)?;
+            let response = upload.policy_send().await?;
             if end == size {
                 let checksum = checksum.finalize();
                 return self.completed_upload(credentials, response, request, Some(&checksum)).await;
@@ -518,7 +553,7 @@ impl Drive for Google {
         if let Some(page) = page {
             request = request.query(&[("pageToken", page)]);
         }
-        let response = request.send().await.map_err(|_| ProviderError::Unavailable)?;
+        let response = request.policy_send().await?;
         let listing: FileList = metadata_json(response).await?;
         if listing.files.len() > 1000 || listing.files.iter().any(|file| {
             !file.valid() || file.trashed
@@ -541,7 +576,7 @@ impl Drive for Google {
         let response = self.client.get(format!("{}/changes/startPageToken", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", "startPageToken")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         let start: StartPageToken = metadata_json(response).await?;
         if !valid_page_token(&start.start_page_token) {
             return Err(ProviderError::InvalidResponse);
@@ -567,7 +602,7 @@ impl Drive for Google {
                 ("includeItemsFromAllDrives", "false"),
                 ("fields", "changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum)),nextPageToken,newStartPageToken"),
             ])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         if matches!(response.status(), StatusCode::BAD_REQUEST | StatusCode::GONE) {
             return Err(ProviderError::Configuration(
                 "Google rejected the metadata change cursor. Retry discovery to start a fresh metadata enumeration.".into(),
@@ -624,7 +659,7 @@ impl Drive for Google {
         if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
         let response = check_drive_response(self.client.get(format!("{}/files/{id}", self.drive_v2_url))
             .bearer_auth(&credentials.access_token).query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?).await?;
+            .policy_send().await?).await?;
         parse_name_metadata(response, id).await
     }
     async fn rename(&self, credentials: &Credentials, expected: &NameMetadata, name: &str) -> Result<Entry, ProviderError> {
@@ -634,7 +669,7 @@ impl Drive for Google {
         let response = self.client.patch(format!("{}/files/{}", self.drive_v2_url, expected.entry.id))
             .bearer_auth(&credentials.access_token).header(reqwest::header::IF_MATCH, revision)
             .query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
-            .json(&serde_json::json!({"title":name})).send().await.map_err(|_| ProviderError::Unavailable)?;
+            .json(&serde_json::json!({"title":name})).policy_send().await?;
         if response.status() == StatusCode::PRECONDITION_FAILED {
             return Err(ProviderError::Configuration("Remote item changed during rename; refresh before retrying".into()));
         }
@@ -665,7 +700,7 @@ impl Drive for Google {
             // The metadata client's short total timeout must not limit large files.
             // The client still enforces a 30-second stall timeout between reads.
             .timeout(Duration::from_secs(24 * 60 * 60))
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+            .policy_send().await?;
         stream_content(response, &before, destination).await?;
         let after = self.content_metadata(credentials, entry).await?;
         if before != after {
@@ -855,7 +890,8 @@ async fn bounded_body(mut response: Response, max: usize) -> Result<Zeroizing<Ve
         return Err(ProviderError::InvalidResponse);
     }
     let mut body = Zeroizing::new(Vec::new());
-    while let Some(chunk) = response.chunk().await.map_err(|_| ProviderError::Unavailable)? {
+    while let Some(chunk) = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, response.chunk()).await
+        .map_err(|_| ProviderError::Unavailable)?.map_err(|_| ProviderError::Unavailable)? {
         if chunk.len() > max - body.len() { return Err(ProviderError::InvalidResponse); }
         body.extend_from_slice(&chunk);
     }
@@ -1032,14 +1068,16 @@ struct UploadSource {
     remaining: u64,
     checksum: Sha256,
     completed: Option<tokio::sync::oneshot::Sender<[u8; 32]>>,
+    progress: tokio::sync::watch::Sender<tokio::time::Instant>,
 }
 
 impl UploadSource {
-    fn new(file: tokio::fs::File, size: u64) -> (Self, tokio::sync::oneshot::Receiver<[u8; 32]>) {
+    fn new(file: tokio::fs::File, size: u64) -> (Self, tokio::sync::oneshot::Receiver<[u8; 32]>, tokio::sync::watch::Receiver<tokio::time::Instant>) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut source = Self { file: file.take(size), remaining: size, checksum: Sha256::new(), completed: Some(sender) };
+        let (progress, observed) = tokio::sync::watch::channel(tokio::time::Instant::now());
+        let mut source = Self { file: file.take(size), remaining: size, checksum: Sha256::new(), completed: Some(sender), progress };
         if size == 0 { source.finish(); }
-        (source, receiver)
+        (source, receiver, observed)
     }
 
     fn finish(&mut self) {
@@ -1059,6 +1097,7 @@ impl AsyncRead for UploadSource {
                 if bytes.is_empty() && self.remaining != 0 && buffer.remaining() != 0 {
                     return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
                 }
+                if !bytes.is_empty() { self.progress.send_replace(tokio::time::Instant::now()); }
                 self.checksum.update(bytes);
                 self.remaining -= bytes.len() as u64;
                 if self.remaining == 0 { self.finish(); }
@@ -1440,6 +1479,7 @@ mod upload_tests {
         (Google {
             client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap(),
             upload_client: Google::upload_client_builder().no_proxy().build().unwrap(),
+            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
             client_id: None, client_secret: None, endpoint: Some(endpoint), drive_v2_url: DRIVE_V2_URL.into(),
         }, server)
     }
@@ -1629,6 +1669,24 @@ mod upload_tests {
         let remote = google.upload(&credentials(), &upload_request(false), &source).await.unwrap();
         assert_eq!(remote.entry.version.as_deref(), Some("8"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_update_recovers_when_response_headers_stall() {
+        let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
+        let mut finish = step("PUT", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "8", false));
+        finish.condition = Some("\"etag-7\"");
+        finish.bytes = Some(b"abc".to_vec());
+        finish.response_delay = Duration::from_millis(150);
+        let (mut google, server) = transport(vec![current, finish]).await;
+        google.upload_idle_timeout = Duration::from_millis(40);
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("pending");
+        tokio::fs::write(&source, b"abc").await.unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(100), google.upload(&credentials(), &upload_request(false), &source)).await.unwrap();
+        assert!(matches!(result, Err(ProviderError::Unavailable)));
+        assert_eq!(tokio::fs::read(&source).await.unwrap(), b"abc");
+        server.abort();
     }
 
     #[tokio::test]
@@ -1897,7 +1955,7 @@ mod name_metadata_tests {
             }
             requests
         });
-        (Google { client: Client::new(), upload_client: Google::upload_client_builder().build().unwrap(), endpoint: None, drive_v2_url: format!("http://{address}/drive/v2").into(), client_id: None, client_secret: None }, task)
+        (Google { client: Client::new(), upload_client: Google::upload_client_builder().build().unwrap(), upload_idle_timeout: UPLOAD_IDLE_TIMEOUT, endpoint: None, drive_v2_url: format!("http://{address}/drive/v2").into(), client_id: None, client_secret: None }, task)
     }
 
     fn credentials() -> Credentials {

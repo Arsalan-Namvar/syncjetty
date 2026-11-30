@@ -42,6 +42,8 @@ struct View {
     folders: HashMap<String, Vec<(String, String)>>,
     requested: HashSet<(String, String)>,
     review: Option<Review>,
+    resolution: Option<(String, String, bool, String)>,
+    resolution_panel: bool,
     error: Option<String>,
     review_visible: bool,
 }
@@ -82,6 +84,20 @@ impl View {
     }
     fn key(&mut self, key: KeyEvent, sender: &mpsc::Sender<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
+        if let Some((account, entry, inspect, text)) = self.resolution.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.resolution = None,
+                KeyCode::Backspace => { text.pop(); },
+                KeyCode::Char(c) if !c.is_control() => text.push(c),
+                KeyCode::Enter => {
+                    let command = if *inspect { Command::InspectName { account_id: account.clone(), entry_id: entry.clone(), destination: PathBuf::from(&*text) } }
+                        else { Command::RenameRemote { account_id: account.clone(), entry_id: entry.clone(), name: text.clone() } };
+                    self.resolution = None; self.send(sender, command);
+                },
+                _ => {},
+            }
+            return true;
+        }
         if let Some(review) = self.review.as_mut().filter(|review| review.editing.is_some()) {
             let field = review.editing.unwrap();
             let text = match field { Field::Mount => &mut review.mount, Field::Cache => &mut review.cache_gib };
@@ -98,6 +114,21 @@ impl View {
         }
         match key.code {
             KeyCode::Char('q') => return false,
+            KeyCode::Char('N') => {
+                self.resolution_panel = !self.resolution_panel;
+                if let Some(account) = self.account() {
+                    if let Some(entry) = self.folder().and_then(|(id, _)| account.listings.iter().find(|l| l.folder_id == id)).and_then(|l| l.entries.get(self.selected)) {
+                        self.send(sender, Command::ReviewName { account_id: account.identity.id.clone(), entry_id: entry.id.clone() });
+                    }
+                }
+            },
+            KeyCode::Char('R') | KeyCode::Char('D') => {
+                if let Some(account) = self.account() {
+                    if let Some(entry) = self.folder().and_then(|(id, _)| account.listings.iter().find(|l| l.folder_id == id)).and_then(|l| l.entries.get(self.selected)) {
+                        self.resolution = Some((account.identity.id.clone(), entry.id.clone(), key.code == KeyCode::Char('D'), String::new()));
+                    }
+                }
+            },
             KeyCode::Char('c') => { self.send(sender, Command::Connect { reconnect: None }); }
             KeyCode::Esc => { self.send(sender, Command::Cancel); }
             KeyCode::Char('r') => {
@@ -284,6 +315,9 @@ fn draw(view: &mut View) -> Result<()> {
     if view.snapshot.authorizing { wrap(&mut lines, "Authorizing: finish sign-in in your browser. Esc cancels.", width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Status: {notice}"), width); }
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
+    if let Some((_, id, inspect, text)) = &view.resolution {
+        wrap(&mut lines, &format!("Name resolution | ID: {id} | {}: {text} | Enter confirms, Esc cancels", if *inspect { "Inspection destination (new file only)" } else { "Rename on Google Drive" }), width);
+    }
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name), width);
         wrap(&mut lines, &format!("Stable account ID: {}", account.identity.id), width);
@@ -337,7 +371,14 @@ fn draw(view: &mut View) -> Result<()> {
                         format!("Selected: {}{hold}", content_status(account, entry))
                     });
                     if let Some(entry) = selected_entry {
+                        if view.resolution_panel {
+                            wrap(&mut lines, "NAME RESOLUTION PANEL | N close | R rename remotely | D inspection copy", width);
+                            wrap(&mut lines, &format!("Original remote name: {} | stable ID: {}", entry.name, entry.id), width);
+                            wrap(&mut lines, &listing.hold_reason(entry).unwrap_or_else(|| "Representable; no name hold".into()), width);
+                            wrap(&mut lines, view.snapshot.notice.as_deref().unwrap_or("Checking remote permissions"), width);
+                        }
                         wrap(&mut lines, &format!("Selected ID: {} | type: {} | size: {} | modified: {}", entry.id, entry.mime_type, entry.size.as_deref().unwrap_or("n/a"), entry.modified_time.as_deref().unwrap_or("unknown")), width);
+                        wrap(&mut lines, "Name resolution: R explicit remote rename | D inspection download to new local path. Permission is revalidated before action; owner restrictions never bypassed.", width);
                     }
                     if let Some(status) = &selected_status { wrap(&mut lines, status, width); }
                     // Browsing must keep the selected entry on screen even when
@@ -361,6 +402,18 @@ fn draw(view: &mut View) -> Result<()> {
                             lines.push(context);
                         }
                         lines.truncate(header_budget);
+                        if view.resolution_panel || view.resolution.is_some() {
+                            lines = vec!["NAME RESOLUTION PANEL | N close | R rename | D inspection".into()];
+                            if let Some(entry) = selected_entry {
+                                lines.push(format!("ID: {} | name: {}", entry.id, entry.name));
+                                lines.push(listing.hold_reason(entry).unwrap_or_else(|| "No name hold".into()));
+                            }
+                            if let Some((_, _, inspect, text)) = &view.resolution {
+                                lines.push(format!("{}: {} | Enter confirms | Esc cancels", if *inspect { "Inspection destination" } else { "Rename on Google Drive" }, text));
+                            }
+                            if let Some(notice) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { lines.push(notice.clone()); }
+                            lines.truncate(header_budget);
+                        }
                     }
                     let visible = height.saturating_sub(lines.len()).max(1);
                     let selected = view.selected.min(listing.entries.len().saturating_sub(1));
@@ -409,7 +462,7 @@ pub async fn run(client: Client) -> Result<()> {
             if replies.send(Reply { activation, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false };
+    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {

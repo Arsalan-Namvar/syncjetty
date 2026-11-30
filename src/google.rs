@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, Page, ProviderError, RemoteFile, UploadRequest};
+use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, UploadRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -12,6 +12,7 @@ use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     io::{Read, Write},
     path::Path,
     pin::Pin,
@@ -32,6 +33,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_URL: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_V2_URL: &str = "https://www.googleapis.com/drive/v2";
+const NAME_FIELDS_V2: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,etag,labels(trashed),capabilities(canRename,canDownload)";
 const UPLOAD_V2_URL: &str = "https://www.googleapis.com/upload/drive/v2";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -48,6 +50,7 @@ const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileS
 
 pub struct Google {
     client: Client,
+    drive_v2_url: Cow<'static, str>,
     upload_client: Client,
     client_id: Option<&'static str>,
     client_secret: Option<&'static str>,
@@ -65,6 +68,7 @@ impl Google {
                 .read_timeout(Duration::from_secs(30))
                 .https_only(true)
                 .build()?,
+            drive_v2_url: DRIVE_V2_URL.into(),
             upload_client: Self::upload_client_builder().https_only(true).build()?,
             client_id: option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").filter(|id| !id.trim().is_empty()),
             client_secret: option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET")
@@ -583,6 +587,31 @@ impl Drive for Google {
             next_page: listing.next_page_token,
             new_start: listing.new_start_page_token,
         })
+    }
+
+    async fn name_metadata(&self, credentials: &Credentials, id: &str) -> Result<NameMetadata, ProviderError> {
+        if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
+        let response = check_drive_response(self.client.get(format!("{}/files/{id}", self.drive_v2_url))
+            .bearer_auth(&credentials.access_token).query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
+            .send().await.map_err(|_| ProviderError::Unavailable)?).await?;
+        parse_name_metadata(response, id).await
+    }
+    async fn rename(&self, credentials: &Credentials, expected: &NameMetadata, name: &str) -> Result<Entry, ProviderError> {
+        let revision = expected.revision.as_deref().filter(|value| strong_etag(value)).ok_or_else(|| ProviderError::Configuration("Google omitted a strong conditional rename ETag; inspection remains available, no rename attempted".into()))?;
+        let current = self.name_metadata(credentials, &expected.entry.id).await?;
+        if current.entry != expected.entry || current.revision != expected.revision || !expected.can_rename || !current.can_rename { return Err(ProviderError::Configuration("Remote item changed or rename permission was removed; refresh before retrying".into())); }
+        let response = self.client.patch(format!("{}/files/{}", self.drive_v2_url, expected.entry.id))
+            .bearer_auth(&credentials.access_token).header(reqwest::header::IF_MATCH, revision)
+            .query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
+            .json(&serde_json::json!({"title":name})).send().await.map_err(|_| ProviderError::Unavailable)?;
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Err(ProviderError::Configuration("Remote item changed during rename; refresh before retrying".into()));
+        }
+        let metadata = parse_name_metadata(response, &expected.entry.id).await?;
+        if metadata.entry.name != name || metadata.entry.parents != expected.entry.parents || metadata.entry.mime_type != expected.entry.mime_type {
+            return Err(ProviderError::InvalidResponse);
+        }
+        Ok(metadata.entry)
     }
 
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
@@ -1369,7 +1398,7 @@ mod upload_tests {
         (Google {
             client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap(),
             upload_client: Google::upload_client_builder().no_proxy().build().unwrap(),
-            client_id: None, client_secret: None, endpoint: Some(endpoint),
+            client_id: None, client_secret: None, endpoint: Some(endpoint), drive_v2_url: DRIVE_V2_URL.into(),
         }, server)
     }
 
@@ -1722,5 +1751,183 @@ mod upload_tests {
             });
             server.await.unwrap();
         }
+    }
+}
+
+// Drive v2 returns its file validator in the JSON resource even when HTTP ETag
+// is absent. Keep this validator paired with the same v2 metadata and PATCH.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NameFileV2 {
+    id: String,
+    title: String,
+    mime_type: String,
+    parents: Vec<NameParentV2>,
+    modified_date: Option<String>,
+    file_size: Option<String>,
+    version: Option<String>,
+    etag: Option<String>,
+    labels: NameLabelsV2,
+    capabilities: NameCapabilitiesV2,
+}
+
+#[derive(Deserialize)]
+struct NameParentV2 { id: String }
+
+#[derive(Deserialize)]
+struct NameLabelsV2 { trashed: bool }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NameCapabilitiesV2 {
+    #[serde(default)]
+    can_rename: bool,
+    #[serde(default)]
+    can_download: bool,
+}
+
+fn strong_etag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'
+        && bytes[1..bytes.len() - 1].iter().all(|byte| *byte == b'!' || (b'#'..=b'~').contains(byte))
+}
+
+async fn parse_name_metadata(response: Response, id: &str) -> Result<NameMetadata, ProviderError> {
+    let file: NameFileV2 = metadata_json(response).await?;
+    if file.id != id || file.labels.trashed || file.mime_type.is_empty()
+        || file.parents.iter().any(|parent| !valid_id(&parent.id)) {
+        return Err(ProviderError::InvalidResponse);
+    }
+    Ok(NameMetadata {
+        entry: Entry {
+            id: file.id, name: file.title, mime_type: file.mime_type,
+            parents: file.parents.into_iter().map(|parent| parent.id).collect(),
+            modified_time: file.modified_date, size: file.file_size, version: file.version,
+        },
+        can_rename: file.capabilities.can_rename,
+        can_download: file.capabilities.can_download,
+        revision: file.etag.filter(|value| strong_etag(value)),
+    })
+}
+
+#[cfg(test)]
+mod name_metadata_tests {
+    use super::*;
+
+    fn file(name: &str, etag: Option<&str>) -> String {
+        serde_json::json!({
+            "id":"held", "title":name, "mimeType":"text/plain", "parents":[{"id":"root"}],
+            "modifiedDate":"2026-11-29T00:00:00.000Z", "fileSize":"7", "version":"1",
+            "etag":etag, "labels":{"trashed":false},
+            "capabilities":{"canRename":true,"canDownload":true}
+        }).to_string()
+    }
+
+    async fn server(replies: Vec<(u16, String)>) -> (Google, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0; 4096];
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") { break end + 4; }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                let length = headers.lines().find_map(|line| line.strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                while request.len() < header_end + length {
+                    let mut chunk = [0; 4096];
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                let response = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (Google { client: Client::new(), upload_client: Google::upload_client_builder().build().unwrap(), endpoint: None, drive_v2_url: format!("http://{address}/drive/v2").into(), client_id: None, client_secret: None }, task)
+    }
+
+    fn credentials() -> Credentials {
+        Credentials { access_token: "test".into(), refresh_token: String::new() }
+    }
+
+    #[tokio::test]
+    async fn body_etag_without_header_conditions_v2_title_patch() {
+        let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"base\""))), (200, file("changed", Some("\"next\"")))]).await;
+        let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+        assert!(metadata.can_download && metadata.can_rename);
+        assert_eq!(metadata.revision.as_deref(), Some("\"base\""));
+        assert_eq!(metadata.entry.parents, vec!["root"]);
+        assert_eq!(metadata.entry.size.as_deref(), Some("7"));
+        assert_eq!(metadata.entry.version.as_deref(), Some("1"));
+        assert_eq!(metadata.entry.modified_time.as_deref(), Some("2026-11-29T00:00:00.000Z"));
+        let renamed = google.rename(&credentials(), &metadata, "changed").await.unwrap();
+        assert_eq!(renamed.name, "changed");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /drive/v2/files/held?"));
+        assert!(requests[0].contains("supportsAllDrives=true"));
+        assert!(requests[2].starts_with("PATCH /drive/v2/files/held?"));
+        assert!(requests[2].contains("supportsAllDrives=true"));
+        assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
+        assert_eq!(requests[2].split("\r\n\r\n").nth(1).unwrap(), r#"{"title":"changed"}"#);
+    }
+
+    #[tokio::test]
+    async fn missing_weak_or_malformed_etag_preserves_inspection_but_blocks_rename() {
+        for etag in [None, Some(""), Some("W/\"weak\""), Some("*"), Some("1"), Some("\"bad\"tag\""), Some("\"bad\nheader\"")] {
+            let (google, server) = server(vec![(200, file("same", etag))]).await;
+            let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+            assert!(metadata.can_download && metadata.can_rename && metadata.revision.is_none());
+            let error = google.rename(&credentials(), &metadata, "changed").await.unwrap_err();
+            assert!(error.to_string().contains("inspection remains available"));
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_etag_without_visible_metadata_change_blocks_patch() {
+        let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"concurrent\"")))]).await;
+        let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("refresh before retrying"));
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn permission_removed_after_review_blocks_patch() {
+        let mut denied: serde_json::Value = serde_json::from_str(&file("same", Some("\"base\""))).unwrap();
+        denied["capabilities"]["canRename"] = false.into();
+        let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, denied.to_string())]).await;
+        let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("permission was removed"));
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_patch_never_retries_without_condition() {
+        let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"base\""))), (500, "{}".into())]).await;
+        let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+        assert!(matches!(google.rename(&credentials(), &metadata, "changed").await, Err(ProviderError::Unavailable)));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
+    }
+
+    #[tokio::test]
+    async fn stale_patch_precondition_fails_without_unconditional_retry() {
+        let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"base\""))), (412, "{}".into())]).await;
+        let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("changed during rename"));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
     }
 }

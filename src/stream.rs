@@ -120,7 +120,10 @@ impl Engine {
             let more = match listing {
                 Some(listing) if listing.namespace_available() => {
                     let mut entries = listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none()).cloned().collect::<Vec<_>>();
-                    if folder_id == account.identity.root_id { entries.push(discovery::shared_section(folder_id)); }
+                    if folder_id == account.identity.root_id {
+                        entries.push(discovery::shared_section(folder_id));
+                        entries.push(shared_drives::folder_entry(SHARED_DRIVES_ROOT, &shared_drives::shared_drives_basename(account), folder_id));
+                    }
                     return Ok(entries);
                 },
                 Some(listing) if listing.state == Discovery::Loading => { drop(state); tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue; }
@@ -237,7 +240,8 @@ impl Engine {
         }
         result
     }
-    pub(super) async fn open_default(&self, account_id: &str, entry_id: &str) -> Result<()> {
+    pub(super) fn open_default<'a>(&'a self, account_id: &'a str, entry_id: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
         let native = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -247,6 +251,12 @@ impl Engine {
             entry.native_kind().is_some()
         };
         if native { return self.open_native_document(account_id, entry_id).await; }
+        let shared_root = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
+            shared_drives::containing_drive(account, entry_id).map(|_| account.identity.root_id.clone())
+        };
+        if let Some(root_id) = shared_root { self.filesystem_listing(account_id, &root_id).await?; }
         let path = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -256,6 +266,10 @@ impl Engine {
             while id != account.identity.root_id {
                 if id == SHARED_FOLDER_ID { names.push("Shared with you".into()); break; }
                 anyhow::ensure!(visited.insert(id.clone()), "Remote parent cycle; cannot resolve path");
+                if id == SHARED_DRIVES_ROOT {
+                    names.push(shared_drives::shared_drives_basename(account));
+                    break;
+                }
                 let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == id)).context("Parent path not discovered; browse from My Drive first")?;
                 let entry = listing.entries.iter().find(|e| e.id == id).unwrap();
                 if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
@@ -273,6 +287,7 @@ impl Engine {
             Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
         }
         Ok(())
+        })
     }
     pub(crate) async fn native_link_available(&self, account_id: &str, entry_id: &str) -> bool {
         let state = self.0.state.lock().await;

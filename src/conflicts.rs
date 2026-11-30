@@ -205,7 +205,8 @@ impl Engine {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
             (account.identity.root_id.clone(), account.listings.iter().filter(|listing| listing.folder_id == SHARED_FOLDER_ID)
-                .flat_map(|listing| &listing.entries).filter(|entry| entry.is_shared_root()).map(|entry| entry.id.clone()).collect::<HashSet<_>>())
+                .flat_map(|listing| &listing.entries).filter(|entry| entry.is_shared_root()).map(|entry| entry.id.clone())
+                .chain(account.shared_drives.iter().filter(|drive| drive.available && account.shared_drive_error.is_none()).map(|drive| drive.id.clone())).collect::<HashSet<_>>())
         };
         let mut next = parent.to_owned();
         let mut visited = HashSet::new();

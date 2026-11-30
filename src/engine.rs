@@ -9,6 +9,8 @@ mod stream;
 mod uploads;
 #[path = "discovery.rs"]
 mod discovery;
+#[path = "shared_drives.rs"]
+mod shared_drives;
 #[path = "conflicts.rs"]
 mod conflicts;
 use discovery::{apply_observations, reconcile_observed_entry};
@@ -309,7 +311,7 @@ impl Engine {
                 }
                 anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before retrying");
                 anyhow::ensure!(!account.listings.iter().any(|l| l.state == Discovery::Loading), "Account discovery is already loading; wait before browsing another folder");
-                anyhow::ensure!(folder_id == SHARED_FOLDER_ID || folder_id == account.identity.root_id || account.listings.iter().flat_map(|l| &l.entries).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
+                anyhow::ensure!(folder_id == SHARED_FOLDER_ID || folder_id == SHARED_DRIVES_ROOT || folder_id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == folder_id) || account.listings.iter().flat_map(|l| &l.entries).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
@@ -507,7 +509,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default() });
             }
             Ok(())
         })();
@@ -521,10 +523,16 @@ impl Engine {
     }
 
     async fn browse(&self, account_id: String, folder_id: String, page: Option<String>) {
+        if folder_id == SHARED_DRIVES_ROOT {
+            self.refresh_shared_drives(&account_id).await;
+            return;
+        }
         if let Err(error) = self.discover(&account_id, &folder_id, page.as_deref()).await {
             let mut state = self.0.state.lock().await;
             let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) else { return; };
             if matches!(error, ProviderError::Unauthorized) { account.needs_reconnect = true; }
+            let drive_id = shared_drives::containing_drive(account, &folder_id).map(|drive| drive.id.clone());
+            if let Some(drive) = account.shared_drives.iter_mut().find(|drive| Some(&drive.id) == drive_id.as_ref()) { drive.error = Some(error.to_string()); }
             account.discovery_holds.insert(folder_id.clone(), format!("Discovery paused: {error}; last-known data retained"));
             if let Some(listing) = account.listings.iter_mut().find(|l| l.folder_id == folder_id) {
                 listing.state = Discovery::Failed(error.to_string());
@@ -539,25 +547,61 @@ impl Engine {
         let credentials = self.write_credentials(account_id).await.map_err(|error| {
             error.downcast_ref::<ProviderError>().cloned().unwrap_or_else(|| ProviderError::Configuration("Unlock the desktop keyring, then retry or reconnect".into()))
         })?;
-        let (cursor, replay, remote_folder_id, root_id, shared_scope) = {
+        let (mut cursor, mut replay, remote_folder_id, root_id, shared_scope) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
             let remote_folder_id = remote_entry_id(account, folder_id).ok_or_else(|| ProviderError::Configuration("Folder is still pending upload; retry after it reaches Drive".into()))?.to_owned();
             let listing = find_listing(&state.snapshot, account_id, folder_id)?;
             (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id, account.identity.root_id.clone(), discovery::in_shared_scope(account, folder_id))
         };
+        if remote_folder_id != SHARED_FOLDER_ID { self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id)).await?; }
+        let drive_id = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            let drive = shared_drives::containing_drive(account, folder_id);
+            if drive.is_some_and(|drive| !drive.available) {
+                return Err(ProviderError::PermissionDenied("Shared Drive membership unavailable; local data retained".into()));
+            }
+            drive.map(|drive| drive.id.clone())
+        };
+        let root_id = drive_id.clone().unwrap_or(root_id);
+        if !shared_scope && root_id != remote_folder_id { self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &root_id)).await?; }
+        let mut page = page;
+        {
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            let scope = drive_id.as_deref().unwrap_or("");
+            let previous = account.change_scopes.insert(folder_id.into(), scope.into());
+            // Legacy cursors are user-scoped. A move cannot carry its old token
+            // into another change log, including an interrupted enumeration.
+            if previous.as_deref().unwrap_or("") != scope {
+                let retained = account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+                for id in retained {
+                    if remote_entry_id(account, &id).is_some() {
+                        account.discovery_holds.insert(id, "Change-log scope changed; entry retained until current placement is confirmed".into());
+                    }
+                }
+                let listing = account.listings.iter_mut().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?;
+                listing.change_cursor = None;
+                listing.retry_cursor = None;
+                listing.replay_pending = false;
+                listing.next_page = None;
+                listing.incomplete = false;
+                cursor = None;
+                replay = false;
+                page = None;
+            }
+            persist_discovery(&mut state)?;
+        }
         if remote_folder_id != SHARED_FOLDER_ID {
-            self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id)).await?;
-            // Real folders establish the durable permission baseline for offline
-            // creates; the synthetic shared section has no provider identity.
             match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_folder_id)).await {
-                Ok(remote) => {
-                    if remote.entry.id != remote_folder_id || !remote.entry.is_folder() { return Err(ProviderError::InvalidResponse); }
-                    let mut state = self.0.state.lock().await;
-                    let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-                    account.remote_files.retain(|known| known.entry.id != remote_folder_id);
-                    account.remote_files.push(remote);
-                    persist_discovery(&mut state)?;
+            Ok(remote) => {
+                if remote.entry.id != remote_folder_id || !remote.entry.is_folder() { return Err(ProviderError::InvalidResponse); }
+                let mut state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                account.remote_files.retain(|known| known.entry.id != remote_folder_id);
+                account.remote_files.push(remote);
+                persist_discovery(&mut state)?;
                 }
                 // Metadata-only adapters may not implement write inspection.
                 Err(ProviderError::Configuration(_)) => {},
@@ -576,7 +620,7 @@ impl Engine {
             };
             let cursor = match retry {
                 Some(cursor) => cursor,
-                None => self.provider_call(account_id, self.0.dependencies.drive.start_changes(&credentials)).await?,
+                None => self.provider_call(account_id, self.0.dependencies.drive.start_drive_changes(&credentials, drive_id.as_deref())).await?,
             };
             let mut state = self.0.state.lock().await;
             find_listing_mut(&mut state.snapshot, account_id, folder_id)?.change_cursor = Some(cursor);
@@ -585,13 +629,20 @@ impl Engine {
         if !replay {
             let page = if remote_folder_id == SHARED_FOLDER_ID {
                 self.provider_call(account_id, self.0.dependencies.drive.list_shared(&credentials, page)).await?
-            } else { self.provider_call(account_id, self.0.dependencies.drive.list(&credentials, &remote_folder_id, page)).await? };
+            } else { self.provider_call(account_id, self.0.dependencies.drive.list_in_drive(&credentials, &remote_folder_id, page, drive_id.as_deref())).await? };
             if page.entries.iter().any(|entry| entry.id.is_empty() || if remote_folder_id == SHARED_FOLDER_ID { !entry.is_shared_root() } else { !entry.parents.iter().any(|id| id == &remote_folder_id) }) {
                 return Err(ProviderError::InvalidResponse);
             }
             let mut state = self.0.state.lock().await;
             let mut incoming = page.entries;
             reconcile_upload_inventory(&mut state.snapshot, account_id, &mut incoming);
+            for entry in &incoming {
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                let id = mount_entry_id(account, &entry.id).to_owned();
+                if account.discovery_holds.get(&id).is_some_and(|reason| reason.starts_with("Change-log scope changed;")) {
+                    account.discovery_holds.remove(&id);
+                }
+            }
             let listing = find_listing_mut(&mut state.snapshot, account_id, folder_id)?;
             merge_entries(&mut listing.entries, incoming);
             listing.next_page = page.next_page;
@@ -615,12 +666,32 @@ impl Engine {
                 return Ok(());
             }
         }
+        let uncertain = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.entries.iter()
+                .filter(|entry| account.discovery_holds.get(&entry.id).is_some_and(|reason| reason.starts_with("Change-log scope changed;")))
+                .filter_map(|entry| remote_entry_id(account, &entry.id).map(str::to_owned)).collect::<Vec<_>>()
+        };
+        for id in uncertain {
+            match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &id)).await {
+                Ok(remote) => {
+                    let (observed, outside) = self.resolve_change_ancestry(account_id, &credentials, vec![MetadataChange { id, entry: Some(remote.entry), removed: false }]).await?;
+                    let mut state = self.0.state.lock().await;
+                    let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                    apply_observations(account, observed, &outside);
+                    persist_discovery(&mut state)?;
+                }
+                Err(ProviderError::Unauthorized) => return Err(ProviderError::Unauthorized),
+                Err(_) => {}, // Missing/access-denied is uncertainty, never deletion evidence.
+            }
+        }
         loop {
             let cursor = {
                 let state = self.0.state.lock().await;
                 find_listing(&state.snapshot, account_id, folder_id)?.change_cursor.clone().ok_or(ProviderError::InvalidResponse)?
             };
-            let changes = self.provider_call(account_id, self.0.dependencies.drive.changes(&credentials, &cursor)).await?;
+            let changes = self.provider_call(account_id, self.0.dependencies.drive.drive_changes(&credentials, &cursor, drive_id.as_deref())).await?;
             if changes.next_page.is_some() == changes.new_start.is_some()
                 || changes.next_page.as_ref() == Some(&cursor)
                 || changes.changes.iter().any(|change| change.id.is_empty() || change.entry.as_ref().is_some_and(|entry| entry.id != change.id) || (!change.removed && change.entry.is_none())) {
@@ -640,9 +711,9 @@ impl Engine {
                 if listing.retry_cursor.is_none() { listing.retry_cursor = Some(cursor.clone()); }
             }
             apply_observations(account, observed, &outside);
-            let paused = account.discovery_holds.iter().find(|(held, _)| {
+            let paused = account.discovery_holds.iter().find(|(held, reason)| {
                 discovery::scope_held(account, folder_id)
-                    || account.listings.iter().find(|listing| listing.folder_id == folder_id).is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == **held && !entry.is_folder()))
+                    || account.listings.iter().find(|listing| listing.folder_id == folder_id).is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == **held && (!entry.is_folder() || reason.starts_with("Change-log scope changed;"))))
             }).map(|(_, reason)| reason.clone());
             let listing = account.listings.iter_mut().find(|l| l.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?;
             let finished = changes.next_page.is_none();
@@ -675,6 +746,15 @@ impl Engine {
                 listing.state = publication_state;
                 if listing.state == Discovery::Complete {
                     listing.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+                }
+                let checked = (listing.state == Discovery::Complete).then_some(listing.last_success).flatten();
+                if let (Some(drive_id), Some(checked)) = (&drive_id, checked) {
+                    let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                    let held = account.discovery_holds.keys().any(|id| shared_drives::containing_drive(account, id).is_some_and(|drive| &drive.id == drive_id));
+                    if let Some(drive) = account.shared_drives.iter_mut().find(|drive| &drive.id == drive_id) {
+                        drive.last_success = Some(checked);
+                        if !held { drive.error = None; }
+                    }
                 }
                 persist_discovery(&mut state)?;
             }
@@ -798,6 +878,7 @@ mod request_policy_tests {
                 mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false,
                 listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
                 remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
+                shared_drives: vec![], shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(),
             });
             state.persist().unwrap();
         }

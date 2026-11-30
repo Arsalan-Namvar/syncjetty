@@ -114,6 +114,35 @@ def public_snapshot(raw):
         boolean(value["can_edit"])
         boolean(value["can_add_children"])
 
+    def conflict_review(value):
+        fields(value, ("local", "local_generation", "local_digest", "remote"))
+        entry(value["local"])
+        natural(value["local_generation"])
+        text(value["local_digest"])
+        remote_file(value["remote"])
+
+    def conflict_journal(value):
+        fields(value, ("choice", "original", "local_source", "copies", "drive_source", "drive_digest",
+                       "drive_remote", "original_attempt", "original_result", "rename_from", "rename_result"))
+        if value["choice"] not in ("KeepLocal", "KeepDrive", "KeepBoth"):
+            raise ValueError("invalid public conflict choice")
+        conflict_review(value["original"])
+        text(value["local_source"])
+        text(value["drive_source"], nullable=True)
+        text(value["drive_digest"], nullable=True)
+        for key in ("drive_remote", "original_attempt", "original_result", "rename_from", "rename_result"):
+            if value[key] is not None:
+                remote_file(value[key])
+        for copy in sequence(value["copies"]):
+            fields(copy, ("source", "digest", "remote", "entry", "attempted", "completed"))
+            text(copy["source"])
+            text(copy["digest"])
+            remote_file(copy["remote"])
+            entry(copy["entry"])
+            boolean(copy["attempted"])
+            if copy["completed"] is not None:
+                remote_file(copy["completed"])
+
     fields(snapshot, ("accounts", "authorizing", "notice"))
     boolean(snapshot["authorizing"])
     text(snapshot["notice"], nullable=True)
@@ -161,9 +190,13 @@ def public_snapshot(raw):
         for remote in sequence(account.get("remote_files", [])):
             remote_file(remote)
         for conflict in sequence(account.get("conflicts", [])):
-            fields(conflict, ("entry_id", "reason"))
+            fields(conflict, ("entry_id", "reason"), ("review", "journal"))
             text(conflict["entry_id"])
             text(conflict["reason"])
+            if conflict.get("review") is not None:
+                conflict_review(conflict["review"])
+            if conflict.get("journal") is not None:
+                conflict_journal(conflict["journal"])
         for upload in sequence(account.get("uploads", [])):
             fields(upload, ("entry_id", "remote_id", "parent_id", "generation", "state", "baseline",
                             "entry", "committed_generation"), ("attempt_generation", "write_denied"))

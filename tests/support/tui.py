@@ -249,11 +249,52 @@ try:
         key(b"\r")
         expect("Pending conflict")
         assert (root / "reapproved-drive" / "Documents" / "nested.txt").read_bytes() == b"keep this conflicting local save\n"
+        key(b"C")
+        expect("CONFLICT RESOLUTION")
+        expect("LOCAL | name: nested.txt")
+        expect("DRIVE | name: nested.txt")
+        expect("external-edit-v3")
+        key(b"l")
+        expect("KEEP LOCAL")
+        key(b"\x1b")
+        expect("l local / d Drive / b both")
+        key(b"d")
+        expect("KEEP DRIVE")
+        key(b"\x1b")
+        expect("l local / d Drive / b both")
+        key(b"b")
+        expect("KEEP BOTH")
+        key(b"\x1b")
+        expect("l local / d Drive / b both")
+        assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
+        resize(10, 80)
+        expect("CONFLICT RESOLUTION")
+        key(b"l")
+        expect("approval disabled")
+        key(b"y")
+        expect("approval disabled")
+        assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
+        resize(48, 160)
+        expect("KEEP LOCAL")
+        (root / "remote-version").write_text("newer-unreviewed-v4")
+        (root / "remote-bytes").write_bytes(b"newer unseen Drive edit\n")
+        key(b"y")
+        expect("newer-unreviewed-v4")
+        assert (root / "remote-bytes").read_bytes() == b"newer unseen Drive edit\n"
+        assert (root / "reapproved-drive" / "Documents" / "nested.txt").read_bytes() == b"keep this conflicting local save\n"
+        key(b"l")
+        expect("KEEP LOCAL")
+        key(b"y")
+        expect("No pending conflicts")
+        assert (root / "remote-bytes").read_bytes() == b"keep this conflicting local save\n"
+        assert (root / "reapproved-drive" / "Documents" / "nested.txt").read_bytes() == b"keep this conflicting local save\n"
+        key(b"C")
     key(b"U")
     expect("Unmounted - M mounts")
     close()
     print("Observed real TUI: cancellation, provider failure, activation review, cache-budget limitation, pagination, held-name metadata browsing, close/restart retention")
     if exercise_fuse:
+        print("Real FUSE/TUI evidence: opener retry and exact bytes; durable saves and uploads; persistent conflict after restart; C panel reviewed local/Drive identity and versions; Escape cancelled; 10x80 approval blocked; stale choice refreshed newer Drive state without overwrite; explicit keep-local synchronized exact bytes; safe unmount/remount. Not live Google/default desktop proof.")
         print("Real FUSE/TUI evidence: offline toggle/restart retention, cached bytes and pending saves, prompt ENETDOWN for uncached open, narrow-screen offline/auth pause, browser reconnect control and recovered upload; opener retry, exact remote bytes, persistent conflict; safe unmount/remount. Not live Google or default desktop application proof.")
     else:
         print("SKIPPED mounted-file/opener evidence: SYNCJETTY_SKIP_FUSE=1")

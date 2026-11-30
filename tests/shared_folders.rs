@@ -136,8 +136,15 @@ async fn shared_remote_moves_preserve_cached_identity_and_concurrent_edits_hold_
     let engine = open(&db, &cloud); engine.resume_mounts().await.unwrap(); mounted(&engine).await;
     let durable = engine.command(Command::Snapshot).await.unwrap();
     assert!(durable.accounts[0].conflicts.iter().any(|conflict| conflict.entry_id == "edit-file"));
+    assert_eq!(read(path.clone()).await, LOCAL);
+    cloud.0.lock().unwrap().uploads_unavailable = false;
+    cloud.0.lock().unwrap().downloads_unavailable = false;
+    let reviewed = engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: "edit-file".into() }).await.unwrap();
+    let review = reviewed.accounts[0].conflicts.iter().find(|conflict| conflict.entry_id == "edit-file").unwrap().review.clone().unwrap();
+    engine.command(Command::ResolveConflict { account_id: "alice".into(), entry_id: "edit-file".into(), review, choice: ConflictChoice::KeepLocal }).await.unwrap();
+    assert!(engine.command(Command::Snapshot).await.unwrap().accounts[0].conflicts.is_empty());
     assert_eq!(read(path).await, LOCAL);
-    assert_eq!(cloud.item("edit-file").bytes, REMOTE);
+    assert_eq!(cloud.item("edit-file").bytes, LOCAL);
     assert!(engine.shutdown().await);
 }
 
@@ -153,7 +160,12 @@ async fn shared_offline_saves_and_creates_survive_restart_without_bypassing_onli
     assert_eq!(read(editor.clone()).await, ORIGINAL);
     engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
     save(editor.clone(), LOCAL).await;
-    save(created.clone(), REMOTE).await;
+    let create_path = created.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(create_path).unwrap();
+        file.write_all(REMOTE).unwrap(); file.sync_all().unwrap();
+    }).await.unwrap();
     let pending = engine.command(Command::Snapshot).await.unwrap();
     assert!(pending.accounts[0].work_offline);
     assert_eq!(pending.accounts[0].uploads.iter().filter(|upload| !matches!(upload.state, UploadState::Uploaded)).count(), 2);

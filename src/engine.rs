@@ -9,6 +9,8 @@ mod stream;
 mod uploads;
 #[path = "discovery.rs"]
 mod discovery;
+#[path = "conflicts.rs"]
+mod conflicts;
 use discovery::{apply_observations, reconcile_observed_entry};
 
 #[derive(Clone)]
@@ -46,6 +48,7 @@ struct Shared {
     mounts: StdMutex<HashMap<String, MountedSession>>,
     lifecycle: Mutex<()>,
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+    transfers: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
     cache: PathBuf,
     sync: Mutex<()>,
@@ -156,7 +159,7 @@ impl Engine {
         let metadata = fs::symlink_metadata(&cache)?;
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, sync: Mutex::new(()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) })))
+        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, sync: Mutex::new(()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) })))
     }
 
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
@@ -180,6 +183,14 @@ impl Engine {
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::Snapshot => {},
+            Command::ReviewConflict { account_id, entry_id } => {
+                drop(state); self.conflict_owned(account_id, entry_id, None).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::ResolveConflict { account_id, entry_id, review, choice } => {
+                drop(state); self.conflict_owned(account_id, entry_id, Some((review, choice))).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::SetOffline { account_id, offline } => {
                 let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
                 account.work_offline = offline;
@@ -795,7 +806,7 @@ mod request_policy_tests {
             tokio::spawn(async move {
                 let credentials = Credentials { access_token: "controlled".into(), refresh_token: "controlled".into() };
                 let upload = UploadRequest { entry: Entry { id: "reserved".into(), name: "new-folder".into(), mime_type: "application/vnd.google-apps.folder".into(),
-                    parents: vec!["parent".into()], size: None, modified_time: None, version: None, content_revision: None }, expected_revision: None };
+                    parents: vec!["parent".into()], size: None, modified_time: None, version: None, content_revision: None, access: None }, expected_revision: None };
                 engine.provider_call("account", google.upload(&credentials, &upload, Path::new("/not-opened-for-folders"))).await
             })
         };

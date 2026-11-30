@@ -41,6 +41,7 @@ pub struct State {
     pub incomplete: bool,
     pub race_on_first_page: bool,
     listing: Option<Vec<Entry>>,
+    next_id: u64,
 }
 pub struct Cloud(pub Mutex<State>);
 impl Cloud {
@@ -49,7 +50,7 @@ impl Cloud {
         for (id, name, parent, folder) in [("root", "Root", "", true), ("folder", "Folder", "root", true), ("existing", "existing.bin", "root", false), ("safe", "safe.bin", "root", false)] {
             items.insert(id.into(), Item { metadata: RemoteFile { entry: entry(id, name, parent, folder), revision: "etag-1".into(), can_edit: true, can_add_children: true }, bytes: if folder { vec![] } else { ORIGINAL.to_vec() } });
         }
-        Arc::new(Self(Mutex::new(State { items, events: vec![], scope_error: None, list_error: None, changes_error: None, fail_cursor: None, downloads_unavailable: false, uploads_unavailable: false, inspections_unavailable: false, paginate: false, incomplete: false, race_on_first_page: false, listing: None })))
+        Arc::new(Self(Mutex::new(State { items, events: vec![], scope_error: None, list_error: None, changes_error: None, fail_cursor: None, downloads_unavailable: false, uploads_unavailable: false, inspections_unavailable: false, paginate: false, incomplete: false, race_on_first_page: false, listing: None, next_id: 0 })))
     }
     pub fn item(&self, id: &str) -> Item { self.0.lock().unwrap().items[id].clone() }
     pub fn add(&self, id: &str, name: &str) {
@@ -154,12 +155,22 @@ impl Drive for Cloud {
         };
         tokio::fs::write(destination, bytes).await.map_err(|_| ProviderError::Unavailable)
     }
+    async fn reserve_id(&self, _: &Credentials) -> Result<String, ProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.next_id += 1;
+        Ok(format!("reserved-{}", state.next_id))
+    }
     async fn upload(&self, _: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
         if self.0.lock().unwrap().uploads_unavailable { return Err(ProviderError::Unavailable); }
         let bytes = tokio::fs::read(source).await.map_err(|_| ProviderError::Unavailable)?;
         let mut s = self.0.lock().unwrap();
+        if request.expected_revision.is_none() {
+            if s.items.contains_key(&request.entry.id) { return Err(ProviderError::Conflict); }
+            let metadata = RemoteFile { entry: request.entry.clone(), revision: "etag-created".into(), can_edit: true, can_add_children: false };
+            s.items.insert(request.entry.id.clone(), Item { metadata, bytes: vec![] });
+        }
         let item = s.items.get_mut(&request.entry.id).ok_or(ProviderError::NotFound)?;
-        if request.expected_revision.as_deref() != Some(item.metadata.revision.as_str()) { return Err(ProviderError::Conflict); }
+        if request.expected_revision.as_deref().is_some_and(|expected| expected != item.metadata.revision) { return Err(ProviderError::Conflict); }
         item.bytes = bytes;
         item.metadata.entry = request.entry.clone();
         item.metadata.entry.content_revision = Some("checksum-upload".into());

@@ -111,6 +111,10 @@ impl Engine {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
             let listing = account.listings.iter().find(|l| l.folder_id == folder_id);
+            if !listing.is_some_and(Listing::namespace_available) && account.work_offline {
+                return Err(std::io::Error::from_raw_os_error(libc::ENETDOWN).into());
+            }
+            if !listing.is_some_and(Listing::namespace_available) && account.needs_reconnect { return Err(ProviderError::Unauthorized.into()); }
             let more = match listing {
                 Some(listing) if listing.namespace_available() => return Ok(listing.entries.iter().filter(|entry| listing.hold_reason(entry).is_none()).cloned().collect()),
                 Some(listing) if listing.state == Discovery::Loading => { drop(state); tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue; }
@@ -137,15 +141,15 @@ impl Engine {
                 }
                 state.snapshot.notice = Some(format!("Download failed: {error:#}. Open again to retry."));
                 let _ = state.persist();
-                Err(libc::EIO)
+                Err(uploads::filesystem_errno(error))
             }
         }
     }
     pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
         if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
         let (entry, remote_entry, cached) = {
-            let mut state = self.0.state.lock().await;
-            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("File not discovered in this account")?;
             let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap().clone();
             anyhow::ensure!(!entry.is_folder() && !entry.mime_type.starts_with("application/vnd.google-apps."), "Native documents and shortcuts are unsupported in this read-only slice");
@@ -158,11 +162,6 @@ impl Engine {
                 let id = remote_entry_id(account, parent).context("Parent identity is still pending upload")?;
                 if id != parent.as_str() { *parent = id.to_owned(); }
             }
-            if !cached {
-                account.downloads.retain(|d| d.entry_id != entry_id);
-                account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Downloading });
-                state.persist()?;
-            }
             (entry, remote_entry, cached)
         };
         let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, entry.content_revision.as_ref().or(entry.version.as_ref())))?));
@@ -173,6 +172,7 @@ impl Engine {
                 if file.metadata()?.len() == entry.size.as_deref().context("Missing file size")?.parse::<u64>()? { return Ok(file); }
             }
         }
+        self.network_available(account_id).await?;
         {
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -185,17 +185,8 @@ impl Engine {
         }
         let _ = fs::remove_file(&partial);
         let result = async {
-            let publication = self.0.publication.lock().await;
-            let store = self.0.dependencies.credentials.clone();
-            let id = account_id.to_owned();
-            let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await?.context("Unlock the desktop keyring and reconnect")?;
-            let credentials = self.0.dependencies.drive.refresh(&credentials).await.map_err(|error| anyhow::Error::new(error))?;
-            let store = self.0.dependencies.credentials.clone();
-            let id = account_id.to_owned();
-            let saved = credentials.clone();
-            tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
-            drop(publication);
-            self.0.dependencies.drive.download(&credentials, &remote_entry, &partial).await?;
+            let credentials = self.write_credentials(account_id).await?;
+            self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &remote_entry, &partial)).await?;
             let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
             let bytes = file.metadata()?.len();
             anyhow::ensure!(bytes == entry.size.as_deref().context("Missing file size")?.parse::<u64>()?, "Incomplete download; no contents published");
@@ -212,7 +203,7 @@ impl Engine {
             // Only bind an inspection to the exact downloaded metadata version and
             // real identity; a newer inspection must not become this copy's baseline.
             // Failure to inspect never invalidates a completed read.
-            if let Ok(remote) = self.0.dependencies.drive.inspect(&credentials, &remote_entry.id).await {
+            if let Ok(remote) = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_entry.id)).await {
                 if remote.entry == remote_entry {
                     let mut state = self.0.state.lock().await;
                     if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
@@ -289,29 +280,12 @@ impl Engine {
             if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
             entry.clone()
         };
-        let publication = self.0.publication.lock().await;
-        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned();
-        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
-        let refreshed = self.0.dependencies.drive.refresh(&credentials).await;
-        if matches!(refreshed, Err(ProviderError::Unauthorized)) {
-            let mut state = self.0.state.lock().await;
-            if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) { account.needs_reconnect = true; }
-            state.persist()?;
-        }
-        let credentials = refreshed?;
-        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned(); let saved = credentials.clone();
-        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
-        let result = self.0.dependencies.drive.native_document(&credentials, entry_id).await;
-        if matches!(result, Err(ProviderError::Unauthorized)) {
-            let mut state = self.0.state.lock().await;
-            if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) { account.needs_reconnect = true; }
-            state.persist()?;
-        }
-        let current = result.context("Google document unavailable; browser links do not provide offline editing")?;
+        let credentials = self.write_credentials(account_id).await?;
+        let current = self.provider_call(account_id, self.0.dependencies.drive.native_document(&credentials, entry_id)).await.context("Google document unavailable; browser links do not provide offline editing")?;
         anyhow::ensure!(current.id == expected.id && current.mime_type == expected.mime_type && current.parents == expected.parents && current.name == expected.name, "Document metadata changed; refresh before opening");
         anyhow::ensure!(self.native_link_available(account_id, entry_id).await, "Document or account mount changed while opening; retry");
+        self.network_available(account_id).await?;
         let url = current.native_url().context("Unsupported native document")?;
-        drop(publication);
         let mut child = tokio::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install xdg-utils and configure a browser")?;
         match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
             Ok(status) => anyhow::ensure!(status?.success(), "Browser rejected Google document"),

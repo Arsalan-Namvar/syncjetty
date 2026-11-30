@@ -355,3 +355,53 @@ async fn mounted_shared_drive_bytes_capabilities_pending_saves_conflicts_and_rem
     assert_eq!(read(create).await, REMOTE);
     assert!(engine.shutdown().await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_shared_drive_saves_and_creates_survive_restart_and_resume_scoped_uploads() {
+    if std::env::var_os("SYNCJETTY_SKIP_FUSE").is_some() { eprintln!("SKIPPED real FUSE acceptance by explicit SYNCJETTY_SKIP_FUSE"); return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Workspace::new();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("mount");
+    let engine = cloud.open(&database);
+    connect_metadata(&engine, &mount).await; mounted(&engine).await;
+    browse(&engine, "root", false).await;
+    browse(&engine, SHARED_DRIVES_ROOT, false).await;
+    browse(&engine, "team", false).await;
+    let discovered = browse(&engine, "team-folder", false).await;
+    let cursor = listing(&discovered, "team-folder").change_cursor.clone();
+    let parent = mount.join("Shared Drives/Engineering [team]/Projects");
+    let existing = parent.join("notes.bin");
+    let created = parent.join("offline.bin");
+    assert_eq!(read(existing.clone()).await, ORIGINAL);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    save(existing.clone(), LOCAL).await;
+    tokio::task::spawn_blocking({ let created = created.clone(); move || std::fs::write(created, REMOTE).unwrap() }).await.unwrap();
+    assert_eq!(read(existing.clone()).await, LOCAL);
+    assert_eq!(read(created.clone()).await, REMOTE);
+    assert_eq!(cloud.cloud.item("team-file").bytes, ORIGINAL);
+    let pending = engine.command(Command::Snapshot).await.unwrap();
+    let created_id = pending.accounts[0].uploads.iter().find(|upload| upload.entry.name == "offline.bin").unwrap().entry_id.clone();
+    assert!(pending.accounts[0].uploads.iter().all(|upload| upload.state != UploadState::Uploaded));
+    assert!(engine.shutdown().await); drop(engine);
+    let restarted = cloud.open(&database);
+    restarted.resume_mounts().await.unwrap(); mounted(&restarted).await;
+    let retained = restarted.command(Command::Snapshot).await.unwrap();
+    assert!(retained.accounts[0].work_offline);
+    assert_eq!(listing(&retained, "team-folder").change_cursor, cursor);
+    assert_eq!(read(existing.clone()).await, LOCAL);
+    assert_eq!(read(created.clone()).await, REMOTE);
+    assert_eq!(cloud.cloud.item("team-file").bytes, ORIGINAL);
+    restarted.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
+    restarted.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let uploaded = wait_for(&restarted, |snapshot| !snapshot.accounts[0].uploads.is_empty() && snapshot.accounts[0].uploads.iter().all(|upload| upload.state == UploadState::Uploaded)).await;
+    let remote_id = uploaded.accounts[0].uploads.iter().find(|upload| upload.entry_id == created_id).unwrap().remote_id.as_ref().unwrap();
+    assert_eq!(cloud.cloud.item("team-file").bytes, LOCAL);
+    let remote = cloud.cloud.item(remote_id);
+    assert_eq!(remote.bytes, REMOTE);
+    assert_eq!(remote.metadata.entry.parents, ["team-folder"]);
+    assert!(listing(&uploaded, "team-folder").change_cursor.as_ref().unwrap().starts_with("team:"));
+    assert_eq!(read(existing).await, LOCAL);
+    assert_eq!(read(created).await, REMOTE);
+    assert!(restarted.shutdown().await);
+}

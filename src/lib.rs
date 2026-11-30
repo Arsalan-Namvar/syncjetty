@@ -256,6 +256,8 @@ pub struct Account {
     pub cache_bytes: u64,
     pub activated: bool,
     pub needs_reconnect: bool,
+    #[serde(default)]
+    pub work_offline: bool,
     pub listings: Vec<Listing>,
     #[serde(default)]
     pub mount: MountState,
@@ -306,6 +308,7 @@ pub enum Command {
     InspectName { account_id: String, entry_id: String, destination: PathBuf },
     ReviewName { account_id: String, entry_id: String },
     SyncNow { account_id: String },
+    SetOffline { account_id: String, offline: bool },
     OpenNativePath { path: PathBuf },
     Snapshot,
 }

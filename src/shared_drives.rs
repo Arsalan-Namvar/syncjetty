@@ -69,7 +69,7 @@ impl Engine {
             let mut page = None;
             let mut seen = HashSet::new();
             loop {
-                let response = self.0.dependencies.drive.shared_drives(&credentials, page.as_deref()).await?;
+                let response = self.provider_call(account_id, self.0.dependencies.drive.shared_drives(&credentials, page.as_deref())).await?;
                 for drive in response.drives {
                     if drive.id.is_empty() || drive.id == SHARED_DRIVES_ROOT || drive.name.is_empty() || drives.iter().any(|known: &SharedDrive| known.id == drive.id) {
                         return Err(ProviderError::InvalidResponse);

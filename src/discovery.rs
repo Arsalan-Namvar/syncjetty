@@ -194,12 +194,12 @@ impl Engine {
                     while let Some(parent) = parents.pop() {
                         if known.contains(&parent) { connected = true; continue; }
                         if !visited.insert(parent.clone()) { accessible = false; break; }
-                        match self.0.dependencies.drive.inspect(credentials, &parent).await {
+                        match self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &parent)).await {
                             Ok(remote) if remote.entry.id == parent && remote.entry.is_folder() => {
                                 parents.extend(remote.entry.parents.iter().cloned());
                                 ancestors.push(remote.entry);
                             }
-                            Err(ProviderError::Unauthorized) => return Err(ProviderError::Unauthorized),
+                            Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => return Err(error),
                             _ => { accessible = false; break; }
                         }
                     }
@@ -252,7 +252,7 @@ impl Engine {
         loop {
             let next = {
                 let state = self.0.state.lock().await;
-                let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect) else { return; };
+                let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect && !account.work_offline) else { return; };
                 if account.listings.iter().any(|listing| listing.state == Discovery::Loading) { return; }
                 std::iter::once(&account.identity.root_id).chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| &entry.id))
                     .find(|id| id.as_str() != SHARED_DRIVES_ROOT && !visited.contains(*id) && remote_entry_id(account, id).is_some()
@@ -269,7 +269,9 @@ impl Engine {
                 if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
                 let snapshot = self.command(Command::Snapshot).await;
                 let Ok(snapshot) = snapshot else { return; };
-                let Some(listing) = snapshot.accounts.iter().find(|account| account.identity.id == account_id).and_then(|account| account.listings.iter().find(|listing| listing.folder_id == folder)) else { return; };
+                let Some(account) = snapshot.accounts.iter().find(|account| account.identity.id == account_id) else { return; };
+                if account.work_offline || account.needs_reconnect { return; }
+                let Some(listing) = account.listings.iter().find(|listing| listing.folder_id == folder) else { return; };
                 if listing.state == Discovery::Loading {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 } else if listing.next_page.is_some() || listing.replay_pending {

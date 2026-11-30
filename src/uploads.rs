@@ -34,10 +34,12 @@ impl Engine {
 
     pub(super) async fn write_credentials(&self, account: &str) -> Result<Credentials> {
         let _publication = self.0.publication.lock().await;
+        self.network_available(account).await?;
         let store = self.0.dependencies.credentials.clone();
         let id = account.to_owned();
         let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
-        let credentials = self.0.dependencies.drive.refresh(&credentials).await?;
+        let credentials = self.provider_call(account, self.0.dependencies.drive.refresh(&credentials)).await?;
+        self.network_available(account).await?;
         let store = self.0.dependencies.credentials.clone();
         let id = account.to_owned();
         let saved = credentials.clone();
@@ -54,7 +56,7 @@ impl Engine {
     }
 
     pub(super) async fn write_permission(&self, account_id: &str, entry_id: &str, folder: bool) -> Result<Option<RemoteFile>, i32> {
-        let (remote_id, reviewed_version, baseline) = {
+        let (remote_id, reviewed_version, baseline, known_remote) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
             if entry_id == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
@@ -68,13 +70,32 @@ impl Engine {
                 if account.conflicts.iter().any(|c| c.entry_id == entry_id) { return Err(libc::EBUSY); }
                 return Ok(upload.baseline.clone());
             }
-            let version = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id).and_then(|e| e.version.clone());
-            if let Some(baseline) = upload.and_then(|u| u.baseline.as_ref()).filter(|r| r.entry.version == version) { return Ok(Some(baseline.clone())); }
-            if let Some(remote) = remote.filter(|r| folder || r.entry.version == version) { return Ok(Some(remote.clone())); }
-            (remote_id.to_owned(), version, upload.and_then(|u| u.baseline.clone()))
+            let known = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id);
+            let version = known.and_then(|e| e.version.clone());
+            if let Some(baseline) = upload.and_then(|u| u.baseline.as_ref()) {
+                let unchanged = known.is_some_and(|entry| {
+                    baseline.entry.content_revision.is_some() && discovery::same_content(&baseline.entry, entry)
+                        && baseline.entry.name == entry.name
+                        && baseline.entry.parents.len() == entry.parents.len()
+                        && baseline.entry.parents.iter().zip(&entry.parents).all(|(remote, local)| remote_entry_id(account, local) == Some(remote.as_str()))
+                });
+                if baseline.entry.version == version || unchanged { return Ok(Some(baseline.clone())); }
+            }
+            if account.work_offline || account.needs_reconnect {
+                if let Some(remote) = remote.filter(|r| folder || r.entry.version == version) { return Ok(Some(remote.clone())); }
+            }
+            let known_remote = remote.filter(|r| folder || r.entry.version == version).cloned();
+            (remote_id.to_owned(), version, upload.and_then(|u| u.baseline.clone()), known_remote)
         };
-        let credentials = self.write_credentials(account_id).await.map_err(|_| libc::ENETDOWN)?;
-        let remote = self.0.dependencies.drive.inspect(&credentials, &remote_id).await.map_err(provider_errno)?;
+        let inspected = async {
+            let credentials = self.write_credentials(account_id).await.map_err(filesystem_errno)?;
+            self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_id)).await.map_err(provider_errno)
+        }.await;
+        let remote = match inspected {
+            Ok(remote) => remote,
+            Err(libc::ENETDOWN) => known_remote.ok_or(libc::ENETDOWN)?,
+            Err(error) => return Err(error),
+        };
         if if folder { !remote.can_add_children } else { !remote.can_edit } { return Err(libc::EACCES); }
         // A different tag never authorizes replacing reviewed bytes. Drive can
         // advance its output-only version while the strong resource tag is unchanged.
@@ -92,7 +113,7 @@ impl Engine {
     pub(crate) async fn filesystem_create(&self, account_id: &str, parent: &str, name: &str, folder: bool) -> Result<Entry, i32> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
         if parent == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
-        self.filesystem_listing(account_id, parent).await.map_err(|_| libc::EIO)?;
+        self.filesystem_listing(account_id, parent).await.map_err(filesystem_errno)?;
         {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
@@ -114,7 +135,10 @@ impl Engine {
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
         account.uploads.push(PendingUpload { entry_id: id.clone(), remote_id: None, parent_id: parent.into(), generation: 1, state: UploadState::Pending, baseline: None, entry: entry.clone(), committed_generation: 0, attempt_generation: None, write_denied: false });
         let listing = account.listings.iter_mut().find(|l| l.folder_id == parent).ok_or(libc::EIO)?;
-        listing.entries.push(entry.clone()); listing.refresh_namespace();
+        listing.entries.push(entry.clone());
+        // A local unique name stays usable even if remote discovery has failed.
+        listing.verified_names.insert(entry.id.clone(), entry.name.clone());
+        listing.refresh_namespace();
         if folder { account.listings.push(Listing { folder_id: id, entries: vec![], state: Discovery::Complete, next_page: None, last_success: None, incomplete: false, change_cursor: None, retry_cursor: None, replay_pending: false, namespace_verified: true, duplicate_names: Default::default(), represented_collisions: Default::default(), verified_names: Default::default() }); }
         state.persist().map_err(|_| libc::EIO)?;
         Ok(entry)
@@ -124,37 +148,17 @@ impl Engine {
         let entry = self.filesystem_entry(account_id, entry_id).await?;
         if entry.is_folder() { return Err(libc::EISDIR); }
         if entry.mime_type.starts_with("application/vnd.google-apps.") { return Err(libc::EOPNOTSUPP); }
-        let mut baseline = self.write_permission(account_id, entry_id, false).await?;
+        let baseline = self.write_permission(account_id, entry_id, false).await?;
         let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry_id.into())).or_default().clone();
         let _guard = lock.lock().await;
         let path = self.working_path(account_id, entry_id);
         let exists = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).is_some_and(|a| a.uploads.iter().any(|u| u.entry_id == entry_id));
         let clean = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).and_then(|a| a.uploads.iter().find(|u| u.entry_id == entry_id)).is_none_or(|u| matches!(u.state, UploadState::Uploaded));
-        let mut exists = exists;
-        if clean {
-            if let Ok(credentials) = self.write_credentials(account_id).await {
-                match self.0.dependencies.drive.inspect(&credentials, baseline.as_ref().map_or(entry_id, |r| r.entry.id.as_str())).await {
-                    Ok(remote) => {
-                        let mut state = self.0.state.lock().await;
-                        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
-                        account.remote_files.retain(|r| r.entry.id != remote.entry.id);
-                        account.remote_files.push(remote.clone());
-                        if !remote.can_edit { state.persist().map_err(|_| libc::EIO)?; return Err(libc::EACCES); }
-                        let reviewed = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id).is_some_and(|e| e.version == remote.entry.version);
-                        let changed = reviewed && account.uploads.iter().find(|u| u.entry_id == entry_id).is_some_and(|u| u.baseline.as_ref().is_none_or(|baseline| !same_upload_baseline(baseline, &remote)));
-                        if changed {
-                            exists = false;
-                        }
-                        if reviewed { baseline = Some(remote); }
-                        state.persist().map_err(|_| libc::EIO)?;
-                    }
-                    Err(ProviderError::Unavailable) => {},
-                    Err(error) => return Err(provider_errno(error)),
-                }
-            }
-        }
+        // The durable permission baseline authorizes local work. Revalidate on
+        // reconciliation, not before opening already cached bytes for editing.
+        let exists = exists && (!clean || self.local_content(account_id, entry_id).await.map_err(filesystem_errno)?.is_some());
         if !exists {
-            let source = self.download_content(account_id, entry_id).await.map_err(|_| libc::EIO)?;
+            let source = self.download_content(account_id, entry_id).await.map_err(filesystem_errno)?;
             let mut destination = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
             std::io::copy(&mut &source, &mut destination).map_err(io_errno)?;
             destination.sync_all().map_err(io_errno)?;
@@ -209,11 +213,12 @@ impl Engine {
         let Ok(_sync) = self.0.sync.try_lock() else { return; };
         let ids = {
             let state = self.0.state.lock().await;
-            let Some(account) = state.snapshot.accounts.iter().find(|a| a.identity.id == account && !a.needs_reconnect) else { return; };
+            let Some(account) = state.snapshot.accounts.iter().find(|a| a.identity.id == account && !a.needs_reconnect && !a.work_offline) else { return; };
             account.uploads.iter().filter(|u| !matches!(u.state, UploadState::Uploaded) && !account.conflicts.iter().any(|c| c.entry_id == u.entry_id) && !discovery::scope_held(account, &u.entry_id)).map(|u| u.entry_id.clone()).collect::<Vec<_>>()
         };
         for id in ids {
             if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
+            if self.network_available(account).await.is_err() { return; }
             if let Err(error) = self.upload_one(account, &id).await {
                 let mut state = self.0.state.lock().await;
                 if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account) {
@@ -243,6 +248,7 @@ impl Engine {
                 }
                 state.snapshot.notice = Some(format!("Upload retained locally: {error:#}"));
                 let _ = state.persist();
+                if error.downcast_ref::<ProviderError>().is_some_and(|error| matches!(error, ProviderError::Unauthorized | ProviderError::Unavailable)) { return; }
             }
         }
     }
@@ -259,7 +265,7 @@ impl Engine {
             } else { upload.parent_id.clone() }
         };
         if upload.baseline.is_none() && upload.write_denied {
-            let remote = self.0.dependencies.drive.inspect(&credentials, &parent).await?;
+            let remote = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &parent)).await?;
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
             account.remote_files.retain(|r| r.entry.id != parent);
@@ -271,14 +277,14 @@ impl Engine {
             if !remote.can_add_children { return Err(ProviderError::PermissionDenied("Parent folder does not permit creates".into()).into()); }
         }
         if upload.remote_id.is_none() {
-            let id = self.0.dependencies.drive.reserve_id(&credentials).await?;
+            let id = self.provider_call(account_id, self.0.dependencies.drive.reserve_id(&credentials)).await?;
             let mut state = self.0.state.lock().await;
             let pending = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).and_then(|a| a.uploads.iter_mut().find(|u| u.entry_id == entry_id)).context("Missing pending upload")?;
             pending.remote_id = Some(id.clone()); state.persist()?;
             upload.remote_id = Some(id);
         }
         let remote_id = upload.remote_id.clone().context("Missing remote identity")?;
-        let expected = match self.0.dependencies.drive.inspect(&credentials, &remote_id).await {
+        let expected = match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_id)).await {
             Ok(remote) => {
                 {
                     let mut state = self.0.state.lock().await;
@@ -295,8 +301,11 @@ impl Engine {
                     if remote.entry.name == upload.entry.name && remote.entry.parents == [parent.clone()] && mime_matches {
                         let verified = if remote.entry.is_folder() { true } else {
                             let verification = self.working_path(account_id, &format!("{entry_id}-verify"));
-                            let downloaded = self.0.dependencies.drive.download(&credentials, &remote.entry, &verification).await;
-                            let same = downloaded.is_ok() && files_equal(&snapshot, &verification)?;
+                            let downloaded = self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &remote.entry, &verification)).await;
+                            let same = match downloaded {
+                                Ok(()) => files_equal(&snapshot, &verification)?,
+                                Err(error) => { let _ = fs::remove_file(&verification); return Err(error.into()); }
+                            };
                             let _ = fs::remove_file(verification);
                             same
                         };
@@ -355,7 +364,7 @@ impl Engine {
         let mut entry = upload.entry.clone(); entry.id = remote_id;
         entry.parents = vec![if upload.parent_id.starts_with("local-") { parent } else { upload.parent_id.clone() }];
         if !entry.is_folder() { entry.size = Some(fs::metadata(&snapshot)?.len().to_string()); }
-        let result = self.0.dependencies.drive.upload(&credentials, &UploadRequest { entry, expected_revision: expected }, &snapshot).await;
+        let result = self.provider_call(account_id, self.0.dependencies.drive.upload(&credentials, &UploadRequest { entry, expected_revision: expected }, &snapshot)).await;
         let remote = result?;
         self.complete_upload(account_id, entry_id, upload.generation, remote).await?;
         let _ = fs::remove_file(&snapshot);
@@ -388,6 +397,10 @@ fn same_upload_baseline(left: &RemoteFile, right: &RemoteFile) -> bool {
 }
 
 fn io_errno(error: std::io::Error) -> i32 { error.raw_os_error().unwrap_or(libc::EIO) }
+pub(super) fn filesystem_errno(error: anyhow::Error) -> i32 {
+    if let Some(error) = error.downcast_ref::<std::io::Error>() { return error.raw_os_error().unwrap_or(libc::EIO); }
+    error.downcast_ref::<ProviderError>().cloned().map_or(libc::EIO, provider_errno)
+}
 fn provider_errno(error: ProviderError) -> i32 {
     match error { ProviderError::PermissionDenied(_) => libc::EACCES, ProviderError::NotFound => libc::ENOENT, ProviderError::Conflict => libc::EBUSY, ProviderError::Unavailable => libc::ENETDOWN, _ => libc::EIO }
 }

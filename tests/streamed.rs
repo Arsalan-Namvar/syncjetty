@@ -44,7 +44,7 @@ impl Drive for DriveFixture {
     async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
         let names = if folder == "folder" { vec![("nested", "nested.bin")] } else if page.is_none() { vec![("folder", "Folder"), ("first", "duplicate"), ("bad", "../unsafe"), ("file", "exact.bin")] } else { vec![("second", "duplicate"), ("denied", "denied.bin"), ("broken", "broken.bin")] };
-        Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()), content_revision: None }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
+        Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()), content_revision: None, access: None }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
     }
     async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         let (name, parent, folder) = match id {
@@ -57,7 +57,7 @@ impl Drive for DriveFixture {
             _ => return Err(ProviderError::NotFound),
         };
         Ok(RemoteFile {
-            entry: Entry { id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| CONTENT.len().to_string()), version: Some("1".into()), content_revision: None },
+            entry: Entry { id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| CONTENT.len().to_string()), version: Some("1".into()), content_revision: None, access: None },
             revision: "etag-1".into(), can_edit: true, can_add_children: true,
         })
     }
@@ -100,6 +100,7 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     mount_ready(&engine).await;
     let listed = tokio::task::spawn_blocking({ let mount = mount.clone(); move || std::fs::read_dir(mount).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>() }).await.unwrap();
     assert!(listed.contains(&"exact.bin".into()) && listed.contains(&"Folder".into()));
+    assert!(listed.contains(&"Shared with you".into()));
     assert!(!listed.contains(&"duplicate".into()) && !listed.contains(&"../unsafe".into()));
     assert_eq!(drive.transfers.load(Ordering::SeqCst), 0, "listing must not download contents");
     let snapshot = engine.command(Command::Snapshot).await.unwrap();

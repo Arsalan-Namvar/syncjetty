@@ -2,7 +2,7 @@ use std::process::Command;
 
 use syncjetty::{
     Account, ContentState, Discovery, Download, Entry, Identity, Listing, MountState,
-    PendingConflict, PendingUpload, RemoteFile, Snapshot, UploadState,
+    ConflictChoice, ConflictCopy, ConflictJournal, ConflictReview, PendingConflict, PendingUpload, RemoteFile, Snapshot, UploadState,
 };
 
 // Compile against the production model so public-status schema changes reach Python.
@@ -12,6 +12,7 @@ fn account_snapshot() -> Snapshot {
         parents: vec!["root".into()], modified_time: Some("2026-11-30T10:00:00Z".into()),
         size: Some("1".into()), version: Some("2".into()),
         content_revision: None,
+        access: Some(syncjetty::EntryAccess { shared_with_me: true, owners: vec!["owner@example.invalid".into()], can_edit: false, can_add_children: false }),
     };
     let mut entries = vec![entry.clone(), Entry { id: "entry-a".into(), name: "entry-a".into(), ..entry.clone() }];
     for (id, mime_type) in [
@@ -62,7 +63,19 @@ fn account_snapshot() -> Snapshot {
                 entry: Entry { id: "local-create".into(), name: "new-file".into(), ..entry },
                 ..upload
             }],
-            conflicts: vec![PendingConflict { entry_id: "entry-b".into(), reason: "Remote edit".into() }],
+            conflicts: vec![PendingConflict {
+                entry_id: "entry-b".into(), reason: "Remote edit".into(),
+                review: Some(ConflictReview { local: remote.entry.clone(), local_generation: 2, local_digest: "local-digest".into(), remote: remote.clone() }),
+                journal: Some(ConflictJournal {
+                    choice: ConflictChoice::KeepBoth,
+                    original: ConflictReview { local: remote.entry.clone(), local_generation: 2, local_digest: "local-digest".into(), remote: remote.clone() },
+                    local_source: "local-source".into(), drive_source: Some("drive-source".into()), drive_digest: Some("drive-digest".into()),
+                    drive_remote: Some(remote.clone()), original_attempt: Some(remote.clone()), original_result: None,
+                    rename_from: None, rename_result: None,
+                    copies: vec![ConflictCopy { source: "drive-source".into(), digest: "drive-digest".into(), remote: remote.clone(),
+                        entry: remote.entry.clone(), attempted: true, completed: None }],
+                }),
+            }],
             remote_files: vec![remote],
             discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
             shared_drives: vec![], shared_drive_check: None, shared_drive_error: None,

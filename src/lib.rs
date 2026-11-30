@@ -29,6 +29,7 @@ pub struct SharedDrivesPage {
     pub drives: Vec<SharedDrive>,
     pub next_page: Option<String>,
 }
+pub const SHARED_FOLDER_ID: &str = "syncjetty:shared-with-you";
 pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. Confirmed remote deletions remove nonconflicting streamed entries permanently; filesystem deletion is not yet supported.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -47,6 +48,14 @@ pub struct Credentials {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct EntryAccess {
+    pub shared_with_me: bool,
+    pub owners: Vec<String>,
+    pub can_edit: bool,
+    pub can_add_children: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -59,10 +68,15 @@ pub struct Entry {
     /// Provider checksum of ordinary-file contents, independent of metadata versions.
     #[serde(default)]
     pub content_revision: Option<String>,
+    #[serde(default)]
+    pub access: Option<EntryAccess>,
 }
 impl Entry {
     pub fn is_folder(&self) -> bool {
         self.mime_type == "application/vnd.google-apps.folder"
+    }
+    pub fn is_shared_root(&self) -> bool {
+        self.is_folder() && self.access.as_ref().is_some_and(|access| access.shared_with_me)
     }
     pub fn native_kind(&self) -> Option<(&'static str, &'static str, &'static str)> {
         match self.mime_type.as_str() {
@@ -246,8 +260,54 @@ pub struct PendingUpload {
     pub write_denied: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum ConflictChoice { KeepLocal, KeepDrive, KeepBoth }
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct ConflictReview {
+    pub local: Entry,
+    pub local_generation: u64,
+    pub local_digest: String,
+    pub remote: RemoteFile,
+}
+
+/// Durable intent and immutable sources survive uncertain provider completion.
 #[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct PendingConflict { pub entry_id: String, pub reason: String }
+pub struct ConflictJournal {
+    pub choice: ConflictChoice,
+    pub original: ConflictReview,
+    pub local_source: String,
+    pub copies: Vec<ConflictCopy>,
+    pub drive_source: Option<String>,
+    pub drive_digest: Option<String>,
+    pub drive_remote: Option<RemoteFile>,
+    #[serde(default)]
+    pub rename_from: Option<RemoteFile>,
+    #[serde(default)]
+    pub rename_result: Option<RemoteFile>,
+    pub original_attempt: Option<RemoteFile>,
+    pub original_result: Option<RemoteFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ConflictCopy {
+    pub source: String,
+    pub digest: String,
+    pub remote: RemoteFile,
+    pub entry: Entry,
+    pub attempted: bool,
+    pub completed: Option<RemoteFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PendingConflict {
+    pub entry_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ConflictReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<ConflictJournal>,
+}
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Account {
@@ -288,6 +348,14 @@ pub struct Account {
     pub change_scopes: HashMap<String, String>,
 }
 
+impl Account {
+    pub(crate) fn entry_hold(&self, listing: &Listing, entry: &Entry) -> Option<String> {
+        if listing.folder_id == self.identity.root_id && entry.mount_name() == "Shared with you" {
+            Some("Reserved streamed shared-section name; remote rename needed".into())
+        } else { listing.hold_reason(entry) }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
@@ -308,6 +376,8 @@ pub enum Command {
     InspectName { account_id: String, entry_id: String, destination: PathBuf },
     ReviewName { account_id: String, entry_id: String },
     SyncNow { account_id: String },
+    ReviewConflict { account_id: String, entry_id: String },
+    ResolveConflict { account_id: String, entry_id: String, review: ConflictReview, choice: ConflictChoice },
     SetOffline { account_id: String, offline: bool },
     OpenNativePath { path: PathBuf },
     Snapshot,
@@ -358,6 +428,9 @@ pub trait Drive: Send + Sync {
     /// Positively verify the selected folder's current identity and access.
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError>;
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError>;
+    async fn list_shared(&self, _credentials: &Credentials, _page: Option<&str>) -> Result<Page, ProviderError> {
+        Err(ProviderError::Configuration("Shared-folder discovery is unavailable for this provider".into()))
+    }
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError>;
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError>;
     async fn shared_drives(&self, _: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {

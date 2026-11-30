@@ -50,6 +50,10 @@ class PublicSnapshotContractTests(unittest.TestCase):
             self.assertIsNone(entries[identifier]["size"])
             self.assertIsNone(entries[identifier]["version"])
         self.assertEqual(entries["entry-b"]["modified_time"], "2026-11-30T10:00:00Z")
+        self.assertEqual(entries["entry-b"]["access"], {
+            "shared_with_me": True, "owners": ["owner@example.invalid"],
+            "can_edit": False, "can_add_children": False,
+        })
         failed, pending = account["uploads"]
         self.assertEqual(failed["state"], {"Failed": "Permission denied"})
         self.assertEqual(failed["attempt_generation"], 2)
@@ -64,7 +68,14 @@ class PublicSnapshotContractTests(unittest.TestCase):
         self.assertIsNone(pending["baseline"])
         self.assertIsNone(pending["attempt_generation"])
         self.assertFalse(pending["write_denied"])
-        self.assertEqual(account["conflicts"], [{"entry_id": "entry-b", "reason": "Remote edit"}])
+        conflict = account["conflicts"][0]
+        self.assertEqual(conflict["entry_id"], "entry-b")
+        self.assertEqual(conflict["reason"], "Remote edit")
+        self.assertEqual(conflict["review"]["local_generation"], 2)
+        self.assertEqual(conflict["review"]["remote"], failed["baseline"])
+        self.assertEqual(conflict["journal"]["choice"], "KeepBoth")
+        self.assertIsNone(conflict["journal"]["copies"][0]["completed"])
+        self.assertTrue(conflict["journal"]["copies"][0]["attempted"])
 
     def test_invalid_mutations_of_rust_snapshot_are_strictly_rejected(self):
         account = ("accounts", 0)
@@ -82,6 +93,9 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*listing, "entries", 2, "mime_type"), 42),
             ((*listing, "entries", 2, "secret"), "not-public"),
             ((*listing, "entries", 2, "parents"), [False]),
+            ((*listing, "entries", 0, "access", "owners"), [False]),
+            ((*listing, "entries", 0, "access", "can_edit"), "true"),
+            ((*listing, "entries", 0, "access", "secret"), "not-public"),
             ((*upload, "generation"), -1),
             ((*upload, "attempt_generation"), True),
             ((*upload, "committed_generation"), "1"),
@@ -95,6 +109,10 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*remote, "revision"), None),
             ((*account, "conflicts", 0, "reason"), None),
             ((*account, "conflicts", 0, "secret"), "not-public"),
+            ((*account, "conflicts", 0, "review", "local_generation"), -1),
+            ((*account, "conflicts", 0, "review", "secret"), "not-public"),
+            ((*account, "conflicts", 0, "journal", "choice"), "Unrecognized"),
+            ((*account, "conflicts", 0, "journal", "copies", 0, "attempted"), 1),
         ):
             with self.subTest(path=path):
                 snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))

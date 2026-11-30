@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, UploadRequest};
+use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, UploadRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -46,8 +46,8 @@ const MAX_SECRET: usize = 16 * 1024;
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
 const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum";
-const REMOTE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
+const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)";
+const REMOTE_FIELDS: &str = FILE_FIELDS;
 const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
 
 trait PolicySend {
@@ -572,7 +572,7 @@ impl Drive for Google {
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("q", query.as_str()),
-                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum),nextPageToken,incompleteSearch"),
+                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)),nextPageToken,incompleteSearch"),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
                 ("corpora", if drive_id.is_some() { "drive" } else { "user" }),
@@ -595,6 +595,41 @@ impl Drive for Google {
         }
         Ok(Page {
             entries: listing.files.into_iter().map(DriveFile::into_entry).collect(),
+            next_page: listing.next_page_token,
+            incomplete: listing.incomplete_search,
+        })
+    }
+
+    async fn list_shared(&self, credentials: &Credentials, page: Option<&str>) -> Result<Page, ProviderError> {
+        if page.is_some_and(|token| !valid_page_token(token)) {
+            return Err(ProviderError::InvalidResponse);
+        }
+        if credentials.access_token.is_empty() {
+            return Err(ProviderError::Unauthorized);
+        }
+        let mut request = self.client.get(format!("{}/files", self.drive_url()))
+            .bearer_auth(&credentials.access_token)
+            .query(&[
+                ("q", "sharedWithMe = true and mimeType = 'application/vnd.google-apps.folder' and trashed = false"),
+                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)),nextPageToken,incompleteSearch"),
+                ("pageSize", "1000"), ("spaces", "drive"), ("corpora", "user"),
+                ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true"),
+            ]);
+        if let Some(page) = page {
+            request = request.query(&[("pageToken", page)]);
+        }
+        let response = request.send().await.map_err(|_| ProviderError::Unavailable)?;
+        let listing: FileList = metadata_json(response).await?;
+        if listing.files.len() > 1000 || listing.files.iter().any(|file| {
+            !file.valid() || file.trashed || file.mime_type != "application/vnd.google-apps.folder"
+        }) || listing.next_page_token.as_ref().is_some_and(|token| !valid_page_token(token)) {
+            return Err(ProviderError::InvalidResponse);
+        }
+        Ok(Page {
+            entries: listing.files.into_iter().map(|mut file| {
+                file.shared_with_me = Some(true);
+                file.into_entry()
+            }).collect(),
             next_page: listing.next_page_token,
             incomplete: listing.incomplete_search,
         })
@@ -641,14 +676,13 @@ impl Drive for Google {
                 ("pageToken", cursor),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
-                ("restrictToMyDrive", if drive_id.is_some() { "false" } else { "true" }),
+                ("restrictToMyDrive", "false"),
                 ("includeRemoved", "true"),
-                ("includeItemsFromAllDrives", if drive_id.is_some() { "true" } else { "false" }),
-                ("fields", "changes(changeType,driveId,fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum)),nextPageToken,newStartPageToken"),
+                ("includeItemsFromAllDrives", "true"),
+                ("supportsAllDrives", "true"),
+                ("fields", "changes(changeType,driveId,fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren))),nextPageToken,newStartPageToken"),
             ]);
-        if let Some(drive_id) = drive_id {
-            request = request.query(&[("driveId", drive_id), ("supportsAllDrives", "true")]);
-        }
+        if let Some(drive_id) = drive_id { request = request.query(&[("driveId", drive_id)]); }
         let response = request.policy_send().await?;
         if matches!(response.status(), StatusCode::BAD_REQUEST | StatusCode::GONE) {
             return Err(ProviderError::Configuration(
@@ -668,7 +702,7 @@ impl Drive for Google {
             match change.change_type.as_deref() {
                 Some("drive") => {
                     let id = change.drive_id.ok_or(ProviderError::InvalidResponse)?;
-                    if !valid_id(&id) || Some(id.as_str()) != drive_id
+                    if !valid_id(&id) || drive_id.is_some_and(|drive_id| id != drive_id)
                         || change.file_id.is_some() || change.file.is_some()
                     {
                         return Err(ProviderError::InvalidResponse);
@@ -732,13 +766,14 @@ impl Drive for Google {
     async fn rename(&self, credentials: &Credentials, expected: &NameMetadata, name: &str) -> Result<Entry, ProviderError> {
         let revision = expected.revision.as_deref().filter(|value| strong_etag(value)).ok_or_else(|| ProviderError::Configuration("Google omitted a strong conditional rename ETag; inspection remains available, no rename attempted".into()))?;
         let current = self.name_metadata(credentials, &expected.entry.id).await?;
-        if current.entry != expected.entry || current.revision != expected.revision || !expected.can_rename || !current.can_rename { return Err(ProviderError::Configuration("Remote item changed or rename permission was removed; refresh before retrying".into())); }
+        if !expected.can_rename || !current.can_rename { return Err(ProviderError::PermissionDenied("Remote rename permission was removed; refresh before retrying".into())); }
+        if current.entry != expected.entry || current.revision != expected.revision { return Err(ProviderError::Conflict); }
         let response = self.client.patch(format!("{}/files/{}", self.drive_v2_url, expected.entry.id))
             .bearer_auth(&credentials.access_token).header(reqwest::header::IF_MATCH, revision)
             .query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
             .json(&serde_json::json!({"title":name})).policy_send().await?;
         if response.status() == StatusCode::PRECONDITION_FAILED {
-            return Err(ProviderError::Configuration("Remote item changed during rename; refresh before retrying".into()));
+            return Err(ProviderError::Conflict);
         }
         let metadata = parse_name_metadata(response, &expected.entry.id).await?;
         if metadata.entry.name != name || metadata.entry.parents != expected.entry.parents || metadata.entry.mime_type != expected.entry.mime_type {
@@ -1026,6 +1061,7 @@ struct V2Metadata {
     etag: Option<String>,
     sha256_checksum: Option<String>,
     md5_checksum: Option<String>,
+    #[serde(default)]
     capabilities: WriteCapabilities,
 }
 
@@ -1042,9 +1078,12 @@ impl V2Metadata {
             file: DriveFile { id: self.id, name: self.title, mime_type: self.mime_type,
                 parents: self.parents.into_iter().map(|parent| parent.id).collect(),
                 modified_time: self.modified_date, size: self.file_size, version: self.version,
-                trashed: self.labels.trashed, sha256_checksum: self.sha256_checksum, md5_checksum: self.md5_checksum },
-            capabilities: self.capabilities,
-        }.into_inspected(expected_id, revision)
+                trashed: self.labels.trashed, sha256_checksum: self.sha256_checksum, md5_checksum: self.md5_checksum,
+                shared_with_me: None, shared_with_me_time: None, owners: vec![], capabilities: Some(self.capabilities) },
+        }.into_inspected(expected_id, revision).map(|mut inspected| {
+            inspected.remote.entry.access = None;
+            inspected
+        })
     }
 }
 
@@ -1052,12 +1091,12 @@ impl V2Metadata {
 struct InspectedMetadata {
     #[serde(flatten)]
     file: DriveFile,
-    capabilities: WriteCapabilities,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct WriteCapabilities {
+    #[serde(default)]
     can_edit: bool,
     #[serde(default)]
     can_add_children: bool,
@@ -1079,11 +1118,13 @@ impl InspectedMetadata {
         if self.file.trashed {
             return Err(ProviderError::NotFound);
         }
+        let can_edit = self.file.capabilities.as_ref().is_some_and(|caps| {
+            caps.can_edit && (self.file.mime_type == "application/vnd.google-apps.folder" || caps.can_modify_content == Some(true))
+        });
+        let can_add_children = self.file.capabilities.as_ref().is_some_and(|caps| caps.can_add_children);
         let entry = self.file.into_entry();
-        let can_edit = self.capabilities.can_edit
-            && (entry.is_folder() || self.capabilities.can_modify_content == Some(true));
         Ok(InspectedFile {
-            remote: RemoteFile { entry, revision, can_edit, can_add_children: self.capabilities.can_add_children },
+            remote: RemoteFile { entry, revision, can_edit, can_add_children },
         })
     }
 }
@@ -1347,6 +1388,18 @@ struct DriveFile {
     sha256_checksum: Option<String>,
     md5_checksum: Option<String>,
     trashed: bool,
+    shared_with_me: Option<bool>,
+    shared_with_me_time: Option<String>,
+    #[serde(default)]
+    owners: Vec<DriveOwner>,
+    capabilities: Option<WriteCapabilities>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveOwner {
+    display_name: Option<String>,
+    email_address: Option<String>,
 }
 
 impl DriveFile {
@@ -1357,6 +1410,17 @@ impl DriveFile {
 
     fn into_entry(self) -> Entry {
         Entry {
+            access: (self.shared_with_me.is_some() || self.shared_with_me_time.is_some() || self.capabilities.is_some() || !self.owners.is_empty()).then(|| EntryAccess {
+                shared_with_me: self.shared_with_me.unwrap_or(self.shared_with_me_time.is_some()),
+                owners: self.owners.into_iter().filter_map(|owner| match (owner.display_name, owner.email_address) {
+                    (Some(name), Some(email)) if !name.is_empty() && !email.is_empty() => Some(format!("{name} <{email}>")),
+                    (Some(name), _) if !name.is_empty() => Some(name),
+                    (_, Some(email)) if !email.is_empty() => Some(email),
+                    _ => None,
+                }).collect(),
+                can_edit: self.capabilities.as_ref().is_some_and(|caps| caps.can_edit && caps.can_modify_content == Some(true)),
+                can_add_children: self.capabilities.as_ref().is_some_and(|caps| caps.can_add_children),
+            }),
             content_revision: content_revision(&self.mime_type, self.sha256_checksum, self.md5_checksum),
             id: self.id,
             name: self.name,
@@ -1595,7 +1659,7 @@ mod upload_tests {
 
     fn upload_request(create: bool) -> UploadRequest {
         UploadRequest { entry: Entry { id: "reserved-id".into(), name: "note.txt".into(), mime_type: "text/plain".into(),
-            parents: vec!["parent".into()], modified_time: None, size: Some("3".into()), version: if create { None } else { Some("7".into()) }, content_revision: None },
+            parents: vec!["parent".into()], modified_time: None, size: Some("3".into()), version: if create { None } else { Some("7".into()) }, content_revision: None, access: None },
             expected_revision: if create { None } else { Some("\"etag-7\"".into()) } }
     }
 
@@ -2003,6 +2067,7 @@ async fn parse_name_metadata(response: Response, id: &str) -> Result<NameMetadat
             id: file.id, name: file.title, mime_type: file.mime_type,
             parents: file.parents.into_iter().map(|parent| parent.id).collect(),
             modified_time: file.modified_date, size: file.file_size, version: file.version,
+            access: None,
         },
         can_rename: file.capabilities.can_rename,
         can_download: file.capabilities.can_download,
@@ -2097,7 +2162,7 @@ mod name_metadata_tests {
     async fn changed_etag_without_visible_metadata_change_blocks_patch() {
         let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"concurrent\"")))]).await;
         let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
-        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("refresh before retrying"));
+        assert!(matches!(google.rename(&credentials(), &metadata, "changed").await, Err(ProviderError::Conflict)));
         assert_eq!(server.await.unwrap().len(), 2);
     }
 
@@ -2125,7 +2190,7 @@ mod name_metadata_tests {
     async fn stale_patch_precondition_fails_without_unconditional_retry() {
         let (google, server) = server(vec![(200, file("same", Some("\"base\""))), (200, file("same", Some("\"base\""))), (412, "{}".into())]).await;
         let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
-        assert!(google.rename(&credentials(), &metadata, "changed").await.unwrap_err().to_string().contains("changed during rename"));
+        assert!(matches!(google.rename(&credentials(), &metadata, "changed").await, Err(ProviderError::Conflict)));
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
@@ -2305,7 +2370,6 @@ mod discovery_tests {
             (Some("team-a"), json!({"changeType":"drive", "driveId":"team-b", "removed":true})),
             (Some("team-a"), json!({"changeType":"drive", "driveId":"bad/id"})),
             (Some("team-a"), json!({"changeType":"drive", "removed":true})),
-            (None, json!({"changeType":"drive", "driveId":"team-a", "removed":true})),
             (Some("team-a"), json!({"changeType":"drive", "driveId":"team-a", "fileId":"held"})),
             (Some("team-a"), json!({"changeType":"unknown", "fileId":"held", "file":file("held", false)})),
             (Some("team-a"), json!({"changeType":"file", "driveId":"team-a", "removed":true})),
@@ -2318,6 +2382,25 @@ mod discovery_tests {
                 Err(ProviderError::InvalidResponse)));
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn user_change_log_accepts_shared_drive_events_without_losing_file_changes() {
+        let (google, task) = server(vec![(200, json!({"changes":[
+            {"changeType":"drive", "driveId":"team-a"},
+            {"changeType":"drive", "driveId":"team-b", "removed":true},
+            {"changeType":"file", "fileId":"held", "file":file("held", false)}
+        ], "newStartPageToken":"user-next"}))]).await;
+        let page = google.drive_changes(&credentials(), "user-start", None).await.unwrap();
+        assert_eq!(page.new_start.as_deref(), Some("user-next"));
+        assert_eq!(page.changes.len(), 2);
+        assert_eq!(page.changes[0].id, "team-b");
+        assert!(page.changes[0].removed && page.changes[0].entry.is_none());
+        assert_eq!(page.changes[1].id, "held");
+        assert!(page.changes[1].entry.is_some());
+        let requests = task.await.unwrap();
+        assert_eq!(query(&requests[0])["restrictToMyDrive"], "false");
+        assert_eq!(query(&requests[0])["includeItemsFromAllDrives"], "true");
     }
 
     #[tokio::test]
@@ -2561,5 +2644,82 @@ mod discovery_tests {
         assert_eq!(google.name_metadata(&credentials(), "held").await.unwrap().entry.content_revision, None);
         assert_eq!(google.inspect(&credentials(), "held").await.unwrap().entry.content_revision, None);
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shared_folder_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn shared_listing_preserves_real_parents_owners_permissions_and_pagination() {
+        let folder = json!({"id":"shared-root", "name":"Team", "mimeType":"application/vnd.google-apps.folder",
+            "parents":["inaccessible-owner-parent"], "trashed":false,
+            "sharedWithMeTime":"2026-11-30T10:00:00Z",
+            "owners":[{"displayName":"Owner", "emailAddress":"owner@example.com"}],
+            "capabilities":{"canEdit":true,"canAddChildren":true}});
+        let parentless = json!({"id":"parentless", "name":"Other", "mimeType":"application/vnd.google-apps.folder", "trashed":false});
+        let (mut google, task) = super::name_metadata_tests::server(vec![
+            (200, json!({"files":[folder],"nextPageToken":"shared-next","incompleteSearch":false}).to_string()),
+            (200, json!({"files":[parentless],"incompleteSearch":true}).to_string()),
+        ]).await;
+        google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+        google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        let credentials = Credentials { access_token:"shared-account".into(), refresh_token:String::new() };
+        let first = google.list_shared(&credentials, None).await.unwrap();
+        assert_eq!(first.next_page.as_deref(), Some("shared-next"));
+        let entry = &first.entries[0];
+        assert!(entry.is_shared_root());
+        assert_eq!(entry.parents, ["inaccessible-owner-parent"]);
+        assert_eq!(entry.access.as_ref().unwrap(), &EntryAccess { shared_with_me:true,
+            owners:vec!["Owner <owner@example.com>".into()], can_edit:false, can_add_children:true });
+        let second = google.list_shared(&credentials, first.next_page.as_deref()).await.unwrap();
+        assert!(second.incomplete);
+        assert!(second.entries[0].parents.is_empty());
+        assert_eq!(second.entries[0].access.as_ref().unwrap(), &EntryAccess {
+            shared_with_me:true, owners:vec![], can_edit:false, can_add_children:false });
+        let requests = task.await.unwrap();
+        for (index, request) in requests.iter().enumerate() {
+            assert!(request.starts_with("GET /drive/v3/files?"));
+            assert!(request.to_ascii_lowercase().contains("authorization: bearer shared-account\r\n"));
+            let target = request.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+            let url = Url::parse(&format!("http://controlled{target}")).unwrap();
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(query["q"], "sharedWithMe = true and mimeType = 'application/vnd.google-apps.folder' and trashed = false");
+            assert_eq!(query.get("pageToken").map(String::as_str), (index == 1).then_some("shared-next"));
+            for field in ["sharedWithMeTime", "owners(displayName,emailAddress)", "canModifyContent", "canAddChildren"] {
+                assert!(query["fields"].contains(field));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_listing_and_changes_keep_shared_access_and_require_both_write_capabilities() {
+        for (can_edit, can_modify_content, expected) in [(true,true,true),(true,false,false),(false,true,false)] {
+            let file = json!({"id":"child", "name":"notes.txt", "mimeType":"text/plain", "parents":["shared-root"],
+                "trashed":false,"sharedWithMeTime":"2026-11-30T10:00:00Z",
+                "owners":[{"emailAddress":"owner@example.com"}],
+                "capabilities":{"canEdit":can_edit,"canModifyContent":can_modify_content}});
+            let (mut google, task) = super::name_metadata_tests::server(vec![
+                (200, json!({"files":[file.clone()],"incompleteSearch":false}).to_string()),
+                (200, json!({"changes":[{"fileId":"child","file":file}],"newStartPageToken":"end"}).to_string()),
+            ]).await;
+            google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+            google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+            let credentials = Credentials { access_token:"shared-account".into(), refresh_token:String::new() };
+            let listed = google.list(&credentials,"shared-root",None).await.unwrap().entries.remove(0);
+            let changed = google.changes(&credentials,"cursor").await.unwrap().changes.remove(0).entry.unwrap();
+            assert_eq!(listed, changed);
+            let access = listed.access.unwrap();
+            assert!(access.shared_with_me);
+            assert_eq!(access.owners, ["owner@example.com"]);
+            assert_eq!(access.can_edit, expected);
+            assert!(!access.can_add_children);
+            let requests = task.await.unwrap();
+            assert!(requests[1].contains("restrictToMyDrive=false"));
+            assert!(requests[1].contains("includeItemsFromAllDrives=true"));
+            assert!(requests[1].contains("supportsAllDrives=true"));
+        }
     }
 }

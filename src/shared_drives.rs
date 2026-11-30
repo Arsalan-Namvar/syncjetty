@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn folder_entry(id: &str, name: &str, parent: &str) -> Entry {
-    Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![parent.into()], modified_time: None, size: None, version: None, content_revision: None }
+    Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![parent.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
 }
 
 pub(super) fn shared_drives_basename(account: &Account) -> String {

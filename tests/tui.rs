@@ -23,7 +23,7 @@ struct DriveFixture(AtomicUsize, AtomicUsize);
 #[async_trait]
 impl Drive for DriveFixture {
     async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
-        if matches!(folder, "my-root" | "folder" | "deep") { Ok(()) } else { Err(ProviderError::NotFound) }
+        if matches!(folder, "my-root" | "folder" | "deep" | "shared-edit" | "shared-read" | "shared-child" | "shared-read-child") { Ok(()) } else { Err(ProviderError::NotFound) }
     }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
     async fn changes(&self, credentials: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
@@ -39,10 +39,12 @@ impl Drive for DriveFixture {
         match self.0.fetch_add(1, Ordering::SeqCst) {
             0 => { cancel.cancelled().await; Err(ProviderError::Cancelled) },
             1 => Err(ProviderError::Unavailable),
-            _ => {
+            attempt => {
                 let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+                let reconnect = root.join("authorization-revoked").exists();
                 let _ = std::fs::remove_file(root.join("authorization-revoked"));
-                Ok((Identity { id: "alice".into(), email: "alice@example.test".into(), name: "名前-é-Alice".into(), root_id: "my-root".into() }, Credentials { access_token: "access".into(), refresh_token: "refresh".into() }))
+                let second_account = attempt > 2 && !reconnect;
+                Ok((Identity { id: if second_account { "bob" } else { "alice" }.into(), email: if second_account { "bob@example.test" } else { "alice@example.test" }.into(), name: "名前-é-Alice".into(), root_id: "my-root".into() }, Credentials { access_token: "access".into(), refresh_token: "refresh".into() }))
             },
         }
     }
@@ -55,13 +57,27 @@ impl Drive for DriveFixture {
         if entry.id != "nested" {
             return Err(ProviderError::Configuration("This fixture only serves nested.txt".into()));
         }
-        if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+        if self.1.fetch_add(1, Ordering::SeqCst) == 0 && !std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("remote-bytes").exists() {
             return Err(ProviderError::Unavailable);
         }
-        tokio::fs::write(destination, b"streamed bytes\0not metadata\n").await
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        let bytes = std::fs::read(root.join("remote-bytes")).unwrap_or_else(|_| b"streamed bytes\0not metadata\n".to_vec());
+        tokio::fs::write(destination, bytes).await
             .map_err(|error| ProviderError::Configuration(error.to_string()))
     }
     async fn inspect(&self, _: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {
+        if matches!(entry_id, "shared-edit" | "shared-read" | "shared-child" | "shared-read-child" | "shared-file") {
+            let (name, parent, writable, shared) = match entry_id {
+                "shared-edit" => ("Shared writable", "outside-root", true, true),
+                "shared-read" => ("Shared read-only", "outside-root", false, true),
+                "shared-child" => ("Shared nested", "shared-edit", true, false),
+                "shared-read-child" => ("Shared nested", "shared-read", false, false),
+                _ => ("shared-note.txt", "shared-child", false, false),
+            };
+            let mut entry = shared_entry(entry_id, name, parent, writable, shared);
+            if entry_id == "shared-file" { entry.mime_type = "text/plain".into(); }
+            return Ok(RemoteFile { entry, revision: "shared-v1".into(), can_edit: writable, can_add_children: writable });
+        }
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
         let deep_name = "long-breadcrumb-".repeat(40);
         let (name, parent, mime) = match entry_id {
@@ -75,7 +91,7 @@ impl Drive for DriveFixture {
         Ok(RemoteFile { entry: Entry { id: entry_id.into(), name: name.into(), mime_type: mime.into(),
             parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
             size: (entry_id == "nested").then(|| std::fs::metadata(root.join("remote-bytes")).map_or(28, |metadata| metadata.len()).to_string()),
-            modified_time: None, version: Some(version.clone()), content_revision: None }, revision: version, can_edit: true, can_add_children: true })
+            modified_time: None, version: Some(version.clone()), content_revision: None, access: None }, revision: version, can_edit: true, can_add_children: true })
     }
     async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
@@ -87,23 +103,41 @@ impl Drive for DriveFixture {
         tokio::fs::write(root.join("remote-version"), "fixture-v2").await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
         self.inspect(credentials, &request.entry.id).await
     }
+    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
+        Ok(Page { entries: vec![shared_entry("shared-edit", "Shared writable", "outside-root", true, true),
+            shared_entry("shared-read", "Shared read-only", "outside-root", false, true)], next_page: None, incomplete: false })
+    }
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
+        if matches!(folder, "shared-edit" | "shared-read" | "shared-child" | "shared-read-child") {
+            let entries = if matches!(folder, "shared-child" | "shared-read-child") {
+                let mut entry = shared_entry("shared-file", "shared-note.txt", folder, false, false);
+                entry.mime_type = "text/plain".into();
+                vec![entry]
+            } else { vec![shared_entry(if folder == "shared-edit" { "shared-child" } else { "shared-read-child" }, "Shared nested", folder, folder == "shared-edit", false)] };
+            return Ok(Page { entries, next_page: None, incomplete: false });
+        }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let (id, name, mime, next) = if folder == "deep" { ("deep-first", "viewport-first.txt", "text/plain", None) }
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }
             else if page.is_some() { ("second", "second-page.txt", "text/plain", None) }
             else { ("folder", "Documents", "application/vnd.google-apps.folder", Some("page-2".into())) };
-        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: match id { "nested" => Some("28".into()), "second" => Some("17".into()), _ => None }, modified_time: None, version: Some("fixture-v1".into()), content_revision: None }];
+        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: match id { "nested" => Some("28".into()), "second" => Some("17".into()), _ => None }, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None }];
         if id == "nested" {
             entries[0] = self.inspect(credentials, id).await?.entry;
         }
         if folder == "folder" {
-            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None });
+            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
         } else if folder == "deep" {
-            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None });
+            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
         }
         Ok(Page { entries, next_page: next, incomplete: false })
     }
+}
+
+fn shared_entry(id: &str, name: &str, parent: &str, writable: bool, shared_with_me: bool) -> Entry {
+    Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
+        parents: vec![parent.into()], size: None, modified_time: None, version: Some("shared-v1".into()), content_revision: None,
+        access: Some(EntryAccess { shared_with_me, owners: vec!["owner@example.test".into()], can_edit: writable, can_add_children: writable }) }
 }
 
 #[tokio::test]
@@ -132,7 +166,7 @@ impl SharedDriveFixture {
     fn entry(id: &str, name: &str, parent: &str) -> Entry {
         Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
             parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, size: None,
-            modified_time: None, version: Some("v1".into()), content_revision: None }
+            modified_time: None, version: Some("v1".into()), content_revision: None, access: None }
     }
 }
 #[async_trait]
@@ -286,5 +320,14 @@ finally:
 "#;
     let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path())
         .env("SYNCJETTY_TEST_SHARED_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn shared_folders_on_real_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = Process::new("python").arg("tests/support/shared_folders.py")
+        .arg(std::env::current_exe().unwrap()).arg(temp.path())
+        .env("SYNCJETTY_TEST_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }

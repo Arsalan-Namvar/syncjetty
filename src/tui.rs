@@ -1,4 +1,4 @@
-use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, SHARED_DRIVES_ROOT, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, Discovery, MountState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -33,8 +33,15 @@ struct Review {
     editing: Option<Field>,
     submitting: bool,
 }
-struct Reply { activation: bool, result: Result<Snapshot> }
+struct Reply { activation: bool, conflict: bool, result: Result<Snapshot> }
 
+struct ConflictConfirmation {
+    account_id: String,
+    entry_id: String,
+    review: ConflictReview,
+    choice: ConflictChoice,
+    submitting: bool,
+}
 struct View {
     snapshot: Snapshot,
     account: usize,
@@ -46,6 +53,11 @@ struct View {
     resolution_panel: bool,
     error: Option<String>,
     review_visible: bool,
+    conflicts_panel: bool,
+    conflict_selected: usize,
+    conflict_scroll: usize,
+    conflict_confirmation: Option<ConflictConfirmation>,
+    conflict_visible: bool,
 }
 
 impl View {
@@ -82,8 +94,60 @@ impl View {
             self.requested.insert((account_id, folder_id));
         }
     }
+    fn review_conflict(&mut self, sender: &mpsc::Sender<Command>) {
+        if let Some(account) = self.account() {
+            if let Some(conflict) = account.conflicts.get(self.conflict_selected) {
+                self.send(sender, Command::ReviewConflict { account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone() });
+            }
+        }
+    }
     fn key(&mut self, key: KeyEvent, sender: &mpsc::Sender<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
+        if self.conflicts_panel {
+            if key.code == KeyCode::Char('q') { return false; }
+            if let Some(confirmation) = self.conflict_confirmation.as_ref() {
+                match key.code {
+                    KeyCode::Esc if !confirmation.submitting => self.conflict_confirmation = None,
+                    KeyCode::Char('y') if !confirmation.submitting => {
+                        if !self.conflict_visible {
+                            self.error = Some("Enlarge terminal to read the complete conflict confirmation; nothing applied".into());
+                        } else {
+                            let command = Command::ResolveConflict { account_id: confirmation.account_id.clone(), entry_id: confirmation.entry_id.clone(), review: confirmation.review.clone(), choice: confirmation.choice };
+                            if self.send(sender, command) { self.conflict_confirmation.as_mut().unwrap().submitting = true; }
+                        }
+                    }
+                    _ => {},
+                }
+                return true;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('C') => self.conflicts_panel = false,
+                KeyCode::Up | KeyCode::Down => {
+                    let count = self.account().map_or(0, |account| account.conflicts.len());
+                    self.conflict_selected = if key.code == KeyCode::Up { self.conflict_selected.saturating_sub(1) }
+                        else { (self.conflict_selected + 1).min(count.saturating_sub(1)) };
+                    self.conflict_scroll = 0;
+                    self.review_conflict(sender);
+                }
+                KeyCode::PageUp => self.conflict_scroll = self.conflict_scroll.saturating_sub(5),
+                KeyCode::PageDown => self.conflict_scroll = self.conflict_scroll.saturating_add(5),
+                KeyCode::Char('f') => self.review_conflict(sender),
+                KeyCode::Char('l' | 'd' | 'b') => {
+                    if let Some(account) = self.account() {
+                        if let Some(conflict) = account.conflicts.get(self.conflict_selected) {
+                            if let Some(review) = &conflict.review {
+                                self.conflict_confirmation = Some(ConflictConfirmation {
+                                    account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone(), review: review.clone(),
+                                    choice: match key.code { KeyCode::Char('l') => ConflictChoice::KeepLocal, KeyCode::Char('d') => ConflictChoice::KeepDrive, _ => ConflictChoice::KeepBoth }, submitting: false,
+                                });
+                            } else { self.error = Some("Press f to review current local and Drive states before choosing".into()); }
+                        }
+                    }
+                }
+                _ => {},
+            }
+            return true;
+        }
         if let Some((account, entry, inspect, text)) = self.resolution.as_mut() {
             match key.code {
                 KeyCode::Esc => self.resolution = None,
@@ -113,6 +177,12 @@ impl View {
             return true;
         }
         match key.code {
+            KeyCode::Char('C') => {
+                self.conflicts_panel = true;
+                self.conflict_selected = 0;
+                self.conflict_scroll = 0;
+                self.review_conflict(sender);
+            }
             KeyCode::Char('q') => return false,
             KeyCode::Char('N') => {
                 self.resolution_panel = !self.resolution_panel;
@@ -146,6 +216,16 @@ impl View {
                 if count > 0 {
                     self.account = if key.code == KeyCode::BackTab { (self.account + count - 1) % count } else { (self.account + 1) % count };
                     self.selected = 0; self.review = None; self.review();
+                }
+            }
+            KeyCode::Char('h') => {
+                if let Some(account) = self.account() {
+                    let shared = self.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID);
+                    let root = if shared { (account.identity.root_id.clone(), "My Drive".into()) }
+                        else { (SHARED_FOLDER_ID.to_owned(), "Shared with you".into()) };
+                    self.folders.insert(account.identity.id.clone(), vec![root]);
+                    self.selected = 0;
+                    self.browse(sender, false);
                 }
             }
             KeyCode::Char('m') => {
@@ -358,14 +438,96 @@ fn shared_status(view: &View, account: &Account, folder: &str, selected: Option<
     lines
 }
 
+fn entry_hold(account: &Account, _folder: &str, listing: &crate::Listing, entry: &crate::Entry) -> Option<String> {
+    account.entry_hold(listing, entry)
+}
+
+fn entry_permissions(entry: &crate::Entry) -> &'static str {
+    match &entry.access {
+        None => "Permissions unknown; refresh or ask owner before writing",
+        Some(access) if !access.can_edit && !access.can_add_children => "Read-only; pin later. Ask owner for edit/add permission",
+        Some(access) if entry.is_folder() && !access.can_add_children => "Can edit; cannot add children. Ask owner for add permission",
+        Some(access) if !access.can_edit => "Can add children; cannot edit. Ask owner for edit permission",
+        Some(_) => "Can edit and add children",
+    }
+}
+
+fn entry_owners(entry: &crate::Entry) -> String {
+    format!("Owners: {}", entry.access.as_ref().filter(|access| !access.owners.is_empty())
+        .map(|access| access.owners.join(", ")).unwrap_or_else(|| "unknown".into()))
+}
+
+fn conflict_choice(choice: ConflictChoice) -> &'static str {
+    match choice {
+        ConflictChoice::KeepLocal => "KEEP LOCAL: replace reviewed Drive contents with the local version",
+        ConflictChoice::KeepDrive => "KEEP DRIVE: replace local contents with the reviewed Drive version",
+        ConflictChoice::KeepBoth => "KEEP BOTH: local keeps its name; Drive copy gets a dated Drive-conflict suffix and collision counter",
+    }
+}
+
+fn conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
+    view.conflict_visible = false;
+    let mut lines = Vec::new();
+    wrap(&mut lines, "CONFLICT RESOLUTION | C/Esc close | Up/Down conflicts | f refresh | PgUp/PgDn details | q close TUI", width);
+    let Some(account) = view.account() else { return lines; };
+    let confirming = view.conflict_confirmation.as_ref();
+    wrap(&mut lines, &format!("Account: {} | stable ID: {}", account.identity.email, account.identity.id), width);
+    if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut lines, message, width); }
+    let index = view.conflict_selected.min(account.conflicts.len().saturating_sub(1));
+    let Some(conflict) = account.conflicts.get(index) else {
+        wrap(&mut lines, "No pending conflicts. Unrelated synchronization continues.", width);
+        return lines;
+    };
+    wrap(&mut lines, &format!("Conflict {}/{} | local entry ID: {}", index + 1, account.conflicts.len(), conflict.entry_id), width);
+    let mut details = Vec::new();
+    wrap(&mut details, &format!("Pending: {}", conflict.reason), width);
+    let review = confirming.map(|confirmation| &confirmation.review).or(conflict.review.as_ref());
+    if let Some(review) = review {
+        wrap(&mut details, &format!("LOCAL | name: {} | ID: {} | parents: {} | generation: {} | bytes: {} | SHA-256: {}",
+            review.local.name, review.local.id, review.local.parents.join(", "), review.local_generation, review.local.size.as_deref().unwrap_or("unknown"), review.local_digest), width);
+        wrap(&mut details, &format!("DRIVE | name: {} | ID: {} | parents: {} | version: {} | bytes: {} | modified: {} | validator: {}",
+            review.remote.entry.name, review.remote.entry.id, review.remote.entry.parents.join(", "), review.remote.entry.version.as_deref().unwrap_or("unknown"),
+            review.remote.entry.size.as_deref().unwrap_or("unknown"), review.remote.entry.modified_time.as_deref().unwrap_or("unknown"), review.remote.revision), width);
+        if let Some(confirmation) = confirming {
+            wrap(&mut details, conflict_choice(confirmation.choice), width);
+            wrap(&mut details, if confirmation.submitting { "Applying confirmed choice; conflict stays pending until all work is durable." }
+                else { "y explicitly confirms THESE states | Esc cancels without applying. Newer edits reject this choice." }, width);
+        } else {
+            wrap(&mut details, "l keep local | d keep Drive | b keep both | choice opens a separate confirmation", width);
+        }
+    } else {
+        wrap(&mut details, "Current review unavailable. f retries review; no choice can be applied. Deletion/access conflicts are held, not treated as two surviving versions.", width);
+    }
+    if confirming.is_some() {
+        lines.extend(details);
+        view.conflict_visible = width > 0 && lines.len() <= height && lines.iter().all(|line| UnicodeWidthStr::width(line.as_str()) <= width);
+        if !view.conflict_visible {
+            lines.truncate(height.saturating_sub(1));
+            lines.push("Enlarge terminal to read complete confirmation; approval disabled.".into());
+        }
+    } else {
+        lines = vec!["CONFLICT RESOLUTION | Up/Down select | f review | C/Esc close".into(),
+            format!("Account: {} | ID: {}", account.identity.email, account.identity.id),
+            format!("Selected {}/{} | ID: {} | l local / d Drive / b both", index + 1, account.conflicts.len(), conflict.entry_id)];
+        if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) {
+            lines.push(format!("Status: {message}"));
+        }
+        let available = height.saturating_sub(lines.len() + 1);
+        let offset = view.conflict_scroll.min(details.len().saturating_sub(available));
+        lines.extend(details.into_iter().skip(offset).take(available));
+        lines.push("PgUp/PgDn details; choices require full confirmation".into());
+    }
+    lines
+}
+
 fn draw(view: &mut View) -> Result<()> {
     let (width, height) = terminal::size()?;
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive and Shared Drives | durable local saves and background uploads",
-        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | q close interface",
-        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
+    for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
+        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | h My Drive/Shared with you | q close interface",
+        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | C conflicts | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
     view.review_visible = false;
@@ -381,7 +543,7 @@ fn draw(view: &mut View) -> Result<()> {
         wrap(&mut lines, connection_status(account), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
-            wrap(&mut lines, "Exposed storage: My Drive and Workspace Shared Drives streamed filesystem. My Drive paths are preserved; Shared Drives appear under Shared Drives. Reads download on demand; ordinary-file saves are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review. Permissions use inspected capabilities, not guessed membership roles.", width);
+            wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders and Workspace Shared Drives streamed filesystem. My Drive paths are preserved. Reads download on demand; ordinary-file saves require actual capabilities, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for explicit review. Permissions use inspected capabilities, not guessed membership roles.", width);
             wrap(&mut lines, DELETION_WARNING, width);
             wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
             wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); not enforced yet: downloaded contents are retained.", review.cache_gib), width);
@@ -409,6 +571,9 @@ fn draw(view: &mut View) -> Result<()> {
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
             wrap(&mut lines, &format!("Folder: {hierarchy} | stable ID: {folder}"), width);
+            if view.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID) {
+                wrap(&mut lines, &format!("Shared mount location: {} / Shared with you", account.mount_path.display()), width);
+            }
             let listing = account.listings.iter().find(|listing| listing.folder_id == folder);
             let selected_entry = listing.and_then(|listing| listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1))));
             let shared = shared_status(view, account, folder, selected_entry);
@@ -438,19 +603,21 @@ fn draw(view: &mut View) -> Result<()> {
                     wrap(&mut lines, &listing_check, width);
                     let selected_capabilities = selected_entry.map(|entry| capabilities(account, entry));
                     let selected_status = selected_entry.map(|entry| {
-                        let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
+                        let hold = entry_hold(account, folder, listing, entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
                         format!("Selected: {}{hold}", content_status(account, entry))
                     });
                     if let Some(entry) = selected_entry {
                         if view.resolution_panel {
                             wrap(&mut lines, "NAME RESOLUTION PANEL | N close | R rename remotely | D inspection copy", width);
                             wrap(&mut lines, &format!("Original remote name: {} | stable ID: {}", entry.name, entry.id), width);
-                            wrap(&mut lines, &listing.hold_reason(entry).unwrap_or_else(|| "Representable; no name hold".into()), width);
+                            wrap(&mut lines, &entry_hold(account, folder, listing, entry).unwrap_or_else(|| "Representable; no name hold".into()), width);
                             wrap(&mut lines, view.snapshot.notice.as_deref().unwrap_or("Checking remote permissions"), width);
                         }
                         wrap(&mut lines, &format!("Selected ID: {} | type: {} | size: {} | modified: {}", entry.id, entry.mime_type, entry.size.as_deref().unwrap_or("n/a"), entry.modified_time.as_deref().unwrap_or("unknown")), width);
                         if let Some(capabilities) = &selected_capabilities { wrap(&mut lines, capabilities, width); }
                         wrap(&mut lines, "Permissions are capability-based, not guessed membership roles; actions revalidate access.", width);
+                        wrap(&mut lines, &entry_owners(entry), width);
+                        wrap(&mut lines, entry_permissions(entry), width);
                         wrap(&mut lines, "Name resolution: R explicit remote rename | D inspection download to new local path. Permission is revalidated before action; owner restrictions never bypassed.", width);
                     }
                     if let Some(status) = &selected_status { wrap(&mut lines, status, width); }
@@ -462,10 +629,14 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "r browser reconnect | o offline/online | Tab account | q close".into(),
+                            "r browser reconnect | o offline/online | h My Drive/Shared with you | C conflicts | Tab account | q close".into(),
                             connection_status(account).into(),
                             format!("Mount: {mount} | g Shared Drives | Enter open | s sync | M mount | U unmount"),
                         ];
+                        if let Some(entry) = selected_entry.filter(|entry| entry.access.is_some()) {
+                            lines.push(entry_permissions(entry).into());
+                            lines.push(entry_owners(entry));
+                        }
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
@@ -488,7 +659,7 @@ fn draw(view: &mut View) -> Result<()> {
                             lines = vec!["NAME RESOLUTION PANEL | N close | R rename | D inspection".into()];
                             if let Some(entry) = selected_entry {
                                 lines.push(format!("ID: {} | name: {}", entry.id, entry.name));
-                                lines.push(listing.hold_reason(entry).unwrap_or_else(|| "No name hold".into()));
+                                lines.push(entry_hold(account, folder, listing, entry).unwrap_or_else(|| "No name hold".into()));
                             }
                             if let Some((_, _, inspect, text)) = &view.resolution {
                                 lines.push(format!("{}: {} | Enter confirms | Esc cancels", if *inspect { "Inspection destination" } else { "Rename on Google Drive" }, text));
@@ -501,7 +672,7 @@ fn draw(view: &mut View) -> Result<()> {
                     let selected = view.selected.min(listing.entries.len().saturating_sub(1));
                     let start = selected.saturating_sub(visible.saturating_sub(1));
                     for (index, entry) in listing.entries.iter().enumerate().skip(start).take(visible) {
-                        let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
+                        let hold = entry_hold(account, folder, listing, entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
                         lines.push(format!("{} {} {} | {}{hold}", if index == selected { ">" } else { " " }, if entry.is_folder() { "[folder]" } else { "[file]" }, entry.name, content_status(account, entry)));
                     }
                     if listing.entries.len() > visible { lines.push(format!("Scroll with Up/Down ({}/{})", selected + 1, listing.entries.len())); }
@@ -510,6 +681,9 @@ fn draw(view: &mut View) -> Result<()> {
         }
     } else {
         wrap(&mut lines, "No connected accounts. Press c to connect Google Drive (requires a provisioned Google OAuth client and desktop Secret Service).", width);
+    }
+    if view.conflicts_panel {
+        lines = conflict_lines(view, width, height);
     }
     let mut stdout = io::stdout().lock();
     queue!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
@@ -540,20 +714,26 @@ pub async fn run(client: Client) -> Result<()> {
                 _ = poll.tick() => Command::Snapshot,
             };
             let activation = matches!(command, Command::Activate { .. });
+            let conflict = matches!(command, Command::ResolveConflict { .. });
             let result = client.request(command).await;
-            if replies.send(Reply { activation, result }).await.is_err() { break; }
+            if replies.send(Reply { activation, conflict, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false };
+    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, conflict_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
             while let Ok(reply) = responses.try_recv() {
+                if reply.conflict { view.conflict_confirmation = None; }
                 if reply.activation {
                     if let Some(review) = view.review.as_mut() { review.submitting = false; }
                 }
                 match reply.result {
-                    Ok(snapshot) => { view.snapshot = snapshot; view.account = view.account.min(view.snapshot.accounts.len().saturating_sub(1)); }
+                    Ok(snapshot) => {
+                        view.snapshot = snapshot;
+                        view.account = view.account.min(view.snapshot.accounts.len().saturating_sub(1));
+                        view.conflict_selected = view.conflict_selected.min(view.account().map_or(0, |account| account.conflicts.len().saturating_sub(1)));
+                    }
                     Err(error) => view.error = Some(format!("{error:#}")),
                 }
             }

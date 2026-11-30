@@ -405,3 +405,34 @@ async fn offline_shared_drive_saves_and_creates_survive_restart_and_resume_scope
     assert_eq!(read(created).await, REMOTE);
     assert!(restarted.shutdown().await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_drive_conflict_resolution_preserves_both_versions_until_explicit_choice() {
+    if std::env::var_os("SYNCJETTY_SKIP_FUSE").is_some() { eprintln!("SKIPPED real FUSE acceptance by explicit SYNCJETTY_SKIP_FUSE"); return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Workspace::new();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("mount");
+    let engine = cloud.open(&database);
+    connect_metadata(&engine, &mount).await; mounted(&engine).await;
+    browse(&engine, "root", false).await;
+    browse(&engine, SHARED_DRIVES_ROOT, false).await;
+    browse(&engine, "team", false).await;
+    browse(&engine, "team-folder", false).await;
+    let path = mount.join("Shared Drives/Engineering [team]/Projects/notes.bin");
+    assert_eq!(read(path.clone()).await, ORIGINAL);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    save(path.clone(), LOCAL).await;
+    cloud.edit("team-file", REMOTE);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
+    wait_for(&engine, |snapshot| snapshot.accounts[0].conflicts.iter().any(|conflict| conflict.entry_id == "team-file")).await;
+    assert_eq!(read(path.clone()).await, LOCAL);
+    assert_eq!(cloud.cloud.item("team-file").bytes, REMOTE);
+    let reviewed = engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: "team-file".into() }).await.unwrap();
+    let review = reviewed.accounts[0].conflicts.iter().find(|conflict| conflict.entry_id == "team-file").unwrap().review.clone().unwrap();
+    engine.command(Command::ResolveConflict { account_id: "alice".into(), entry_id: "team-file".into(), review, choice: ConflictChoice::KeepLocal }).await.unwrap();
+    assert!(engine.command(Command::Snapshot).await.unwrap().accounts[0].conflicts.is_empty());
+    assert_eq!(cloud.cloud.item("team-file").bytes, LOCAL);
+    assert_eq!(read(path).await, LOCAL);
+    assert!(engine.shutdown().await);
+}

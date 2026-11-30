@@ -53,6 +53,7 @@ fn entry(id: &str, name: &str, parent: &str, folder: bool) -> Entry {
         parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
         modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()), version: Some("1".into()),
         content_revision: None,
+        access: None,
     }
 }
 impl Cloud {

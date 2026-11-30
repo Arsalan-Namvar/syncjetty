@@ -11,7 +11,7 @@ impl CredentialStore for Vault {
 }
 #[derive(Default)]
 struct Provider { denied: std::sync::atomic::AtomicBool, renamed: std::sync::atomic::AtomicBool, authorizations: std::sync::atomic::AtomicUsize }
-fn entry(id:&str,name:&str,mime:&str)->Entry {Entry{id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],modified_time:None,size:None,version:Some("1".into()),content_revision:None}}
+fn entry(id:&str,name:&str,mime:&str)->Entry {Entry{id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],modified_time:None,size:None,version:Some("1".into()),content_revision:None,access:None}}
 #[async_trait]
 impl Drive for Provider {
  async fn verify_scope(&self,_:&Credentials,folder:&str)->Result<(),ProviderError>{if folder=="root"{Ok(())}else{Err(ProviderError::NotFound)}}
@@ -30,7 +30,7 @@ async fn native_mount_links_preserve_identity_and_hold_emitted_collisions(){
  engine.command(Command::Activate{account_id:"account".into(),mount_path:mount.clone(),cache_bytes:DEFAULT_CACHE_BYTES,accept_deletion:true}).await.unwrap();
  for _ in 0..200 {let s=engine.command(Command::Snapshot).await.unwrap();if matches!(s.accounts[0].mount,MountState::Mounted){break}if let MountState::Failed(e)=&s.accounts[0].mount{panic!("{e}")}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
  let m=mount.clone();let names=tokio::task::spawn_blocking(move||std::fs::read_dir(m).unwrap().map(|e|e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>()).await.unwrap();
- assert_eq!(names.len(),3);for name in ["notes.txt.gdoc","budget.pdf.gsheet","talk.gslides"]{assert!(names.contains(&name.into()));}
+ assert_eq!(names.len(),4);for name in ["notes.txt.gdoc","budget.pdf.gsheet","talk.gslides","Shared with you"]{assert!(names.contains(&name.into()));}
  let m=mount.clone();let bytes=tokio::task::spawn_blocking(move||std::fs::read(m.join("notes.txt.gdoc")).unwrap()).await.unwrap();
  let link:serde_json::Value=serde_json::from_slice(&bytes).unwrap();assert_eq!(link["kind"],"Google Docs browser link");assert_eq!(link["account_id"],"account");assert_eq!(link["entry_id"],"doc");assert_eq!(link["url"],"https://docs.google.com/document/d/doc/edit");assert_eq!(link["offline_editing"],false);
  assert!(engine.command(Command::OpenNativePath{path:temp.path().join("outside.gdoc")}).await.is_err());

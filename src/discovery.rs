@@ -1,5 +1,14 @@
 use super::*;
 
+pub(super) fn shared_section(root: &str) -> Entry {
+    Entry { id: SHARED_FOLDER_ID.into(), name: "Shared with you".into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![root.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
+}
+
+pub(super) fn in_shared_scope(account: &Account, id: &str) -> bool {
+    id == SHARED_FOLDER_ID || account.listings.iter().find(|listing| listing.folder_id == SHARED_FOLDER_ID)
+        .is_some_and(|listing| listing.entries.iter().any(|entry| affected_entries(account, &entry.id).contains(id)))
+}
+
 // Checksums identify bytes; Drive's version/ETag also changes for names and permissions.
 pub(super) fn same_content(left: &Entry, right: &Entry) -> bool {
     left.mime_type == right.mime_type && left.size == right.size
@@ -33,6 +42,7 @@ pub(super) fn reconcile_observed_entry(account: &mut Account, entry: &mut Entry)
                 upload.entry.parents = entry.parents.clone();
                 upload.parent_id = entry.parents.first().cloned().unwrap_or_else(|| upload.parent_id.clone());
             }
+            account.uploads[index].entry.access = entry.access.clone();
             *entry = account.uploads[index].entry.clone();
         } else {
             entry.id = upload.entry_id.clone();
@@ -50,9 +60,11 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
     let mut affected = HashSet::from([id.to_owned()]);
     loop {
         let mut added = false;
-        for entry in account.listings.iter().flat_map(|listing| &listing.entries) {
-            if entry.parents.iter().any(|parent| affected.contains(parent)) {
-                added |= affected.insert(entry.id.clone());
+        for listing in &account.listings {
+            for entry in &listing.entries {
+                if affected.contains(&listing.folder_id) || entry.parents.iter().any(|parent| affected.contains(parent)) {
+                    added |= affected.insert(entry.id.clone());
+                }
             }
         }
         if !added { return affected; }
@@ -60,10 +72,10 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
 }
 
 pub(super) fn scope_held(account: &Account, id: &str) -> bool {
-    if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == account.identity.root_id || affected_entries(account, &listing.folder_id).contains(id))) { return true; }
+    if account.listings.iter().any(|listing| listing.incomplete && affected_entries(account, &listing.folder_id).contains(id)) { return true; }
     account.discovery_holds.keys().any(|held| {
         let local = mount_entry_id(account, held);
-        local == account.identity.root_id || affected_entries(account, local).contains(id)
+        affected_entries(account, local).contains(id)
     })
 }
 
@@ -120,6 +132,9 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
         }
         let Some(mut entry) = change.entry else { continue; };
         if id == account.identity.root_id { continue; }
+        if entry.is_shared_root() && !account.listings.iter().any(|listing| listing.folder_id == SHARED_FOLDER_ID) {
+            account.listings.push(Listing { folder_id: SHARED_FOLDER_ID.into(), entries: vec![], state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, retry_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default(), represented_collisions: Default::default() });
+        }
         if !account.listings.iter().any(|listing| listing.folder_id == id && listing.incomplete) {
             account.discovery_holds.remove(&id);
         }
@@ -132,7 +147,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
             }
         }
         // Only identities reachable from this account's streamed root enter its namespace.
-        let in_scope = entry.parents.iter().any(|parent| {
+        let in_scope = entry.is_shared_root() || entry.parents.iter().any(|parent| {
             let local = mount_entry_id(account, parent);
             local == account.identity.root_id || account.listings.iter().flat_map(|listing| &listing.entries).any(|entry| entry.id == local && entry.is_folder())
         });
@@ -152,7 +167,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
         reconcile_observed_entry(account, &mut entry);
         // A moved item disappears from the old parent without changing identity.
         for listing in &mut account.listings {
-            if entry.parents.contains(&listing.folder_id) {
+            if entry.parents.contains(&listing.folder_id) || (listing.folder_id == SHARED_FOLDER_ID && entry.is_shared_root()) {
                 merge_entries(&mut listing.entries, vec![entry.clone()]);
             } else {
                 listing.entries.retain(|known| known.id != entry.id);
@@ -180,6 +195,7 @@ impl Engine {
                     let mut visited = HashSet::new();
                     let mut accessible = true;
                     let mut connected = false;
+                    if entry.is_shared_root() { connected = true; parents.clear(); }
                     while let Some(parent) = parents.pop() {
                         if known.contains(&parent) { connected = true; continue; }
                         if !visited.insert(parent.clone()) { accessible = false; break; }
@@ -187,6 +203,7 @@ impl Engine {
                             Ok(remote) if remote.entry.id == parent && remote.entry.is_folder() => {
                                 parents.extend(remote.entry.parents.iter().cloned());
                                 ancestors.push(remote.entry);
+                                if ancestors.last().is_some_and(Entry::is_shared_root) { connected = true; parents.clear(); }
                             }
                             Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => return Err(error),
                             _ => { accessible = false; break; }
@@ -242,10 +259,10 @@ impl Engine {
                 let state = self.0.state.lock().await;
                 let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect && !account.work_offline) else { return; };
                 if account.listings.iter().any(|listing| listing.state == Discovery::Loading) { return; }
-                std::iter::once(&account.identity.root_id).chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| &entry.id))
+                [account.identity.root_id.as_str(), SHARED_FOLDER_ID].into_iter().chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| entry.id.as_str()))
                     .find(|id| !visited.contains(*id) && remote_entry_id(account, id).is_some()
-                        && account.listings.iter().find(|listing| &listing.folder_id == *id).is_none_or(|listing| listing.namespace_verified && listing.next_page.is_none()))
-                    .cloned()
+                        && account.listings.iter().find(|listing| listing.folder_id == *id).is_none_or(|listing| (listing.namespace_verified || listing.state == Discovery::NotStarted) && listing.next_page.is_none()))
+                    .map(str::to_owned)
             };
             let Some(folder) = next else { return; };
             visited.insert(folder.clone());

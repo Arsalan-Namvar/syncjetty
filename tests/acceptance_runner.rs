@@ -12,6 +12,7 @@ fn account_snapshot() -> Snapshot {
         parents: vec!["root".into()], modified_time: Some("2026-11-30T10:00:00Z".into()),
         size: Some("1".into()), version: Some("2".into()),
         content_revision: None,
+        access: Some(syncjetty::EntryAccess { shared_with_me: true, owners: vec!["owner@example.invalid".into()], can_edit: false, can_add_children: false }),
     };
     let mut entries = vec![entry.clone(), Entry { id: "entry-a".into(), name: "entry-a".into(), ..entry.clone() }];
     for (id, mime_type) in [

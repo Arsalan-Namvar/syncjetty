@@ -50,6 +50,10 @@ class PublicSnapshotContractTests(unittest.TestCase):
             self.assertIsNone(entries[identifier]["size"])
             self.assertIsNone(entries[identifier]["version"])
         self.assertEqual(entries["entry-b"]["modified_time"], "2026-11-30T10:00:00Z")
+        self.assertEqual(entries["entry-b"]["access"], {
+            "shared_with_me": True, "owners": ["owner@example.invalid"],
+            "can_edit": False, "can_add_children": False,
+        })
         failed, pending = account["uploads"]
         self.assertEqual(failed["state"], {"Failed": "Permission denied"})
         self.assertEqual(failed["attempt_generation"], 2)
@@ -89,6 +93,9 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*listing, "entries", 2, "mime_type"), 42),
             ((*listing, "entries", 2, "secret"), "not-public"),
             ((*listing, "entries", 2, "parents"), [False]),
+            ((*listing, "entries", 0, "access", "owners"), [False]),
+            ((*listing, "entries", 0, "access", "can_edit"), "true"),
+            ((*listing, "entries", 0, "access", "secret"), "not-public"),
             ((*upload, "generation"), -1),
             ((*upload, "attempt_generation"), True),
             ((*upload, "committed_generation"), "1"),

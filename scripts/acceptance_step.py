@@ -92,13 +92,20 @@ def public_snapshot(raw):
             raise ValueError("invalid public status state")
 
     def entry(value):
-        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version", "content_revision"))
+        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version", "content_revision", "access"))
         for key in ("id", "name", "mime_type"):
             text(value[key])
         for parent in sequence(value["parents"]):
             text(parent)
         for key in ("modified_time", "size", "version", "content_revision"):
             text(value.get(key), nullable=True)
+        access = value.get("access")
+        if access is not None:
+            fields(access, ("shared_with_me", "owners", "can_edit", "can_add_children"))
+            for key in ("shared_with_me", "can_edit", "can_add_children"):
+                boolean(access[key])
+            for owner in sequence(access["owners"]):
+                text(owner)
 
     def remote_file(value):
         fields(value, ("entry", "revision", "can_edit", "can_add_children"))

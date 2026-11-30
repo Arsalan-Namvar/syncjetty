@@ -201,16 +201,25 @@ impl Engine {
     }
 
     async fn verify_conflict_ancestry(&self, account_id: &str, credentials: &Credentials, parent: &str) -> Result<()> {
-        let root = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?.identity.root_id.clone();
-        self.0.dependencies.drive.verify_scope(credentials, &root).await?;
+        let (root, shared_roots) = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            (account.identity.root_id.clone(), account.listings.iter().filter(|listing| listing.folder_id == SHARED_FOLDER_ID)
+                .flat_map(|listing| &listing.entries).filter(|entry| entry.is_shared_root()).map(|entry| entry.id.clone()).collect::<HashSet<_>>())
+        };
         let mut next = parent.to_owned();
         let mut visited = HashSet::new();
         while next != root {
             anyhow::ensure!(visited.insert(next.clone()), "Drive ancestry is cyclic or uncertain");
-            let remote = self.0.dependencies.drive.inspect(credentials, &next).await?;
+            if shared_roots.contains(&next) {
+                self.provider_call(account_id, self.0.dependencies.drive.verify_scope(credentials, &next)).await?;
+                return Ok(());
+            }
+            let remote = self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &next)).await?;
             anyhow::ensure!(remote.entry.id == next && remote.entry.is_folder() && remote.entry.parents.len() == 1, "Drive ancestry is outside this account's streamed scope or uncertain");
             next = remote.entry.parents[0].clone();
         }
+        self.provider_call(account_id, self.0.dependencies.drive.verify_scope(credentials, &root)).await?;
         Ok(())
     }
 
@@ -486,6 +495,9 @@ fn atomic_install(source: &Path, destination: &Path) -> Result<()> {
 
 fn publish_resolved(account: &mut Account, entry_id: &str, generation: u64, remote: RemoteFile) {
     let mut local = remote.entry.clone();
+    if local.access.is_none() {
+        local.access = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id).and_then(|entry| entry.access.clone());
+    }
     local.id = entry_id.into();
     local.parents = local.parents.iter().map(|id| mount_entry_id(account, id).to_owned()).collect();
     let parent = local.parents[0].clone();

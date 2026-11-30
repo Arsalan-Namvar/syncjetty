@@ -68,6 +68,7 @@ fn entry(id: &str, name: &str, folder: bool) -> Entry {
         size: (!folder).then(|| ORIGINAL.len().to_string()),
         version: Some("initial".into()),
         content_revision: (!folder).then(|| "initial-content".into()),
+        access: None,
     }
 }
 impl Cloud {

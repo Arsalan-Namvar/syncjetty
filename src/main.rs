@@ -13,6 +13,12 @@ async fn main() {
 async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "tui".into());
+    if mode == "open-native" {
+        let path = args.next().map(std::path::PathBuf::from).ok_or_else(|| anyhow::anyhow!("Usage: syncjetty open-native <mounted-browser-link>"))?;
+        if args.next().is_some() { bail!("Expected one mounted browser-link path"); }
+        Client::new()?.request(Command::OpenNativePath { path }).await?;
+        return Ok(());
+    }
     if args.next().is_some() { bail!("Usage: syncjetty [tui|daemon|status|quit]"); }
     match mode.as_str() {
         "daemon" => {

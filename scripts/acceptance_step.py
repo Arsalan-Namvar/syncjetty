@@ -164,15 +164,16 @@ def public_snapshot(raw):
                 remote_file(upload["baseline"])
         for listing in sequence(account["listings"]):
             fields(listing, ("folder_id", "entries", "state", "next_page", "last_success"),
-                   ("change_cursor", "incomplete", "replay_pending", "namespace_verified", "duplicate_names", "verified_names"))
+                   ("change_cursor", "incomplete", "replay_pending", "namespace_verified", "duplicate_names", "verified_names", "represented_collisions"))
             text(listing["folder_id"])
             text(listing["next_page"], nullable=True)
             text(listing.get("change_cursor"), nullable=True)
             for key in ("incomplete", "replay_pending", "namespace_verified"):
                 if key in listing:
                     boolean(listing[key])
-            for name in sequence(listing.get("duplicate_names", [])):
-                text(name)
+            for key in ("duplicate_names", "represented_collisions"):
+                for name in sequence(listing.get(key, [])):
+                    text(name)
             verified = listing.get("verified_names", {})
             if not isinstance(verified, dict):
                 raise ValueError("invalid public status verified names")

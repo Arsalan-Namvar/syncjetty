@@ -240,6 +240,7 @@ fn content_status(account: &Account, entry: &crate::Entry) -> String {
         return upload_status(upload);
     }
     if entry.is_folder() { return "folder".into(); }
+    if let Some((_, _, kind)) = entry.native_kind() { return format!("{kind} | browser: {} | original: {} | mounted: {} | browser only; no offline editing or file pin/download", entry.native_url().unwrap_or_default(), entry.name, entry.mount_name()); }
     match account.downloads.iter().find(|download| download.entry_id == entry.id && download.version == entry.version).map(|download| &download.state) {
         Some(ContentState::Downloading) => "downloading".into(),
         Some(ContentState::Cached { bytes }) => format!("cached: {bytes} bytes"),

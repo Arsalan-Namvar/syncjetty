@@ -104,7 +104,7 @@ impl Engine {
         account.uploads.push(PendingUpload { entry_id: id.clone(), remote_id: None, parent_id: parent.into(), generation: 1, state: UploadState::Pending, baseline: None, entry: entry.clone(), committed_generation: 0, attempt_generation: None, write_denied: false });
         let listing = account.listings.iter_mut().find(|l| l.folder_id == parent).ok_or(libc::EIO)?;
         listing.entries.push(entry.clone()); listing.refresh_namespace();
-        if folder { account.listings.push(Listing { folder_id: id, entries: vec![], state: Discovery::Complete, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: true, duplicate_names: Default::default(), verified_names: Default::default() }); }
+        if folder { account.listings.push(Listing { folder_id: id, entries: vec![], state: Discovery::Complete, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: true, duplicate_names: Default::default(), represented_collisions: Default::default(), verified_names: Default::default() }); }
         state.persist().map_err(|_| libc::EIO)?;
         Ok(entry)
     }

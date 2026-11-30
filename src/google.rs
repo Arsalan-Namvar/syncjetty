@@ -455,6 +455,18 @@ impl Drive for Google {
         }
     }
 
+    async fn native_document(&self, credentials: &Credentials, id: &str) -> Result<Entry, ProviderError> {
+        if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
+        let response = self.client.get(format!("{DRIVE_URL}/files/{id}"))
+            .bearer_auth(&credentials.access_token)
+            .query(&[("fields", "id,name,mimeType,parents,modifiedTime,size,version,trashed"), ("supportsAllDrives", "true")])
+            .send().await.map_err(|_| ProviderError::Unavailable)?;
+        let file: DriveFile = metadata_json(response).await?;
+        if file.id != id || file.trashed { return Err(ProviderError::Configuration("Document is deleted or inaccessible".into())); }
+        let entry = file.into_entry();
+        if entry.native_kind().is_none() { return Err(ProviderError::Configuration("Entry is no longer a supported Google document; refresh metadata".into())); }
+        Ok(entry)
+    }
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         // Strict IDs exclude quote/backslash characters, so none can escape the
         // Drive query literal or introduce another query predicate.

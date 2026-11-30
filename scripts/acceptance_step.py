@@ -91,12 +91,28 @@ def public_snapshot(raw):
         elif value not in variants:
             raise ValueError("invalid public status state")
 
+    def entry(value):
+        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version",))
+        for key in ("id", "name", "mime_type"):
+            text(value[key])
+        for parent in sequence(value["parents"]):
+            text(parent)
+        for key in ("modified_time", "size", "version"):
+            text(value.get(key), nullable=True)
+
+    def remote_file(value):
+        fields(value, ("entry", "revision", "can_edit", "can_add_children"))
+        entry(value["entry"])
+        text(value["revision"])
+        boolean(value["can_edit"])
+        boolean(value["can_add_children"])
+
     fields(snapshot, ("accounts", "authorizing", "notice"))
     boolean(snapshot["authorizing"])
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("mount", "mount_identity", "downloads"))
+               ("mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -124,6 +140,28 @@ def public_snapshot(raw):
                 natural(content["Cached"]["bytes"])
             else:
                 variant_state(content, ("Downloading",))
+        for remote in sequence(account.get("remote_files", [])):
+            remote_file(remote)
+        for conflict in sequence(account.get("conflicts", [])):
+            fields(conflict, ("entry_id", "reason"))
+            text(conflict["entry_id"])
+            text(conflict["reason"])
+        for upload in sequence(account.get("uploads", [])):
+            fields(upload, ("entry_id", "remote_id", "parent_id", "generation", "state", "baseline",
+                            "entry", "committed_generation"), ("attempt_generation", "write_denied"))
+            for key in ("entry_id", "parent_id"):
+                text(upload[key])
+            text(upload["remote_id"], nullable=True)
+            for key in ("generation", "committed_generation"):
+                natural(upload[key])
+            if upload.get("attempt_generation") is not None:
+                natural(upload["attempt_generation"])
+            if "write_denied" in upload:
+                boolean(upload["write_denied"])
+            variant_state(upload["state"], ("Pending", "Uploading", "Uploaded"))
+            entry(upload["entry"])
+            if upload["baseline"] is not None:
+                remote_file(upload["baseline"])
         for listing in sequence(account["listings"]):
             fields(listing, ("folder_id", "entries", "state", "next_page", "last_success"),
                    ("change_cursor", "incomplete", "replay_pending", "namespace_verified", "duplicate_names", "verified_names", "represented_collisions"))
@@ -152,15 +190,8 @@ def public_snapshot(raw):
                 text(state["Failed"])
             elif state not in ("NotStarted", "Loading", "Partial", "Complete"):
                 raise ValueError("invalid public status discovery state")
-            for entry in sequence(listing["entries"]):
-                fields(entry, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version",))
-                for key in ("id", "name", "mime_type"):
-                    text(entry[key])
-                for parent in sequence(entry["parents"]):
-                    text(parent)
-                text(entry["modified_time"], nullable=True)
-                text(entry["size"], nullable=True)
-                text(entry.get("version"), nullable=True)
+            for item in sequence(listing["entries"]):
+                entry(item)
     return snapshot
 
 

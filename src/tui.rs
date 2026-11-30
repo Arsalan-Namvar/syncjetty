@@ -1,4 +1,4 @@
-use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, Snapshot, ipc::Client};
+use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -182,6 +182,11 @@ impl View {
             }
             KeyCode::Char('n') => self.browse(sender, true),
             KeyCode::Char('f') => self.browse(sender, false),
+            KeyCode::Char('s') => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    self.send(sender, Command::SyncNow { account_id: account.identity.id.clone() });
+                }
+            }
             _ => {}
         }
         true
@@ -222,12 +227,18 @@ fn mount_status(account: &Account) -> String {
     match &account.mount {
         MountState::Unmounted => "Unmounted - M mounts streamed drive".into(),
         MountState::Mounting => "Mounting streamed drive; please wait".into(),
-        MountState::Mounted => "Mounted read-only - U safely unmounts".into(),
+        MountState::Mounted => "Mounted - U safely unmounts".into(),
         MountState::Failed(error) => format!("Mount failed: {error} - M retries; U safely unmounts"),
     }
 }
 
 fn content_status(account: &Account, entry: &crate::Entry) -> String {
+    if let Some(conflict) = account.conflicts.iter().find(|conflict| conflict.entry_id == entry.id) {
+        return format!("Pending conflict: {}; local contents retained; upload held for review", conflict.reason);
+    }
+    if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == entry.id || upload.remote_id.as_deref() == Some(entry.id.as_str())) {
+        return upload_status(upload);
+    }
     if entry.is_folder() { return "folder".into(); }
     if let Some((_, _, kind)) = entry.native_kind() { return format!("{kind} | browser: {} | original: {} | mounted: {} | browser only; no offline editing or file pin/download", entry.native_url().unwrap_or_default(), entry.name, entry.mount_name()); }
     match account.downloads.iter().find(|download| download.entry_id == entry.id && download.version == entry.version).map(|download| &download.state) {
@@ -238,14 +249,35 @@ fn content_status(account: &Account, entry: &crate::Entry) -> String {
     }
 }
 
+fn upload_status(upload: &crate::PendingUpload) -> String {
+    match &upload.state {
+        UploadState::Pending => "Pending upload - local save retained; not cloud complete".into(),
+        UploadState::Uploading => "Pending upload - uploading; not cloud complete".into(),
+        UploadState::Uploaded if upload.committed_generation == upload.generation => "Uploaded - cloud confirmed".into(),
+        UploadState::Uploaded => "Pending upload - newer local save not cloud complete".into(),
+        UploadState::Failed(error) => format!("Pending upload - upload failed: {error}; local contents retained; s retries"),
+    }
+}
+
+fn sync_status(account: &Account) -> Option<String> {
+    if let Some(conflict) = account.conflicts.first() {
+        let name = account.uploads.iter().find(|upload| upload.entry_id == conflict.entry_id)
+            .map_or(conflict.entry_id.as_str(), |upload| upload.entry.name.as_str());
+        return Some(format!("Pending conflict ({}): {name}: {}; local contents retained; upload held for review", account.conflicts.len(), conflict.reason));
+    }
+    account.uploads.iter().find(|upload| !matches!(upload.state, UploadState::Uploaded) || upload.committed_generation != upload.generation)
+        .or_else(|| account.uploads.last())
+        .map(|upload| format!("{}: {}", upload.entry.name, upload_status(upload)))
+}
+
 fn draw(view: &mut View) -> Result<()> {
     let (width, height) = terminal::size()?;
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive streamed drive | read-only",
+    for heading in ["Syncjetty | My Drive streamed drive | durable local saves and background uploads",
         "c connect | Esc cancel | r reconnect | Tab account | q close interface",
-        "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | M mount/retry | U safe unmount | m reapprove location"] {
+        "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
     view.review_visible = false;
@@ -258,7 +290,7 @@ fn draw(view: &mut View) -> Result<()> {
         if account.needs_reconnect { wrap(&mut lines, "Authorization expired or revoked. Press r to reconnect this account.", width); }
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
-            wrap(&mut lines, "Exposed storage: My Drive streamed read-only filesystem. File reads download on demand; writes are not supported.", width);
+            wrap(&mut lines, "Exposed storage: My Drive streamed filesystem. Reads download on demand; ordinary-file saves are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review.", width);
             wrap(&mut lines, DELETION_WARNING, width);
             wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
             wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); not enforced yet: downloaded contents are retained.", review.cache_gib), width);
@@ -277,6 +309,8 @@ fn draw(view: &mut View) -> Result<()> {
             let mount = mount_status(account);
             wrap(&mut lines, &format!("Mount: {mount} | {}", account.mount_path.display()), width);
             wrap(&mut lines, &format!("Configured cache budget: {} bytes (not enforced; downloads retained)", account.cache_bytes), width);
+            let sync = sync_status(account);
+            if let Some(status) = &sync { wrap(&mut lines, status, width); }
             let hierarchy = view.folders.get(&account.identity.id)
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
@@ -315,13 +349,13 @@ fn draw(view: &mut View) -> Result<()> {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
                             "c connect | Esc cancel | r reconnect | Tab account | q close".into(),
-                            "Enter open/folder | Backspace parent | M mount | U unmount | m reapprove".into(),
+                            "Enter open/folder | Backspace parent | s sync/retry | M mount | U unmount".into(),
                             format!("Mount: {mount}"),
                         ];
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
-                        for context in selected_status.into_iter().chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
+                        for context in sync.into_iter().chain(selected_status).chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
                             format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
                             if lines.len() >= header_budget { break; }
                             lines.push(context);

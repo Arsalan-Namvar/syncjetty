@@ -10,6 +10,7 @@ impl Engine {
     pub async fn resume_mounts(&self) -> Result<()> {
         let ids = self.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
         for account_id in ids { self.command(Command::Mount { account_id }).await?; }
+        self.start_sync_worker();
         Ok(())
     }
     async fn mount_account(&self, id: &str) {
@@ -23,12 +24,13 @@ impl Engine {
         let result = async {
             anyhow::ensure!(!self.0.mounts.lock().unwrap().contains_key(id), "Already mounted");
             let account = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).cloned().context("Unknown account")?;
+            let _ = self.write_permission(id, &account.identity.root_id, true).await;
             let path = empty_mount(&account.mount_path)?;
             let metadata = fs::metadata(&path)?;
             anyhow::ensure!(account.mount_identity == Some((metadata.dev(), metadata.ino())), "Approved mount directory was replaced or predates streaming activation; select/reapprove its location before mounting");
             anyhow::ensure!(metadata.uid() == unsafe { libc::geteuid() }, "Mount directory must belong to this user");
             let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id);
-            let session = tokio::task::spawn_blocking(move || fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RO, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])).await??;
+            let session = tokio::task::spawn_blocking(move || fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])).await??;
             self.0.mounts.lock().unwrap().insert(id.to_owned(), session);
             Ok::<_, anyhow::Error>(())
         }.await;
@@ -111,8 +113,9 @@ impl Engine {
             }
         }
     }
-    async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
-        let (entry, cached) = {
+    pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
+        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
+        let (entry, remote_entry, cached) = {
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("File not discovered in this account")?;
@@ -121,12 +124,18 @@ impl Engine {
             if let Some(reason) = listing.hold_reason(&entry) { bail!("{reason}"); }
             anyhow::ensure!(entry.version.is_some(), "Refresh metadata before downloading versioned content");
             let cached = account.downloads.iter().any(|d| d.entry_id == entry_id && d.version == entry.version && matches!(d.state, ContentState::Cached { .. }));
+            let mut remote_entry = entry.clone();
+            remote_entry.id = remote_entry_id(account, &entry.id).context("File identity is still pending upload")?.to_owned();
+            for parent in &mut remote_entry.parents {
+                let id = remote_entry_id(account, parent).context("Parent identity is still pending upload")?;
+                if id != parent.as_str() { *parent = id.to_owned(); }
+            }
             if !cached {
                 account.downloads.retain(|d| d.entry_id != entry_id);
                 account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Downloading });
                 state.persist()?;
             }
-            (entry, cached)
+            (entry, remote_entry, cached)
         };
         let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, &entry.version))?));
         let complete = self.0.cache.join(&key);
@@ -155,7 +164,7 @@ impl Engine {
             let saved = credentials.clone();
             tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
             drop(publication);
-            self.0.dependencies.drive.download(&credentials, &entry, &partial).await?;
+            self.0.dependencies.drive.download(&credentials, &remote_entry, &partial).await?;
             let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
             let bytes = file.metadata()?.len();
             anyhow::ensure!(bytes == entry.size.as_deref().context("Missing file size")?.parse::<u64>()?, "Incomplete download; no contents published");
@@ -168,6 +177,24 @@ impl Engine {
             account.downloads.retain(|d| d.entry_id != entry_id);
             account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Cached { bytes } });
             state.persist()?;
+            drop(state);
+            // Only bind an inspection to the exact downloaded metadata version and
+            // real identity; a newer inspection must not become this copy's baseline.
+            // Failure to inspect never invalidates a completed read.
+            if let Ok(remote) = self.0.dependencies.drive.inspect(&credentials, &remote_entry.id).await {
+                if remote.entry == remote_entry {
+                    let mut state = self.0.state.lock().await;
+                    if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
+                        if account.listings.iter().flat_map(|listing| &listing.entries).any(|known| known == &entry)
+                            && remote_entry_id(account, entry_id) == Some(remote_entry.id.as_str())
+                            && entry.parents.iter().zip(&remote_entry.parents).all(|(local, remote)| remote_entry_id(account, local) == Some(remote.as_str())) {
+                            account.remote_files.retain(|known| known.entry.id != remote_entry.id);
+                            account.remote_files.push(remote);
+                            state.persist()?;
+                        }
+                    }
+                }
+            }
             Ok::<_, anyhow::Error>(file)
         }.await;
         if let Err(error) = &result {

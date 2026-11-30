@@ -136,6 +136,11 @@ impl View {
                     self.send(sender, Command::Connect { reconnect: Some(account.identity.id.clone()) });
                 }
             }
+            KeyCode::Char('o') => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    self.send(sender, Command::SetOffline { account_id: account.identity.id.clone(), offline: !account.work_offline });
+                }
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 let count = self.snapshot.accounts.len();
                 if count > 0 {
@@ -264,6 +269,12 @@ fn clipped_end(text: &str, width: usize) -> usize {
     end
 }
 
+fn connection_status(account: &Account) -> &'static str {
+    if account.work_offline { "Work offline - o reconnects network; cached files and pending saves retained" }
+    else if account.needs_reconnect { "Authorization paused - r reconnects in browser; pending work retained" }
+    else { "Online - o works offline" }
+}
+
 fn mount_status(account: &Account) -> String {
     match &account.mount {
         MountState::Unmounted => "Unmounted - M mounts streamed drive".into(),
@@ -335,8 +346,8 @@ fn draw(view: &mut View) -> Result<()> {
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive and Shared with you | streamed reads on demand",
-        "c connect | Esc cancel | r reconnect | Tab account | h My Drive/Shared with you | q close interface",
+    for heading in ["Syncjetty | My Drive and Shared with you | durable local saves and background uploads",
+        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | h My Drive/Shared with you | q close interface",
         "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
@@ -350,7 +361,7 @@ fn draw(view: &mut View) -> Result<()> {
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name), width);
         wrap(&mut lines, &format!("Stable account ID: {}", account.identity.id), width);
-        if account.needs_reconnect { wrap(&mut lines, "Authorization expired or revoked. Press r to reconnect this account.", width); }
+        wrap(&mut lines, connection_status(account), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
             wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders in the streamed filesystem. Reads download on demand; ordinary-file saves require owner permission, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review.", width);
@@ -426,15 +437,18 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "h My Drive/Shared with you | Tab account | Enter open | Backspace parent".into(),
-                            selected_entry.map(entry_permissions).unwrap_or("No selected entry").into(),
-                            selected_entry.map(entry_owners).unwrap_or_default(),
+                            "r browser reconnect | o offline/online | h My Drive/Shared with you | Tab account | q close".into(),
+                            connection_status(account).into(),
                         ];
+                        if let Some(entry) = selected_entry.filter(|entry| entry.access.is_some()) {
+                            lines.push(entry_permissions(entry).into());
+                            lines.push(entry_owners(entry));
+                        }
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
                         let discovery = account.discovery_holds.iter().next().map(|(identity, reason)| format!("Discovery paused | ID: {identity} | {reason}"));
-                        for context in discovery.into_iter().chain(sync).chain(selected_status).chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
+                        for context in discovery.into_iter().chain(sync).chain(selected_status).chain(notice).chain([format!("Mount: {mount} | Enter open | s sync | M mount | U unmount"), format!("Folder: {hierarchy} | stable ID: {folder}"), status,
                             format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
                             if lines.len() >= header_budget { break; }
                             lines.push(context);
@@ -514,7 +528,7 @@ pub async fn run(client: Client) -> Result<()> {
                 }
             }
             view.review();
-            if let Some(account) = view.account().filter(|account| account.activated) {
+            if let Some(account) = view.account().filter(|account| account.activated && !account.work_offline && !account.needs_reconnect) {
                 let folder = view.folder().unwrap().0.to_owned();
                 if !view.requested.contains(&(account.identity.id.clone(), folder.clone()))
                     && !account.listings.iter().any(|listing| listing.folder_id == folder && !matches!(listing.state, Discovery::NotStarted)) {
@@ -522,7 +536,9 @@ pub async fn run(client: Client) -> Result<()> {
                 }
             }
             if last_draw.elapsed() >= Duration::from_millis(75) { draw(&mut view)?; last_draw = Instant::now(); }
-            while event::poll(Duration::ZERO)? {
+            // The level-triggered Unix backend needs a positive timeout; it
+            // retains keyboard readiness when a resize is delivered first.
+            while event::poll(Duration::from_millis(1))? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         if !view.key(key, &commands) { return Ok(()); }

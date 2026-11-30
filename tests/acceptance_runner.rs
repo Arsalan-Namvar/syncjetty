@@ -42,7 +42,7 @@ fn account_snapshot() -> Snapshot {
                 name: "Dedicated test".into(), root_id: "root".into(),
             },
             mount_path: "/private/test-drive".into(), cache_bytes: 1024,
-            activated: true, needs_reconnect: false, mount: MountState::Unmounted,
+            activated: true, needs_reconnect: false, work_offline: false, mount: MountState::Unmounted,
             mount_identity: Some((42, 17)),
             downloads: vec![Download {
                 entry_id: "entry-a".into(), version: Some("2".into()),

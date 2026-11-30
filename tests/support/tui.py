@@ -143,16 +143,43 @@ try:
         assert (root / "opened-bytes").read_bytes() == b"streamed bytes\0not metadata\n"
         assert (root / "opened-path").read_text() == str(root / "名前-é-drive" / "Documents" / "nested.txt")
         mounted_file = root / "名前-é-drive" / "Documents" / "nested.txt"
+        key(b"o")
+        expect("Work offline")
+        assert mounted_file.read_bytes() == b"streamed bytes\0not metadata\n"
+        uncached = root / "名前-é-drive" / "second-page.txt"
+        started = time.monotonic()
+        try:
+            uncached.read_bytes()
+        except OSError as error:
+            assert error.errno == errno.ENETDOWN, error
+        else:
+            raise AssertionError("Uncached offline file returned contents")
+        assert time.monotonic() - started < 1
         with mounted_file.open("wb") as saved:
             saved.write(b"durable TUI save\0exact bytes\n")
             saved.flush()
             os.fsync(saved.fileno())
         expect("Pending upload")
+        resize(10, 100)
+        expect("Work offline")
+        expect("Pending upload")
+        resize(48, 160)
+        key(b"o")
+        expect("Online - o works offline")
         expect("upload failed: Google is unavailable")
         assert mounted_file.read_bytes() == b"durable TUI save\0exact bytes\n"
         resize(10, 80)
         expect("Pending upload")
         expect("> [file] nested.txt")
+        resize(48, 160)
+        (root / "authorization-revoked").touch()
+        key(b"s")
+        expect("Authorization paused")
+        resize(10, 100)
+        expect("Authorization paused")
+        assert mounted_file.read_bytes() == b"durable TUI save\0exact bytes\n"
+        key(b"r")
+        expect("Online - o works offline")
         resize(48, 160)
         (root / "allow-upload").touch()
         key(b"s")
@@ -196,11 +223,16 @@ try:
     expect("second-page.txt")
     key(b"U")
     expect("Unmounted - M mounts")
+    key(b"o")
+    expect("Work offline")
     close()
     master, process = launch()
     buffer = b""
     expect("alice@example.test")
     expect("second-page.txt")
+    expect("Work offline")
+    key(b"o")
+    expect("Online - o works offline")
     (root / "discovery-denied").touch()
     key(b"f")
     expect("Discovery paused")
@@ -222,7 +254,7 @@ try:
     close()
     print("Observed real TUI: cancellation, provider failure, activation review, cache-budget limitation, pagination, held-name metadata browsing, close/restart retention")
     if exercise_fuse:
-        print("Real FUSE/TUI evidence: opener retry and exact read bytes; durable save, Pending upload/failure, narrow-screen status, Uploaded with exact remote bytes, persistent Pending conflict and protected local bytes; safe unmount/remount. Not default desktop application proof.")
+        print("Real FUSE/TUI evidence: offline toggle/restart retention, cached bytes and pending saves, prompt ENETDOWN for uncached open, narrow-screen offline/auth pause, browser reconnect control and recovered upload; opener retry, exact remote bytes, persistent conflict; safe unmount/remount. Not live Google or default desktop application proof.")
     else:
         print("SKIPPED mounted-file/opener evidence: SYNCJETTY_SKIP_FUSE=1")
 finally:

@@ -140,3 +140,41 @@ async fn shared_remote_moves_preserve_cached_identity_and_concurrent_edits_hold_
     assert_eq!(cloud.item("edit-file").bytes, REMOTE);
     assert!(engine.shutdown().await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_offline_saves_and_creates_survive_restart_without_bypassing_online_permissions() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("drive"); std::fs::create_dir(&mount).unwrap();
+    let db = temp.path().join("state.db"); let cloud = shared_cloud();
+    let engine = open(&db, &cloud); connect(&engine).await; activate(&engine, &mount).await;
+    let editor = mount.join("Shared with you/Editor folder/edit.bin");
+    let created = mount.join("Shared with you/Editor folder/offline.bin");
+    assert_eq!(read(editor.clone()).await, ORIGINAL);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    save(editor.clone(), LOCAL).await;
+    save(created.clone(), REMOTE).await;
+    let pending = engine.command(Command::Snapshot).await.unwrap();
+    assert!(pending.accounts[0].work_offline);
+    assert_eq!(pending.accounts[0].uploads.iter().filter(|upload| !matches!(upload.state, UploadState::Uploaded)).count(), 2);
+    assert_eq!(cloud.item("edit-file").bytes, ORIGINAL);
+    assert!(engine.shutdown().await); drop(engine);
+    let engine = open(&db, &cloud); engine.resume_mounts().await.unwrap(); mounted(&engine).await;
+    assert!(engine.command(Command::Snapshot).await.unwrap().accounts[0].work_offline);
+    assert_eq!(read(editor.clone()).await, LOCAL);
+    assert_eq!(read(created).await, REMOTE);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let uploaded = wait_for(&engine, |snapshot| snapshot.accounts[0].uploads.len() == 2
+        && snapshot.accounts[0].uploads.iter().all(|upload| matches!(upload.state, UploadState::Uploaded))).await;
+    assert_eq!(cloud.item("edit-file").bytes, LOCAL);
+    let created = uploaded.accounts[0].uploads.iter().find(|upload| upload.entry.name == "offline.bin").unwrap();
+    assert_eq!(cloud.item(created.remote_id.as_deref().unwrap()).bytes, REMOTE);
+    cloud.0.lock().unwrap().items.get_mut("shared-write").unwrap().metadata.can_add_children = false;
+    let denied = mount.join("Shared with you/Editor folder/denied.bin");
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(std::fs::write(denied, b"not authorized").unwrap_err().raw_os_error(), Some(libc::EACCES));
+    }).await.unwrap();
+    assert!(!cloud.0.lock().unwrap().items.values().any(|item| item.metadata.entry.name == "denied.bin"));
+    assert!(engine.shutdown().await);
+}

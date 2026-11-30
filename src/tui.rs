@@ -1,4 +1,4 @@
-use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -141,6 +141,16 @@ impl View {
                 if count > 0 {
                     self.account = if key.code == KeyCode::BackTab { (self.account + count - 1) % count } else { (self.account + 1) % count };
                     self.selected = 0; self.review = None; self.review();
+                }
+            }
+            KeyCode::Char('h') => {
+                if let Some(account) = self.account() {
+                    let shared = self.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID);
+                    let root = if shared { (account.identity.root_id.clone(), "My Drive".into()) }
+                        else { (SHARED_FOLDER_ID.to_owned(), "Shared with you".into()) };
+                    self.folders.insert(account.identity.id.clone(), vec![root]);
+                    self.selected = 0;
+                    self.browse(sender, false);
                 }
             }
             KeyCode::Char('m') => {
@@ -301,13 +311,32 @@ fn sync_status(account: &Account) -> Option<String> {
         .map(|upload| format!("{}: {}", upload.entry.name, upload_status(upload)))
 }
 
+fn entry_hold(account: &Account, _folder: &str, listing: &crate::Listing, entry: &crate::Entry) -> Option<String> {
+    account.entry_hold(listing, entry)
+}
+
+fn entry_permissions(entry: &crate::Entry) -> &'static str {
+    match &entry.access {
+        None => "Permissions unknown; refresh or ask owner before writing",
+        Some(access) if !access.can_edit && !access.can_add_children => "Read-only; pin later. Ask owner for edit/add permission",
+        Some(access) if entry.is_folder() && !access.can_add_children => "Can edit; cannot add children. Ask owner for add permission",
+        Some(access) if !access.can_edit => "Can add children; cannot edit. Ask owner for edit permission",
+        Some(_) => "Can edit and add children",
+    }
+}
+
+fn entry_owners(entry: &crate::Entry) -> String {
+    format!("Owners: {}", entry.access.as_ref().filter(|access| !access.owners.is_empty())
+        .map(|access| access.owners.join(", ")).unwrap_or_else(|| "unknown".into()))
+}
+
 fn draw(view: &mut View) -> Result<()> {
     let (width, height) = terminal::size()?;
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive streamed drive | durable local saves and background uploads",
-        "c connect | Esc cancel | r reconnect | Tab account | q close interface",
+    for heading in ["Syncjetty | My Drive and Shared with you | streamed reads on demand",
+        "c connect | Esc cancel | r reconnect | Tab account | h My Drive/Shared with you | q close interface",
         "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
@@ -324,7 +353,7 @@ fn draw(view: &mut View) -> Result<()> {
         if account.needs_reconnect { wrap(&mut lines, "Authorization expired or revoked. Press r to reconnect this account.", width); }
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
-            wrap(&mut lines, "Exposed storage: My Drive streamed filesystem. Reads download on demand; ordinary-file saves are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review.", width);
+            wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders in the streamed filesystem. Reads download on demand; ordinary-file saves require owner permission, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review.", width);
             wrap(&mut lines, DELETION_WARNING, width);
             wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
             wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); not enforced yet: downloaded contents are retained.", review.cache_gib), width);
@@ -352,6 +381,9 @@ fn draw(view: &mut View) -> Result<()> {
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
             wrap(&mut lines, &format!("Folder: {hierarchy} | stable ID: {folder}"), width);
+            if view.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID) {
+                wrap(&mut lines, &format!("Shared mount location: {} / Shared with you", account.mount_path.display()), width);
+            }
             let listing = account.listings.iter().find(|listing| listing.folder_id == folder);
             match listing {
                 None => lines.push("Not discovered yet; f starts discovery.".into()),
@@ -370,17 +402,19 @@ fn draw(view: &mut View) -> Result<()> {
                     wrap(&mut lines, &format!("Last successful check (Unix seconds): {}", listing.last_success.map_or_else(|| "never".into(), |time| time.to_string())), width);
                     let selected_entry = listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1)));
                     let selected_status = selected_entry.map(|entry| {
-                        let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
+                        let hold = entry_hold(account, folder, listing, entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
                         format!("Selected: {}{hold}", content_status(account, entry))
                     });
                     if let Some(entry) = selected_entry {
                         if view.resolution_panel {
                             wrap(&mut lines, "NAME RESOLUTION PANEL | N close | R rename remotely | D inspection copy", width);
                             wrap(&mut lines, &format!("Original remote name: {} | stable ID: {}", entry.name, entry.id), width);
-                            wrap(&mut lines, &listing.hold_reason(entry).unwrap_or_else(|| "Representable; no name hold".into()), width);
+                            wrap(&mut lines, &entry_hold(account, folder, listing, entry).unwrap_or_else(|| "Representable; no name hold".into()), width);
                             wrap(&mut lines, view.snapshot.notice.as_deref().unwrap_or("Checking remote permissions"), width);
                         }
                         wrap(&mut lines, &format!("Selected ID: {} | type: {} | size: {} | modified: {}", entry.id, entry.mime_type, entry.size.as_deref().unwrap_or("n/a"), entry.modified_time.as_deref().unwrap_or("unknown")), width);
+                        wrap(&mut lines, &entry_owners(entry), width);
+                        wrap(&mut lines, entry_permissions(entry), width);
                         wrap(&mut lines, "Name resolution: R explicit remote rename | D inspection download to new local path. Permission is revalidated before action; owner restrictions never bypassed.", width);
                     }
                     if let Some(status) = &selected_status { wrap(&mut lines, status, width); }
@@ -392,9 +426,9 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "c connect | Esc cancel | r reconnect | Tab account | q close".into(),
-                            "Enter open/folder | Backspace parent | s sync/retry | M mount | U unmount".into(),
-                            format!("Mount: {mount}"),
+                            "h My Drive/Shared with you | Tab account | Enter open | Backspace parent".into(),
+                            selected_entry.map(entry_permissions).unwrap_or("No selected entry").into(),
+                            selected_entry.map(entry_owners).unwrap_or_default(),
                         ];
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
@@ -410,7 +444,7 @@ fn draw(view: &mut View) -> Result<()> {
                             lines = vec!["NAME RESOLUTION PANEL | N close | R rename | D inspection".into()];
                             if let Some(entry) = selected_entry {
                                 lines.push(format!("ID: {} | name: {}", entry.id, entry.name));
-                                lines.push(listing.hold_reason(entry).unwrap_or_else(|| "No name hold".into()));
+                                lines.push(entry_hold(account, folder, listing, entry).unwrap_or_else(|| "No name hold".into()));
                             }
                             if let Some((_, _, inspect, text)) = &view.resolution {
                                 lines.push(format!("{}: {} | Enter confirms | Esc cancels", if *inspect { "Inspection destination" } else { "Rename on Google Drive" }, text));
@@ -423,7 +457,7 @@ fn draw(view: &mut View) -> Result<()> {
                     let selected = view.selected.min(listing.entries.len().saturating_sub(1));
                     let start = selected.saturating_sub(visible.saturating_sub(1));
                     for (index, entry) in listing.entries.iter().enumerate().skip(start).take(visible) {
-                        let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
+                        let hold = entry_hold(account, folder, listing, entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
                         lines.push(format!("{} {} {} | {}{hold}", if index == selected { ">" } else { " " }, if entry.is_folder() { "[folder]" } else { "[file]" }, entry.name, content_status(account, entry)));
                     }
                     if listing.entries.len() > visible { lines.push(format!("Scroll with Up/Down ({}/{})", selected + 1, listing.entries.len())); }

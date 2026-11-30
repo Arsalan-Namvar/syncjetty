@@ -48,14 +48,18 @@ impl Engine {
     pub(crate) async fn filesystem_entry(&self, account: &str, entry: &str) -> Result<Entry, i32> {
         let state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account).ok_or(libc::ENOENT)?;
+        if entry == SHARED_FOLDER_ID { return Ok(discovery::shared_section(&account.identity.root_id)); }
         account.uploads.iter().find(|u| u.entry_id == entry && !matches!(u.state, UploadState::Uploaded)).map(|u| u.entry.clone())
             .or_else(|| account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry).cloned()).ok_or(libc::ENOENT)
     }
 
     pub(super) async fn write_permission(&self, account_id: &str, entry_id: &str, folder: bool) -> Result<Option<RemoteFile>, i32> {
+        if entry_id == SHARED_FOLDER_ID { return Err(libc::EACCES); }
         let (remote_id, reviewed_version, baseline) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+            if account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id)
+                .and_then(|entry| entry.access.as_ref()).is_some_and(|access| if folder { !access.can_add_children } else { !access.can_edit }) { return Err(libc::EACCES); }
             let upload = account.uploads.iter().find(|u| u.entry_id == entry_id);
             if upload.is_some_and(|u| u.write_denied) { return Err(libc::EACCES); }
             let remote_id = remote_entry_id(account, entry_id).unwrap_or(entry_id);
@@ -88,6 +92,10 @@ impl Engine {
 
     pub(crate) async fn filesystem_create(&self, account_id: &str, parent: &str, name: &str, folder: bool) -> Result<Entry, i32> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
+        {
+            let state = self.0.state.lock().await;
+            if parent == SHARED_FOLDER_ID || (name == "Shared with you" && state.snapshot.accounts.iter().any(|account| account.identity.id == account_id && account.identity.root_id == parent)) { return Err(libc::EACCES); }
+        }
         self.filesystem_listing(account_id, parent).await.map_err(|_| libc::EIO)?;
         {
             let state = self.0.state.lock().await;
@@ -100,7 +108,7 @@ impl Engine {
         use rand::RngCore;
         rand::rngs::OsRng.try_fill_bytes(&mut random).map_err(|_| libc::EIO)?;
         let id = format!("local-{:x}", Sha256::digest(random));
-        let entry = Entry { id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None, content_revision: None };
+        let entry = Entry { id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None, content_revision: None, access: None };
         let path = self.working_path(account_id, &id);
         let file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
         file.sync_all().map_err(io_errno)?;
@@ -168,6 +176,8 @@ impl Engine {
         let _guard = lock.lock().await;
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+        if account.listings.iter().flat_map(|listing| &listing.entries).find(|known| known.id == entry)
+            .and_then(|known| known.access.as_ref()).is_some_and(|access| !access.can_edit) { return Err(libc::EACCES); }
         if account.conflicts.iter().any(|c| c.entry_id == entry) { return Err(libc::EBUSY); }
         let remote_id = remote_entry_id(account, entry).unwrap_or(entry);
         if account.remote_files.iter().any(|r| r.entry.id == remote_id && !r.can_edit) { return Err(libc::EACCES); }

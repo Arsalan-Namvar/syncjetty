@@ -232,7 +232,7 @@ impl Engine {
                 anyhow::ensure!(account.activated, "Review and activate the account first");
                 anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before retrying");
                 anyhow::ensure!(!account.listings.iter().any(|l| l.state == Discovery::Loading), "Account discovery is already loading; wait before browsing another folder");
-                anyhow::ensure!(folder_id == account.identity.root_id || account.listings.iter().flat_map(|l| &l.entries).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
+                anyhow::ensure!(folder_id == SHARED_FOLDER_ID || folder_id == account.identity.root_id || account.listings.iter().flat_map(|l| &l.entries).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
@@ -311,12 +311,15 @@ impl Engine {
         tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
         drop(_publication);
         let metadata = self.0.dependencies.drive.name_metadata(&credentials, entry_id).await?;
-        anyhow::ensure!(metadata.entry == expected, "Remote identity or metadata changed; refresh before resolving names");
+        let mut comparable = metadata.entry.clone();
+        comparable.access = expected.access.clone();
+        anyhow::ensure!(comparable == expected, "Remote identity or metadata changed; refresh before resolving names");
         if let Some(name) = name {
             anyhow::ensure!(metadata.can_rename, "Remote owner does not permit renaming; inspection download remains available when permitted");
             let mut page = None;
             loop {
-                let siblings = self.0.dependencies.drive.list(&credentials, &parent, page.as_deref()).await?;
+                let siblings = if parent == SHARED_FOLDER_ID { self.0.dependencies.drive.list_shared(&credentials, page.as_deref()).await? }
+                    else { self.0.dependencies.drive.list(&credentials, &parent, page.as_deref()).await? };
                 anyhow::ensure!(!siblings.incomplete && !siblings.entries.iter().any(|e| e.id != entry_id && e.name == name), "Remote sibling collision or incomplete discovery; refresh before rename");
                 page = siblings.next_page; if page.is_none() { break; }
             }
@@ -466,15 +469,15 @@ impl Engine {
             .map_err(|_| ProviderError::Unavailable)?
             .map_err(|_| ProviderError::Configuration("Cannot securely save refreshed authorization; unlock the desktop keyring".into()))?;
         drop(publication);
-        let (cursor, replay, remote_folder_id, root_id) = {
+        let (cursor, replay, remote_folder_id, root_id, shared_scope) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
             let remote_folder_id = remote_entry_id(account, folder_id).ok_or_else(|| ProviderError::Configuration("Folder is still pending upload; retry after it reaches Drive".into()))?.to_owned();
             let listing = find_listing(&state.snapshot, account_id, folder_id)?;
-            (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id, account.identity.root_id.clone())
+            (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id, account.identity.root_id.clone(), discovery::in_shared_scope(account, folder_id))
         };
-        self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?;
-        if root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
+        if remote_folder_id != SHARED_FOLDER_ID { self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?; }
+        if !shared_scope && root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
         if cursor.is_none() {
             if page.is_some() || replay {
                 return Err(ProviderError::Configuration("This inventory predates changes tracking; refresh discovery from its first page".into()));
@@ -493,8 +496,10 @@ impl Engine {
             persist_discovery(&mut state)?;
         }
         if !replay {
-            let page = self.0.dependencies.drive.list(&credentials, &remote_folder_id, page).await?;
-            if page.entries.iter().any(|entry| entry.id.is_empty() || !entry.parents.iter().any(|id| id == &remote_folder_id)) {
+            let page = if remote_folder_id == SHARED_FOLDER_ID {
+                self.0.dependencies.drive.list_shared(&credentials, page).await?
+            } else { self.0.dependencies.drive.list(&credentials, &remote_folder_id, page).await? };
+            if page.entries.iter().any(|entry| entry.id.is_empty() || if remote_folder_id == SHARED_FOLDER_ID { !entry.is_shared_root() } else { !entry.parents.iter().any(|id| id == &remote_folder_id) }) {
                 return Err(ProviderError::InvalidResponse);
             }
             let mut state = self.0.state.lock().await;
@@ -535,8 +540,8 @@ impl Engine {
                 return Err(ProviderError::InvalidResponse);
             }
             // A root disappearing during replay cannot authorize any removals.
-            if root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
-            self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?;
+            if !shared_scope && root_id != remote_folder_id { self.0.dependencies.drive.verify_scope(&credentials, &root_id).await?; }
+            if remote_folder_id != SHARED_FOLDER_ID { self.0.dependencies.drive.verify_scope(&credentials, &remote_folder_id).await?; }
             let (observed, outside) = self.resolve_change_ancestry(account_id, &credentials, changes.changes).await?;
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;

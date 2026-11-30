@@ -22,7 +22,7 @@ pub fn entry(id: &str, name: &str, parent: &str, folder: bool) -> Entry {
         mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
         parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
         modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()),
-        version: Some("1".into()), content_revision: (!folder).then(|| "checksum-original".into()),
+        version: Some("1".into()), content_revision: (!folder).then(|| "checksum-original".into()), access: None,
     }
 }
 #[derive(Clone)]
@@ -36,6 +36,7 @@ pub struct State {
     pub fail_cursor: Option<String>,
     pub downloads_unavailable: bool,
     pub uploads_unavailable: bool,
+    pub inspections_unavailable: bool,
     pub paginate: bool,
     pub incomplete: bool,
     pub race_on_first_page: bool,
@@ -48,7 +49,7 @@ impl Cloud {
         for (id, name, parent, folder) in [("root", "Root", "", true), ("folder", "Folder", "root", true), ("existing", "existing.bin", "root", false), ("safe", "safe.bin", "root", false)] {
             items.insert(id.into(), Item { metadata: RemoteFile { entry: entry(id, name, parent, folder), revision: "etag-1".into(), can_edit: true, can_add_children: true }, bytes: if folder { vec![] } else { ORIGINAL.to_vec() } });
         }
-        Arc::new(Self(Mutex::new(State { items, events: vec![], scope_error: None, list_error: None, changes_error: None, fail_cursor: None, downloads_unavailable: false, uploads_unavailable: false, paginate: false, incomplete: false, race_on_first_page: false, listing: None })))
+        Arc::new(Self(Mutex::new(State { items, events: vec![], scope_error: None, list_error: None, changes_error: None, fail_cursor: None, downloads_unavailable: false, uploads_unavailable: false, inspections_unavailable: false, paginate: false, incomplete: false, race_on_first_page: false, listing: None })))
     }
     pub fn item(&self, id: &str) -> Item { self.0.lock().unwrap().items[id].clone() }
     pub fn add(&self, id: &str, name: &str) {
@@ -96,6 +97,13 @@ impl Drive for Cloud {
         if s.items.get(folder).is_some_and(|i| i.metadata.entry.id == folder && i.metadata.entry.is_folder()) { Ok(()) } else { Err(ProviderError::NotFound) }
     }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok(self.0.lock().unwrap().events.len().to_string()) }
+    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
+        let s = self.0.lock().unwrap();
+        if let Some(error) = &s.list_error { return Err(error.clone()); }
+        let mut entries = s.items.values().filter(|item| item.metadata.entry.is_shared_root()).map(|item| item.metadata.entry.clone()).collect::<Vec<_>>();
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Page { entries, next_page: None, incomplete: s.incomplete })
+    }
     async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         let mut s = self.0.lock().unwrap();
         if let Some(error) = &s.list_error { return Err(error.clone()); }
@@ -130,7 +138,14 @@ impl Drive for Cloud {
         let next = offset + usize::from(offset < s.events.len());
         Ok(ChangesPage { changes, next_page: (next < s.events.len()).then(|| next.to_string()), new_start: (next >= s.events.len()).then(|| s.events.len().to_string()) })
     }
-    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> { self.0.lock().unwrap().items.get(id).map(|i| i.metadata.clone()).ok_or(ProviderError::NotFound) }
+    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        let state = self.0.lock().unwrap();
+        if state.inspections_unavailable { return Err(ProviderError::Unavailable); }
+        let mut remote = state.items.get(id).map(|item| item.metadata.clone()).ok_or(ProviderError::NotFound)?;
+        // Google v2 inspection has validators/capabilities but no v3 presentation metadata.
+        remote.entry.access = None;
+        Ok(remote)
+    }
     async fn download(&self, _: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
         let bytes = {
             let s = self.0.lock().unwrap();

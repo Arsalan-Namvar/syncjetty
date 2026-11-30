@@ -82,8 +82,10 @@ impl Engine {
         let invalidations = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
+            let section = discovery::shared_section(&account.identity.root_id);
             let invalidations = namespace.lock().unwrap().take_invalidations(account.listings.iter().filter(|listing| listing.namespace_available())
-                .flat_map(|listing| listing.entries.iter().filter(|entry| listing.hold_reason(entry).is_none()).map(|entry| (listing.folder_id.as_str(), entry))));
+                .flat_map(|listing| listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none()).map(|entry| (listing.folder_id.as_str(), entry)))
+                .chain(std::iter::once((account.identity.root_id.as_str(), &section))));
             invalidations
         };
         if invalidations.is_empty() { return Ok(()); }
@@ -112,7 +114,11 @@ impl Engine {
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
             let listing = account.listings.iter().find(|l| l.folder_id == folder_id);
             let more = match listing {
-                Some(listing) if listing.namespace_available() => return Ok(listing.entries.iter().filter(|entry| listing.hold_reason(entry).is_none()).cloned().collect()),
+                Some(listing) if listing.namespace_available() => {
+                    let mut entries = listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none()).cloned().collect::<Vec<_>>();
+                    if folder_id == account.identity.root_id { entries.push(discovery::shared_section(folder_id)); }
+                    return Ok(entries);
+                },
                 Some(listing) if listing.state == Discovery::Loading => { drop(state); tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue; }
                 Some(listing) if matches!(listing.state, Discovery::Failed(_)) => bail!("Directory unavailable; retry discovery in the TUI"),
                 Some(listing) if listing.state == Discovery::Partial && listing.next_page.is_none() && !listing.replay_pending => bail!("Incomplete directory discovery; no namespace can be safely exposed"),
@@ -149,7 +155,7 @@ impl Engine {
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("File not discovered in this account")?;
             let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap().clone();
             anyhow::ensure!(!entry.is_folder() && !entry.mime_type.starts_with("application/vnd.google-apps."), "Native documents and shortcuts are unsupported in this read-only slice");
-            if let Some(reason) = listing.hold_reason(&entry) { bail!("{reason}"); }
+            if let Some(reason) = account.entry_hold(listing, &entry) { bail!("{reason}"); }
             anyhow::ensure!(entry.version.is_some(), "Refresh metadata before downloading versioned content");
             let cached = account.downloads.iter().any(|d| d.entry_id == entry_id && d.version == entry.version && matches!(d.state, ContentState::Cached { .. }));
             let mut remote_entry = entry.clone();
@@ -213,7 +219,9 @@ impl Engine {
             // real identity; a newer inspection must not become this copy's baseline.
             // Failure to inspect never invalidates a completed read.
             if let Ok(remote) = self.0.dependencies.drive.inspect(&credentials, &remote_entry.id).await {
-                if remote.entry == remote_entry {
+                if same_upload_metadata(&remote.entry, &remote_entry)
+                    && remote.entry.version == remote_entry.version
+                    && remote.entry.content_revision == remote_entry.content_revision {
                     let mut state = self.0.state.lock().await;
                     if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
                         if account.listings.iter().flat_map(|listing| &listing.entries).any(|known| known == &entry)
@@ -244,7 +252,7 @@ impl Engine {
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Entry not discovered")?;
             let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
-            if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
+            if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
             entry.native_kind().is_some()
         };
         if native { return self.open_native_document(account_id, entry_id).await; }
@@ -255,10 +263,11 @@ impl Engine {
             let mut names = Vec::new();
             let mut visited = std::collections::HashSet::new();
             while id != account.identity.root_id {
+                if id == SHARED_FOLDER_ID { names.push("Shared with you".into()); break; }
                 anyhow::ensure!(visited.insert(id.clone()), "Remote parent cycle; cannot resolve path");
                 let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == id)).context("Parent path not discovered; browse from My Drive first")?;
                 let entry = listing.entries.iter().find(|e| e.id == id).unwrap();
-                if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
+                if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
                 names.push(entry.mount_name().into_owned()); id = listing.folder_id.clone();
             }
             let mut path = account.mount_path.clone();
@@ -277,7 +286,7 @@ impl Engine {
     pub(crate) async fn native_link_available(&self, account_id: &str, entry_id: &str) -> bool {
         let state = self.0.state.lock().await;
         state.snapshot.accounts.iter().filter(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted))
-            .flat_map(|a| &a.listings).any(|l| l.entries.iter().any(|e| e.id == entry_id && e.native_kind().is_some() && l.hold_reason(e).is_none()))
+            .any(|account| account.listings.iter().any(|listing| listing.entries.iter().any(|entry| entry.id == entry_id && entry.native_kind().is_some() && account.entry_hold(listing, entry).is_none())))
     }
     async fn open_native_document(&self, account_id: &str, entry_id: &str) -> Result<()> {
         let expected = {
@@ -286,7 +295,7 @@ impl Engine {
             anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before opening Google documents");
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Document not discovered in this account")?;
             let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
-            if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
+            if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
             entry.clone()
         };
         let publication = self.0.publication.lock().await;

@@ -13,6 +13,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use engine::Engine;
 
 pub const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const SHARED_FOLDER_ID: &str = "syncjetty:shared-with-you";
 pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. Confirmed remote deletions remove nonconflicting streamed entries permanently; filesystem deletion is not yet supported.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -31,6 +32,14 @@ pub struct Credentials {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct EntryAccess {
+    pub shared_with_me: bool,
+    pub owners: Vec<String>,
+    pub can_edit: bool,
+    pub can_add_children: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -43,10 +52,15 @@ pub struct Entry {
     /// Provider checksum of ordinary-file contents, independent of metadata versions.
     #[serde(default)]
     pub content_revision: Option<String>,
+    #[serde(default)]
+    pub access: Option<EntryAccess>,
 }
 impl Entry {
     pub fn is_folder(&self) -> bool {
         self.mime_type == "application/vnd.google-apps.folder"
+    }
+    pub fn is_shared_root(&self) -> bool {
+        self.is_folder() && self.access.as_ref().is_some_and(|access| access.shared_with_me)
     }
     pub fn native_kind(&self) -> Option<(&'static str, &'static str, &'static str)> {
         match self.mime_type.as_str() {
@@ -261,6 +275,14 @@ pub struct Account {
     pub cached_entries: Vec<Entry>,
 }
 
+impl Account {
+    pub(crate) fn entry_hold(&self, listing: &Listing, entry: &Entry) -> Option<String> {
+        if listing.folder_id == self.identity.root_id && entry.mount_name() == "Shared with you" {
+            Some("Reserved streamed shared-section name; remote rename needed".into())
+        } else { listing.hold_reason(entry) }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
@@ -330,6 +352,9 @@ pub trait Drive: Send + Sync {
     /// Positively verify the selected folder's current identity and access.
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError>;
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError>;
+    async fn list_shared(&self, _credentials: &Credentials, _page: Option<&str>) -> Result<Page, ProviderError> {
+        Err(ProviderError::Configuration("Shared-folder discovery is unavailable for this provider".into()))
+    }
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError>;
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError>;
     async fn name_metadata(&self, _: &Credentials, _: &str) -> Result<NameMetadata, ProviderError> {

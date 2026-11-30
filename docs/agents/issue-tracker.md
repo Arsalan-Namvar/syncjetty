@@ -27,6 +27,7 @@ This is the repository-specific delivery contract for `/implement` and orchestra
 4. Push the ticket branch: `git push -u origin <ticket-branch>`.
 5. Open a PR against `main`: `gh pr create --base main --head <ticket-branch> --title "..." --body-file -`. Use the installed pr skill's Summary, Evidence (before/after), and Merge Danger template. Include the actual verification results/limitations and `Closes #<implementation-issue-number>` in the body.
 6. Report the observed PR URL and verification results/limitations. Leave the implementation ticket open until its PR merges; review, commit, push, or an open PR is not permission to close it manually. Merge is a separate integration action requiring authorization.
+7. Reconcile the PR description with current evidence and limitations after corrections. Mark it ready for review when identified blockers are resolved and required checks pass. If it remains draft, name each outstanding blocker. Ready-for-review status does not authorize merge; request or await separate integration authorization.
 
 Use these distinct status boundaries in reports:
 

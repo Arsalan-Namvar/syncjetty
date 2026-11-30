@@ -152,10 +152,14 @@ The importer accepts only literal shell assignments for
 `shlex`, never executed. It writes private JSON containing exactly those two keys.
 Keep values in private files; never copy them into chat or enable shell tracing.
 `prepare` builds the current checkout with the retained publisher configuration
-using `cargo build --locked --bin syncjetty --target-dir PROFILE/target`, publishes
-the binary, and initializes the session only if absent. Subsequent prepares retain
-session identity, isolated keyring namespace, gates, evidence, and SQLite state;
-they update the binary path without starting a daemon, requesting consent, or
+in `PROFILE/target/<checkout-id>`, where the ID hashes the canonical checkout path.
+It publishes the binary and private `PROFILE/bin/provenance.json`, recording that
+checkout, its revision and dirty state at build start, and the binary's SHA-256.
+Keep the checkout unchanged during preparation. The same provenance is retained
+in the session and subsequent acceptance evidence. Start, capture, and action
+commands reject a changed prepared binary; run `prepare` again before testing it.
+Subsequent prepares retain session identity, isolated keyring namespace, gates,
+evidence, and SQLite state without starting a daemon, requesting consent, or
 granting permissions.
 
 To retain an older isolated real-provider session instead of initializing a new
@@ -195,6 +199,12 @@ require human consent. `prepare` links the actual existing relative
 `WAYLAND_DISPLAY` socket into the private runtime so desktop access survives
 isolation; it preserves the desktop session environment without Desktop settings
 changes.
+
+Startup failures report a safe category and the private evidence directory.
+`evidence/startup.json` distinguishes schema rejection, nonzero status, transport
+unavailability, and daemon exit. `evidence/daemon.log` retains at most 64 KiB of
+redacted diagnostic categories from the latest daemon start; arbitrary text,
+provider responses, and credential values are discarded. It is not a raw log.
 
 For an intentionally fresh isolated session, explicitly use
 `python scripts/live_acceptance.py --session /new/path init --binary /path/to/provisioned/syncjetty --kind real-provider`

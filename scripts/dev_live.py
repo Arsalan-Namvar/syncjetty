@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import json
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -132,12 +133,23 @@ def prepare(profile, publisher):
             if session:
                 stopped(session)
             binary_dir = directory(profile / "bin")
+            checkout = REPO.resolve()
+            target = profile / "target" / hashlib.sha256(os.fsencode(checkout)).hexdigest()[:16]
+            revision = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=checkout,
+                                      capture_output=True, text=True)
+            provenance = {"checkout": str(checkout), "revision": None, "dirty": None}
+            if revision.returncode == 0:
+                status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"],
+                                        cwd=checkout, capture_output=True, text=True)
+                if status.returncode:
+                    raise ValueError("could not determine checkout state before building")
+                provenance.update(revision=revision.stdout.strip(), dirty=bool(status.stdout))
             log = profile / "build.log"
             env = os.environ.copy()
             env.update(values)
             with open(log, "w", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as stream, tempfile.TemporaryFile(mode="w+") as messages:
-                result = subprocess.run(["cargo", "build", "--locked", "--bin", "syncjetty", "--target-dir", str(profile / "target"), "--message-format=json"],
-                                        cwd=REPO, env=env, stdout=messages, stderr=stream)
+                result = subprocess.run(["cargo", "build", "--locked", "--bin", "syncjetty", "--target-dir", str(target), "--message-format=json"],
+                                        cwd=checkout, env=env, stdout=messages, stderr=stream)
                 messages.seek(0)
                 executable = None
                 for line in messages:
@@ -154,15 +166,29 @@ def prepare(profile, publisher):
             try:
                 shutil.copyfile(executable, staging)
                 staging.chmod(0o700)
+                with staging.open("rb") as stream:
+                    provenance["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
                 staging.replace(binary)
+            finally:
+                staging.unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=binary_dir, delete=False) as temporary:
+                staging = Path(temporary.name)
+                json.dump(provenance, temporary, sort_keys=True)
+                temporary.write("\n")
+            try:
+                staging.replace(binary_dir / "provenance.json")
             finally:
                 staging.unlink(missing_ok=True)
             if session:
                 session.data["binary"] = str(binary)
+                session.data["provenance"] = provenance
                 session.save()
                 live.write_keyring_shim(root)
             else:
                 live.initialize(root, binary, "real-provider")
+                session = live.Session(root)
+                session.data["provenance"] = provenance
+                session.save()
             desktop_socket(root)
     print(f"Prepared retained live environment: {root}")
     print("Expected test account: syncjetty@gmail.com; verify identity in the TUI.")

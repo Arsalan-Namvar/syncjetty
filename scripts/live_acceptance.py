@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -20,6 +21,38 @@ import acceptance_step
 KINDS = ("controlled-adapter", "real-provider", "user-reported", "harness-anomaly")
 GATES = ("original-account", "second-account", "browser-consent", "upload", "revocation", "cleanup")
 HERE = Path(__file__).resolve()
+
+
+class StatusCaptureError(ValueError):
+    """Safe failure category, never subprocess output."""
+
+
+class StartupFailure(TimeoutError):
+    def __init__(self, category, directory):
+        self.category = category
+        self.directory = directory
+        super().__init__(category)
+
+
+def diagnostic_stream():
+    # Redact arbitrary daemon text entirely, including partial/oversized lines.
+    # Only fixed categories are retained; provider bodies and tokens never are.
+    categories = (
+        (b"xdg_runtime_dir", "runtime directory unavailable"),
+        (b"already owns", "daemon lock already owned"),
+        (b"permission denied", "permission denied"),
+        (b"address already in use", "control socket already in use"),
+        (b"database is locked", "state database locked"),
+    )
+    written = 0
+    while chunk := sys.stdin.buffer.read1(4096):
+        lowered = chunk.lower()
+        labels = [label for marker, label in categories if marker in lowered]
+        message = ("; ".join(labels) if labels else "[redacted daemon output]") + "\n"
+        if written + len(message) <= 65536:
+            sys.stdout.write(message)
+            sys.stdout.flush()
+            written += len(message)
 
 
 def now():
@@ -89,6 +122,18 @@ class Session:
                       PATH=str(self.root / "bin") + os.pathsep + result.get("PATH", ""))
         return result
 
+    def verify_binary(self):
+        provenance = self.data.get("provenance")
+        if provenance:
+            with open(self.data["binary"], "rb") as executable:
+                digest = hashlib.file_digest(executable, "sha256").hexdigest()
+            if digest != provenance["sha256"]:
+                raise ValueError("prepared binary changed; run prepare before acceptance")
+
+    def record_provenance(self, directory):
+        if self.data.get("provenance"):
+            save(directory / "provenance.json", self.data["provenance"])
+
     def evidence(self, name):
         path = self.root / "evidence" / f"{time.time_ns()}-{name}"
         return path
@@ -126,18 +171,34 @@ class Session:
         self.event("stop", role=role)
 
     def spawn(self, role):
+        self.verify_binary()
         if self.owned(role):
             raise ValueError("session process already running")
-        process = subprocess.Popen([self.data["binary"], "daemon" if role == "daemon" else "tui"],
-                                   env=self.env(), start_new_session=role == "daemon",
-                                   stdin=subprocess.DEVNULL if role == "daemon" else None,
-                                   stdout=subprocess.DEVNULL if role == "daemon" else None,
-                                   stderr=subprocess.DEVNULL if role == "daemon" else None)
+        logger = None
+        if role == "daemon":
+            log = self.root / "evidence" / "daemon.log"
+            fd = os.open(log, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as output:
+                logger = subprocess.Popen([sys.executable, str(HERE), "--diagnostic-stream"],
+                                          stdin=subprocess.PIPE, stdout=output,
+                                          stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            process = subprocess.Popen([self.data["binary"], "daemon" if role == "daemon" else "tui"],
+                                       env=self.env(), start_new_session=role == "daemon",
+                                       stdin=subprocess.DEVNULL if role == "daemon" else None,
+                                       stdout=logger.stdin if logger else None,
+                                       stderr=subprocess.STDOUT if logger else None)
+        finally:
+            if logger:
+                logger.stdin.close()
         self.data["processes"][role] = {"pid": process.pid, "start": identity(process.pid)}
         self.event("start", role=role)
         return process
 
     def capture(self, timeout, evidence=None):
+        self.verify_binary()
+        if evidence is not None:
+            self.record_provenance(evidence.parent)
         try:
             result = subprocess.run([self.data["binary"], "status"], env=self.env(),
                                     capture_output=True, text=True, timeout=timeout)
@@ -150,25 +211,39 @@ class Session:
                 else:
                     evidence.write_bytes(error.stdout)
             raise
-        snapshot = acceptance_step.public_snapshot(result.stdout)
+        if result.returncode:
+            raise StatusCaptureError("nonzero status")
+        try:
+            snapshot = acceptance_step.public_snapshot(result.stdout)
+        except (ValueError, TypeError, KeyError):
+            raise StatusCaptureError("schema rejection") from None
         if evidence is not None:
             evidence.write_text(result.stdout)
-        if result.returncode:
-            raise ValueError("public status capture failed; helper output omitted")
         return snapshot, result.stdout
 
     def ready(self, deadline):
+        category = "transport unavailable"
         while time.monotonic() < deadline:
             if not self.owned("daemon"):
-                raise ValueError("owned daemon exited during startup")
+                category = "daemon exited"
+                break
             try:
                 self.capture(max(0.001, min(0.2, deadline - time.monotonic())))
                 return
-            except (ValueError, subprocess.TimeoutExpired):
-                time.sleep(min(0.02, max(0, deadline - time.monotonic())))
-        raise TimeoutError("daemon readiness deadline exceeded")
+            except StatusCaptureError as error:
+                category = str(error)
+            except (OSError, subprocess.TimeoutExpired):
+                # A tiny final polling budget must not erase a concrete rejection.
+                pass
+            time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+        directory = self.root / "evidence"
+        save(directory / "startup.json", {"at": now(), "category": category,
+                                          "diagnostics": "daemon.log"})
+        self.record_provenance(directory)
+        raise StartupFailure(category, directory)
 
     def runner(self, args, callback=None):
+        self.verify_binary()
         directory = self.evidence(args.name)
         options = ["--name", args.name, "--syncjetty", self.data["binary"],
                    "--checkpoint", str(args.checkpoint), "--timeout", str(args.timeout),
@@ -187,6 +262,8 @@ class Session:
         finally:
             os.environ.clear()
             os.environ.update(old)
+            if directory.is_dir():
+                self.record_provenance(directory)
         self.event(args.command, name=args.name, evidence=str(directory), result=result)
         if result:
             raise ValueError("fail-fast runner rejected stage; evidence retained")
@@ -391,10 +468,16 @@ def main(argv=None):
                 raise
         return 0
     except (Exception, KeyboardInterrupt):
+        error = sys.exc_info()[1]
+        if isinstance(error, StartupFailure):
+            print(f"Startup failed: {error.category}; private diagnostics: {error.directory}", file=sys.stderr)
         # Helper/JSON/OS errors may include URLs or secrets; never dump them by default.
         print("Acceptance command failed; inspect private session evidence. Resolve blocked failures with handle; stop remains available.", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["--diagnostic-stream"]:
+        diagnostic_stream()
+    else:
+        sys.exit(main())

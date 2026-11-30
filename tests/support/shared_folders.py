@@ -133,6 +133,7 @@ try:
     key(b"\x7f")
     expect("> [folder] Shared writable")
     resize(48, 160)
+    expect("Folder: Shared with you | stable ID: syncjetty:shared-with-you")
     key(b"h")
     expect("Folder: My Drive")
     expect("Permissions unknown")

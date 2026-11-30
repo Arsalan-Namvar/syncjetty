@@ -10,6 +10,7 @@ impl Engine {
     pub async fn resume_mounts(&self) -> Result<()> {
         let ids = self.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
         for account_id in ids { self.command(Command::Mount { account_id }).await?; }
+        self.start_sync_worker();
         Ok(())
     }
     async fn mount_account(&self, id: &str) {
@@ -23,12 +24,13 @@ impl Engine {
         let result = async {
             anyhow::ensure!(!self.0.mounts.lock().unwrap().contains_key(id), "Already mounted");
             let account = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).cloned().context("Unknown account")?;
+            let _ = self.write_permission(id, &account.identity.root_id, true).await;
             let path = empty_mount(&account.mount_path)?;
             let metadata = fs::metadata(&path)?;
             anyhow::ensure!(account.mount_identity == Some((metadata.dev(), metadata.ino())), "Approved mount directory was replaced or predates streaming activation; select/reapprove its location before mounting");
             anyhow::ensure!(metadata.uid() == unsafe { libc::geteuid() }, "Mount directory must belong to this user");
             let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id);
-            let session = tokio::task::spawn_blocking(move || fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RO, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])).await??;
+            let session = tokio::task::spawn_blocking(move || fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])).await??;
             self.0.mounts.lock().unwrap().insert(id.to_owned(), session);
             Ok::<_, anyhow::Error>(())
         }.await;
@@ -111,8 +113,9 @@ impl Engine {
             }
         }
     }
-    async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
-        let (entry, cached) = {
+    pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
+        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
+        let (entry, remote_entry, cached) = {
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("File not discovered in this account")?;
@@ -121,12 +124,18 @@ impl Engine {
             if let Some(reason) = listing.hold_reason(&entry) { bail!("{reason}"); }
             anyhow::ensure!(entry.version.is_some(), "Refresh metadata before downloading versioned content");
             let cached = account.downloads.iter().any(|d| d.entry_id == entry_id && d.version == entry.version && matches!(d.state, ContentState::Cached { .. }));
+            let mut remote_entry = entry.clone();
+            remote_entry.id = remote_entry_id(account, &entry.id).context("File identity is still pending upload")?.to_owned();
+            for parent in &mut remote_entry.parents {
+                let id = remote_entry_id(account, parent).context("Parent identity is still pending upload")?;
+                if id != parent.as_str() { *parent = id.to_owned(); }
+            }
             if !cached {
                 account.downloads.retain(|d| d.entry_id != entry_id);
                 account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Downloading });
                 state.persist()?;
             }
-            (entry, cached)
+            (entry, remote_entry, cached)
         };
         let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, &entry.version))?));
         let complete = self.0.cache.join(&key);
@@ -155,7 +164,7 @@ impl Engine {
             let saved = credentials.clone();
             tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
             drop(publication);
-            self.0.dependencies.drive.download(&credentials, &entry, &partial).await?;
+            self.0.dependencies.drive.download(&credentials, &remote_entry, &partial).await?;
             let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
             let bytes = file.metadata()?.len();
             anyhow::ensure!(bytes == entry.size.as_deref().context("Missing file size")?.parse::<u64>()?, "Incomplete download; no contents published");
@@ -168,6 +177,24 @@ impl Engine {
             account.downloads.retain(|d| d.entry_id != entry_id);
             account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Cached { bytes } });
             state.persist()?;
+            drop(state);
+            // Only bind an inspection to the exact downloaded metadata version and
+            // real identity; a newer inspection must not become this copy's baseline.
+            // Failure to inspect never invalidates a completed read.
+            if let Ok(remote) = self.0.dependencies.drive.inspect(&credentials, &remote_entry.id).await {
+                if remote.entry == remote_entry {
+                    let mut state = self.0.state.lock().await;
+                    if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
+                        if account.listings.iter().flat_map(|listing| &listing.entries).any(|known| known == &entry)
+                            && remote_entry_id(account, entry_id) == Some(remote_entry.id.as_str())
+                            && entry.parents.iter().zip(&remote_entry.parents).all(|(local, remote)| remote_entry_id(account, local) == Some(remote.as_str())) {
+                            account.remote_files.retain(|known| known.entry.id != remote_entry.id);
+                            account.remote_files.push(remote);
+                            state.persist()?;
+                        }
+                    }
+                }
+            }
             Ok::<_, anyhow::Error>(file)
         }.await;
         if let Err(error) = &result {
@@ -181,6 +208,15 @@ impl Engine {
         result
     }
     pub(super) async fn open_default(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        let native = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Entry not discovered")?;
+            let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
+            if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
+            entry.native_kind().is_some()
+        };
+        if native { return self.open_native_document(account_id, entry_id).await; }
         let path = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -192,7 +228,7 @@ impl Engine {
                 let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == id)).context("Parent path not discovered; browse from My Drive first")?;
                 let entry = listing.entries.iter().find(|e| e.id == id).unwrap();
                 if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
-                names.push(entry.name.clone()); id = listing.folder_id.clone();
+                names.push(entry.mount_name().into_owned()); id = listing.folder_id.clone();
             }
             let mut path = account.mount_path.clone();
             for name in names.into_iter().rev() { path.push(name); }
@@ -206,5 +242,77 @@ impl Engine {
             Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
         }
         Ok(())
+    }
+    pub(crate) async fn native_link_available(&self, account_id: &str, entry_id: &str) -> bool {
+        let state = self.0.state.lock().await;
+        state.snapshot.accounts.iter().filter(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted))
+            .flat_map(|a| &a.listings).any(|l| l.entries.iter().any(|e| e.id == entry_id && e.native_kind().is_some() && l.hold_reason(e).is_none()))
+    }
+    async fn open_native_document(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        let expected = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted)).context("Mount this account before opening")?;
+            anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before opening Google documents");
+            let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Document not discovered in this account")?;
+            let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
+            if let Some(reason) = listing.hold_reason(entry) { bail!("{reason}"); }
+            entry.clone()
+        };
+        let publication = self.0.publication.lock().await;
+        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned();
+        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
+        let refreshed = self.0.dependencies.drive.refresh(&credentials).await;
+        if matches!(refreshed, Err(ProviderError::Unauthorized)) {
+            let mut state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) { account.needs_reconnect = true; }
+            state.persist()?;
+        }
+        let credentials = refreshed?;
+        let store = self.0.dependencies.credentials.clone(); let id = account_id.to_owned(); let saved = credentials.clone();
+        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
+        let result = self.0.dependencies.drive.native_document(&credentials, entry_id).await;
+        if matches!(result, Err(ProviderError::Unauthorized)) {
+            let mut state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) { account.needs_reconnect = true; }
+            state.persist()?;
+        }
+        let current = result.context("Google document unavailable; browser links do not provide offline editing")?;
+        anyhow::ensure!(current.id == expected.id && current.mime_type == expected.mime_type && current.parents == expected.parents && current.name == expected.name, "Document metadata changed; refresh before opening");
+        anyhow::ensure!(self.native_link_available(account_id, entry_id).await, "Document or account mount changed while opening; retry");
+        let url = current.native_url().context("Unsupported native document")?;
+        drop(publication);
+        let mut child = tokio::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install xdg-utils and configure a browser")?;
+        match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+            Ok(status) => anyhow::ensure!(status?.success(), "Browser rejected Google document"),
+            Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
+        }
+        Ok(())
+    }
+    pub(super) fn open_native_path<'a>(&'a self, path: &'a Path) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+        anyhow::ensure!(path.is_absolute() && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))), "Browser link requires an absolute path without traversal");
+        let (account_id, root, relative) = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| matches!(a.mount, MountState::Mounted) && path.starts_with(&a.mount_path)).context("Path is not in an active Syncjetty mount")?;
+            (account.identity.id.clone(), account.identity.root_id.clone(), path.strip_prefix(&account.mount_path)?.to_path_buf())
+        };
+        let mut current_path = path.to_path_buf();
+        while current_path.parent().is_some() {
+            anyhow::ensure!(!fs::symlink_metadata(&current_path)?.file_type().is_symlink(), "Symbolic-link paths cannot open Google documents");
+            current_path.pop();
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        let mount_path = { self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Account unavailable")?.mount_path.clone() };
+        anyhow::ensure!(metadata.is_file() && metadata.dev() == fs::metadata(&mount_path)?.dev() && self.0.mounts.lock().unwrap().contains_key(&account_id), "Browser link is not an active mounted entry");
+        let mut id = root;
+        for component in relative.components() {
+            let Component::Normal(name) = component else { bail!("Invalid browser-link path"); };
+            let entries = self.filesystem_listing(&account_id, &id).await?;
+            id = entries.iter().find(|e| std::ffi::OsStr::new(e.mount_name().as_ref()) == name).context("Browser-link path is stale or blocked; refresh metadata")?.id.clone();
+            let verified = fs::symlink_metadata(path)?;
+            anyhow::ensure!(verified.dev() == metadata.dev() && verified.ino() == metadata.ino(), "Mounted browser link changed while opening; retry");
+        }
+        self.open_native_document(&account_id, &id).await
+        })
     }
 }

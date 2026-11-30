@@ -13,7 +13,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use engine::Engine;
 
 pub const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. This read-only streamed drive cannot change or delete cloud files.";
+pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. This slice uploads creates and edits, but does not propagate deletions.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -44,6 +44,27 @@ pub struct Entry {
 impl Entry {
     pub fn is_folder(&self) -> bool {
         self.mime_type == "application/vnd.google-apps.folder"
+    }
+    pub fn native_kind(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self.mime_type.as_str() {
+            "application/vnd.google-apps.document" => Some(("gdoc", "document", "Google Docs browser link")),
+            "application/vnd.google-apps.spreadsheet" => Some(("gsheet", "spreadsheets", "Google Sheets browser link")),
+            "application/vnd.google-apps.presentation" => Some(("gslides", "presentation", "Google Slides browser link")),
+            _ => None,
+        }
+    }
+    pub fn mount_name(&self) -> std::borrow::Cow<'_, str> {
+        match self.native_kind() { Some((suffix, _, _)) => std::borrow::Cow::Owned(format!("{}.{}", self.name, suffix)), None => std::borrow::Cow::Borrowed(&self.name) }
+    }
+    pub fn native_url(&self) -> Option<String> {
+        let (_, route, _) = self.native_kind()?;
+        let mut url = url::Url::parse(&format!("https://docs.google.com/{route}/d/")).ok()?;
+        url.path_segments_mut().ok()?.pop_if_empty().push(&self.id).push("edit");
+        Some(url.into())
+    }
+    pub fn browser_link(&self, account_id: &str) -> Option<Vec<u8>> {
+        let (_, _, kind) = self.native_kind()?;
+        serde_json::to_vec(&serde_json::json!({"version":1,"kind":kind,"account_id":account_id,"entry_id":self.id,"url":self.native_url()?,"offline_editing":false})).ok()
     }
 }
 
@@ -96,6 +117,8 @@ pub struct Listing {
     pub duplicate_names: HashSet<String>,
     #[serde(default)]
     pub verified_names: HashMap<String, String>,
+    #[serde(default)]
+    pub represented_collisions: HashSet<String>,
 }
 
 impl Listing {
@@ -104,6 +127,7 @@ impl Listing {
     }
 
     pub fn hold_reason(&self, entry: &Entry) -> Option<String> {
+        let represented = entry.mount_name();
         if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.contains(['/', '\0']) {
             Some("Name held: Linux-incompatible name; explicit remote rename required".into())
         } else if self.duplicate_names.contains(&entry.name) {
@@ -112,11 +136,21 @@ impl Listing {
             || (self.state != Discovery::Complete && self.verified_names.get(&entry.id) != Some(&entry.name))
         {
             Some("Name held until complete directory discovery rules out duplicates; retry discovery".into())
+        } else if represented.len() > 255 {
+            Some("Name held: browser-link basename exceeds Linux limit; explicit remote rename required".into())
+        } else if self.represented_collisions.contains(represented.as_ref()) {
+            Some("Name held: represented sibling names collide; explicit remote rename required".into())
         } else { None }
     }
 
     pub(crate) fn refresh_namespace(&mut self) {
         let mut names = HashSet::with_capacity(self.entries.len());
+        let mut represented = HashSet::with_capacity(self.entries.len());
+        self.represented_collisions.clear();
+        for entry in &self.entries {
+            let name = entry.mount_name();
+            if !represented.insert(name.clone()) { self.represented_collisions.insert(name.into_owned()); }
+        }
         self.duplicate_names.clear();
         for entry in &self.entries {
             if !names.insert(entry.name.as_str()) {
@@ -155,6 +189,42 @@ pub struct Download {
     pub state: ContentState,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct RemoteFile {
+    pub entry: Entry,
+    pub revision: String,
+    pub can_edit: bool,
+    pub can_add_children: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadRequest {
+    pub entry: Entry,
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum UploadState { Pending, Uploading, Uploaded, Failed(String) }
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PendingUpload {
+    pub entry_id: String,
+    pub remote_id: Option<String>,
+    pub parent_id: String,
+    pub generation: u64,
+    pub state: UploadState,
+    pub baseline: Option<RemoteFile>,
+    pub entry: Entry,
+    pub committed_generation: u64,
+    #[serde(default)]
+    pub attempt_generation: Option<u64>,
+    #[serde(default)]
+    pub write_denied: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PendingConflict { pub entry_id: String, pub reason: String }
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Account {
     pub identity: Identity,
@@ -169,6 +239,12 @@ pub struct Account {
     pub downloads: Vec<Download>,
     #[serde(default)]
     pub mount_identity: Option<(u64, u64)>,
+    #[serde(default)]
+    pub uploads: Vec<PendingUpload>,
+    #[serde(default)]
+    pub conflicts: Vec<PendingConflict>,
+    #[serde(default)]
+    pub remote_files: Vec<RemoteFile>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -190,6 +266,8 @@ pub enum Command {
     RenameRemote { account_id: String, entry_id: String, name: String },
     InspectName { account_id: String, entry_id: String, destination: PathBuf },
     ReviewName { account_id: String, entry_id: String },
+    SyncNow { account_id: String },
+    OpenNativePath { path: PathBuf },
     Snapshot,
 }
 
@@ -200,6 +278,9 @@ pub enum ProviderError {
     Unavailable,
     InvalidResponse,
     Configuration(String),
+    PermissionDenied(String),
+    Conflict,
+    NotFound,
 }
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -209,6 +290,9 @@ impl std::fmt::Display for ProviderError {
             Self::Unavailable => write!(f, "Google is unavailable; retry when online"),
             Self::InvalidResponse => write!(f, "Google returned incomplete or invalid metadata or file contents"),
             Self::Configuration(message) => write!(f, "{message}"),
+            Self::PermissionDenied(message) => write!(f, "Permission denied: {message}"),
+            Self::Conflict => write!(f, "Remote state changed; pending conflict requires review"),
+            Self::NotFound => write!(f, "Remote entry is unavailable or missing"),
         }
     }
 }
@@ -238,10 +322,22 @@ pub trait Drive: Send + Sync {
     async fn rename(&self, _: &Credentials, _: &NameMetadata, _: &str) -> Result<Entry, ProviderError> {
         Err(ProviderError::Configuration("Remote renaming is unavailable for this provider".into()))
     }
+    /// Revalidate access and current type by remote identity; never export document contents.
+    async fn native_document(&self, _credentials: &Credentials, _id: &str) -> Result<Entry, ProviderError> {
+        Err(ProviderError::Configuration("Native-document access validation is unavailable for this provider".into()))
+    }
     /// Writes verified, complete contents to a new private partial path. On error,
-    /// the caller must discard any partial file; it must never publish its contents.
     async fn download(&self, _credentials: &Credentials, _entry: &Entry, _destination: &std::path::Path) -> Result<(), ProviderError> {
         Err(ProviderError::Configuration("This provider supports metadata only; file downloads are unavailable.".into()))
+    }
+    async fn inspect(&self, _credentials: &Credentials, _entry_id: &str) -> Result<RemoteFile, ProviderError> {
+        Err(ProviderError::Configuration("Provider write inspection unavailable".into()))
+    }
+    async fn reserve_id(&self, _credentials: &Credentials) -> Result<String, ProviderError> {
+        Err(ProviderError::Configuration("Provider identity reservation unavailable".into()))
+    }
+    async fn upload(&self, _credentials: &Credentials, _request: &UploadRequest, _source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
+        Err(ProviderError::Configuration("Provider uploads unavailable".into()))
     }
 }
 

@@ -310,6 +310,53 @@ class AcceptanceStepTests(unittest.TestCase):
         self.assertNotEqual(retried.returncode, 0)
         self.assertEqual({path.name: path.read_bytes() for path in evidence.iterdir()}, before_retry)
 
+    def test_evidence_preserves_uploads_and_rejects_unknown_nested_fields(self):
+        snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+        account = snapshot["accounts"][0]
+        item = account["listings"][0]["entries"][0]
+        remote = {"entry": item, "revision": "reviewed-etag", "can_edit": True, "can_add_children": False}
+        account["remote_files"] = [remote]
+        account["conflicts"] = [{"entry_id": item["id"], "reason": "Remote edit"}]
+        account["uploads"] = [{"entry_id": item["id"], "remote_id": item["id"], "parent_id": "root",
+                               "generation": 2, "state": {"Failed": "Permission denied"},
+                               "baseline": remote, "entry": item, "committed_generation": 1,
+                               "attempt_generation": 2, "write_denied": True}]
+        self.checkpoint.write_text(json.dumps(snapshot))
+        self.snapshot.write_text(json.dumps(snapshot))
+        evidence = self.root / "upload-evidence"
+        result = self.run_step(runner_args=("--evidence-dir", str(evidence)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((evidence / "pre-status.json").read_text()), snapshot)
+        self.action.unlink()
+        remote["secret"] = "must-not-be-recorded"
+        self.snapshot.write_text(json.dumps(snapshot))
+        rejected = self.root / "rejected-upload-evidence"
+        result = self.run_step(runner_args=("--evidence-dir", str(rejected)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.action.exists())
+        self.assertFalse((rejected / "pre-status.json").exists())
+        self.assertNotIn("must-not-be-recorded", self.evidence_contents(rejected))
+
+    def test_evidence_preserves_represented_collisions_and_rejects_invalid_names(self):
+        snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+        listing = snapshot["accounts"][0]["listings"][0]
+        listing["represented_collisions"] = ["report.gdoc"]
+        self.checkpoint.write_text(json.dumps(snapshot))
+        self.snapshot.write_text(json.dumps(snapshot))
+        evidence = self.root / "collision-evidence"
+        result = self.run_step(runner_args=("--evidence-dir", str(evidence)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((evidence / "pre-status.json").read_text()), snapshot)
+        self.action.unlink()
+        listing["represented_collisions"] = [{"secret": "must-not-be-recorded"}]
+        self.snapshot.write_text(json.dumps(snapshot))
+        rejected = self.root / "invalid-collision-evidence"
+        result = self.run_step(runner_args=("--evidence-dir", str(rejected)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.action.exists())
+        self.assertFalse((rejected / "pre-status.json").exists())
+        self.assertNotIn("must-not-be-recorded", self.evidence_contents(rejected))
+
     def test_evidence_mode_excludes_action_arguments_and_output(self):
         secret = "do-not-record-action-secret"
         self.prepare_restart(STABLE_SNAPSHOT)

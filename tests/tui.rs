@@ -34,13 +34,40 @@ impl Drive for DriveFixture {
         tokio::fs::write(destination, b"streamed bytes\0not metadata\n").await
             .map_err(|error| ProviderError::Configuration(error.to_string()))
     }
-    async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
+    async fn inspect(&self, _: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        let (name, parent, mime) = match entry_id {
+            "my-root" => ("My Drive", "", "application/vnd.google-apps.folder"),
+            "folder" => ("Documents", "my-root", "application/vnd.google-apps.folder"),
+            "nested" => ("nested.txt", "folder", "text/plain"),
+            _ => return Err(ProviderError::NotFound),
+        };
+        let version = std::fs::read_to_string(root.join("remote-version")).unwrap_or_else(|_| "fixture-v1".into());
+        Ok(RemoteFile { entry: Entry { id: entry_id.into(), name: name.into(), mime_type: mime.into(),
+            parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
+            size: (entry_id == "nested").then(|| std::fs::metadata(root.join("remote-bytes")).map_or(28, |metadata| metadata.len()).to_string()),
+            modified_time: None, version: Some(version.clone()) }, revision: version, can_edit: true, can_add_children: true })
+    }
+    async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        if !root.join("allow-upload").exists() { return Err(ProviderError::Unavailable); }
+        let current = self.inspect(credentials, &request.entry.id).await?;
+        if request.expected_revision.as_deref() != Some(current.revision.as_str()) { return Err(ProviderError::Conflict); }
+        let bytes = tokio::fs::read(source).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        tokio::fs::write(root.join("remote-bytes"), bytes).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        tokio::fs::write(root.join("remote-version"), "fixture-v2").await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        self.inspect(credentials, &request.entry.id).await
+    }
+    async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let (id, name, mime, next) = if folder == "deep" { ("deep-first", "viewport-first.txt", "text/plain", None) }
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }
             else if page.is_some() { ("second", "second-page.txt", "text/plain", None) }
             else { ("folder", "Documents", "application/vnd.google-apps.folder", Some("page-2".into())) };
         let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: (id == "nested").then(|| "28".into()), modified_time: None, version: Some("fixture-v1".into()) }];
+        if id == "nested" {
+            entries[0] = self.inspect(credentials, id).await?.entry;
+        }
         if folder == "folder" {
             entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()) });
         } else if folder == "deep" {

@@ -42,6 +42,21 @@ impl Drive for DriveFixture {
         let names = if folder == "folder" { vec![("nested", "nested.bin")] } else if page.is_none() { vec![("folder", "Folder"), ("first", "duplicate"), ("bad", "../unsafe"), ("file", "exact.bin")] } else { vec![("second", "duplicate"), ("denied", "denied.bin"), ("broken", "broken.bin")] };
         Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()) }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
     }
+    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        let (name, parent, folder) = match id {
+            "root" => ("Root", "", true),
+            "folder" => ("Folder", "root", true),
+            "nested" => ("nested.bin", "folder", false),
+            "file" => ("exact.bin", "root", false),
+            "denied" => ("denied.bin", "root", false),
+            "broken" => ("broken.bin", "root", false),
+            _ => return Err(ProviderError::NotFound),
+        };
+        Ok(RemoteFile {
+            entry: Entry { id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| CONTENT.len().to_string()), version: Some("1".into()) },
+            revision: "etag-1".into(), can_edit: true, can_add_children: true,
+        })
+    }
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
         assert_eq!(credentials.access_token, "account");
         self.transfers.fetch_add(1, Ordering::SeqCst);
@@ -110,9 +125,12 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     let failed = engine.command(Command::Snapshot).await.unwrap();
     assert!(failed.accounts[0].downloads.iter().any(|d| d.entry_id == "broken" && matches!(d.state, ContentState::Failed(_))));
     let writes = tokio::task::spawn_blocking({ let mount = mount.clone(); move || {
-        assert_eq!(std::fs::write(mount.join("exact.bin"), b"overwrite").unwrap_err().raw_os_error(), Some(libc::EROFS));
+        std::fs::write(mount.join("Folder/nested.bin"), b"locally saved bytes").unwrap();
+        std::fs::OpenOptions::new().write(true).open(mount.join("Folder/nested.bin")).unwrap().sync_all().unwrap();
         assert!(std::os::unix::fs::symlink("/etc/passwd", mount.join("link")).is_err());
     }}).await; writes.unwrap();
+    assert_eq!(read(mount.join("Folder/nested.bin")).await.unwrap(), b"locally saved bytes");
+    assert!(engine.command(Command::Snapshot).await.unwrap().accounts[0].uploads.iter().any(|u| u.entry_id == "nested" && u.state != UploadState::Uploaded));
     assert!(engine.shutdown().await); drop(engine);
     let restarted = open();
     let retained = restarted.command(Command::Snapshot).await.unwrap();
@@ -121,6 +139,7 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     let before = drive.transfers.load(Ordering::SeqCst);
     assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
     assert_eq!(drive.transfers.load(Ordering::SeqCst), before);
+    assert_eq!(read(mount.join("Folder/nested.bin")).await.unwrap(), b"locally saved bytes");
     drive.offline.store(true, Ordering::SeqCst);
     restarted.command(Command::Browse { account_id: "account".into(), folder_id: "root".into(), more: false }).await.unwrap();
     let failed_refresh = support::settled(&restarted).await;

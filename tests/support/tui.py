@@ -132,7 +132,7 @@ try:
     key(b"\r")
     expect("cloud-only")
     if exercise_fuse:
-        expect("Mounted read-only")
+        expect("Mounted - U safely unmounts")
         key(b"\r")
         expect("read failed:")
         key(b"\r")
@@ -142,12 +142,40 @@ try:
             time.sleep(0.05)
         assert (root / "opened-bytes").read_bytes() == b"streamed bytes\0not metadata\n"
         assert (root / "opened-path").read_text() == str(root / "名前-é-drive" / "Documents" / "nested.txt")
+        mounted_file = root / "名前-é-drive" / "Documents" / "nested.txt"
+        with mounted_file.open("wb") as saved:
+            saved.write(b"durable TUI save\0exact bytes\n")
+            saved.flush()
+            os.fsync(saved.fileno())
+        expect("Pending upload")
+        expect("upload failed: Google is unavailable")
+        assert mounted_file.read_bytes() == b"durable TUI save\0exact bytes\n"
+        resize(10, 80)
+        expect("Pending upload")
+        expect("> [file] nested.txt")
+        resize(48, 160)
+        (root / "allow-upload").touch()
+        key(b"s")
+        expect("Uploaded")
+        assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
+        (root / "allow-upload").unlink()
+        with mounted_file.open("wb") as saved:
+            saved.write(b"keep this conflicting local save\n")
+            saved.flush()
+            os.fsync(saved.fileno())
+        expect("upload failed: Google is unavailable")
+        (root / "remote-version").write_text("external-edit-v3")
+        (root / "allow-upload").touch()
+        key(b"s")
+        expect("Pending conflict")
+        assert mounted_file.read_bytes() == b"keep this conflicting local save\n"
+        assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
         key(b"U")
         expect("Unmounted - M mounts")
         key(b"m\x15" + str(root / "reapproved-drive").encode() + b"\r")
         expect("PENDING ACTIVATION")
         key(b"y")
-        expect("Mounted read-only")
+        expect("Mounted - U safely unmounts")
     key(b"\x1b[B")
     expect("Held from mount:")
     expect("nested.txt")
@@ -174,13 +202,17 @@ try:
     expect("alice@example.test")
     expect("second-page.txt")
     if exercise_fuse:
-        expect("Mounted read-only")
+        expect("Mounted - U safely unmounts")
+        expect("Pending conflict")
+        key(b"\r")
+        expect("Pending conflict")
+        assert (root / "reapproved-drive" / "Documents" / "nested.txt").read_bytes() == b"keep this conflicting local save\n"
     key(b"U")
     expect("Unmounted - M mounts")
     close()
     print("Observed real TUI: cancellation, provider failure, activation review, cache-budget limitation, pagination, held-name metadata browsing, close/restart retention")
     if exercise_fuse:
-        print("Isolated opener evidence: Enter opened an actual FUSE file, first read failed visibly, retry returned exact bytes, cached status, safe unmount/remount; not default desktop application proof")
+        print("Real FUSE/TUI evidence: opener retry and exact read bytes; durable save, Pending upload/failure, narrow-screen status, Uploaded with exact remote bytes, persistent Pending conflict and protected local bytes; safe unmount/remount. Not default desktop application proof.")
     else:
         print("SKIPPED mounted-file/opener evidence: SYNCJETTY_SKIP_FUSE=1")
 finally:

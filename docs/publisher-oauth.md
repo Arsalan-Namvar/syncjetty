@@ -1,12 +1,12 @@
 # Publisher OAuth provisioning
 
-My Drive remains mounted read-only, with ordinary-file downloads and default-application opening. Name resolution adds explicit remote metadata renaming and inspection downloads without permitting filesystem writes, uploads or deletes. Activation approves a dedicated mount directory; mount failures are separate from account activation.
+Streamed My Drive supports ordinary-file downloads on demand, default-application opening, ordinary file/folder creation, and ordinary-file edits through the FUSE mount. Native Google documents appear as read-only typed browser links. Name resolution supports explicit remote metadata renaming and inspection copies. Activation approves a dedicated mount directory; mount failures are separate from account activation. Local save acknowledgement means durable local contents and pending work, not a completed upload. Deletes, filesystem rename/move, mirrored folders, cache-budget enforcement, shortcuts and symlinks remain unsupported.
 
 ## Publisher prerequisites (not end-user setup)
 
 1. Use a publisher-controlled Google Cloud project. Enable Drive API. Configure the application's branding, support contact, verified domains, privacy policy, and terms as required by Google.
 2. Create an OAuth client of type **Desktop app**, with loopback IP redirects. Do not create a web-client secret flow or use the deprecated out-of-band redirect.
-3. Request `https://www.googleapis.com/auth/drive` for metadata, ordinary-file reads and explicit remote renaming. Existing `drive.readonly` and metadata-only grants must reconnect to consent to the broader scope before remote renaming; refresh cannot upgrade an old grant. Existing metadata and cached contents are retained on authorization failure, and reconnect remains available. Review the current [Drive scope classifications and verification requirements](https://developers.google.com/workspace/drive/api/guides/api-specific-auth). This is not the narrow per-file `drive.file` scope. Complete applicable restricted-scope verification/security assessment and production publishing before distributing an unattended release. Do not represent a Testing-mode authorization as production verification.
+3. Request `https://www.googleapis.com/auth/drive` for metadata, ordinary-file reads, file/folder creates and updates, and explicit remote renaming. Existing metadata-only or `drive.readonly` authorizations must explicitly reconnect and consent to the broader scope; refresh cannot upgrade an old grant. Existing metadata and cached contents are retained on authorization failure. Review the current [Drive scope classifications and verification requirements](https://developers.google.com/workspace/drive/api/guides/api-specific-auth). This is not the narrow per-file `drive.file` scope. Complete applicable restricted-scope verification/security assessment and production publishing before distributing an unattended release. Do not represent a Testing-mode authorization as production verification.
 4. Build the distributed binary with the publisher's desktop client configuration:
 
    ```sh
@@ -35,7 +35,17 @@ The engine uses a private runtime directory/socket and a private state directory
 
 ## Activation and discovery
 
-Authorize in the system browser, then review account identity, a dedicated empty absolute directory, read-only My Drive, per-account evictable cache budget (default 10 GiB, not yet enforced), and the permanent-deletion warning. The engine creates a missing dedicated directory; it never adopts populated storage. Populated paths, symlink paths, overlapping account locations, and missing acknowledgement are rejected. Mounting revalidates the approved directory identity. Existing metadata-only activations lack mount approval identity and must be reapproved before mounting. Shared Drives and shared-with-you browsing belong to later slices.
+Authorize in the system browser, then review account identity, a dedicated empty absolute directory, streamed My Drive with ordinary-file/folder creates and ordinary-file edits, per-account evictable cache budget (default 10 GiB, not yet enforced), and the permanent-deletion warning. The engine creates a missing dedicated directory; it never adopts populated storage. Populated paths, symlink paths, overlapping account locations, and missing acknowledgement are rejected. Mounting revalidates the approved directory identity. Existing metadata-only activations lack mount approval identity and must be reapproved before mounting. Shared Drives and shared-with-you browsing belong to later slices.
+
+Browse folder children by stable Drive ID; names are labels, not identities. TUI pagination remains explicit; filesystem listing completes pagination before exposing safe names. Loading, partial, failed, and complete discovery are distinct from an empty successful listing. Partial pages and last-known entries persist across restart. Uncertain disappearance never authorizes deletion. Opening an ordinary file verifies its Drive version and complete bytes before publishing a reusable cached copy; failed partial downloads are never served. Native Google documents open as validated browser links rather than exported contents; shortcuts remain unsupported.
+
+### Durable saves and upload holds
+
+Create ordinary files and folders and edit ordinary files using normal filesystem applications in the approved mount. Known Drive permission denial rejects a create or write rather than pretending it succeeded. An acknowledged save persists local contents and pending upload metadata before returning success; it does not wait for Google or establish cloud completion. Keep the private state directory intact: it may contain the only copy of pending work. The configured cache budget is not enforced, and pending contents are not disposable downloaded cache.
+
+The TUI and `syncjetty status` distinguish pending, uploading, uploaded, and failed work from downloads. Only confirmed remote completion establishes uploaded state; a newer local save remains pending. Network interruption, expired authorization, and permission loss after an acknowledged save leave that work preserved across daemon restarts. Reconnect explicitly when the authorization needs the broader Drive scope.
+
+If the remote version, placement, identity, or permissions cannot safely match the saved baseline, the item is held as a pending conflict instead of overwriting remote data. Local contents remain preserved, and unrelated safe uploads may continue. There is no conflict-resolution UI yet: neither a hold nor a failed upload means the local change reached Drive. Do not delete retained state to clear a hold, and do not assume a held item will automatically overwrite or rename the remote item.
 
 Browse folder children by stable Drive ID; names are labels, not identities. TUI pagination remains explicit; filesystem listing completes pagination before exposing safe names. Loading, partial, failed, and complete discovery are distinct from an empty successful listing. Duplicate sibling names and Linux-incompatible names remain visible as held entries. Press N for the selected item's name-resolution panel and current owner permissions, R to enter an explicit remote name, or D for an absolute inspection-copy destination. Enter confirms the input; Escape cancels. Inspection copies never overwrite existing files or symlinks and are published only after complete verified download and durable synchronization. Rename revalidates current item identity, revision, permission and sibling names, uses a conditional update, then rediscovers siblings before exposure. Failed or uncertain updates retain the previous durable hold until refresh. No local escaped/suffixed mapping chooses a duplicate winner. Remote writes require explicitly authorized disposable storage for live acceptance.
 
@@ -43,13 +53,15 @@ Browse folder children by stable Drive ID; names are labels, not identities. TUI
 
 Use only an explicitly authorized dedicated test account/storage. Do not borrow unrelated personal/shared data or create a developer project for the end user. Record the production project status without recording client secrets, authorization codes, access tokens, or refresh tokens.
 
-- Launch the actual TUI in the supported desktop session and select Connect. Confirm the system browser displays the publisher identity and expected Drive scope. Reconnect a previously read-only account and verify the new consent rather than assuming refresh upgraded permission.
+- Launch the actual TUI in the supported desktop session and select Connect (or reconnect an existing read-only grant). Confirm the system browser displays the publisher identity and expected full Drive scope. Broader consent requires explicit authorization.
 - Cancel in the browser and from the TUI; verify no new account activates. Repeat and approve consent.
-- Review the returned account identity. Attempt activation using a populated directory and verify its exact contents remain intact. Then approve an empty dedicated directory and a chosen cache budget. Confirm the TUI reports Mounted read-only, or an actionable mount failure.
+- Review the returned account identity. Attempt activation using a populated directory and verify its exact contents remain intact. Then approve an empty dedicated directory and a chosen cache budget (not enforced). Confirm the TUI reports a mounted drive, or an actionable mount failure.
 - Browse a real paginated and nested folder. Confirm names/IDs against authorized Drive metadata, with no content downloads merely from listing and no remote mutations. Open one authorized ordinary test file through Enter and through normal filesystem reads; compare exact bytes to an independently known fixture. Observe the actual default application, not just an opener exit status. Repeat after restart to verify cache reuse. Never grant fixture upload/delete permission implicitly.
 - Close/reopen the TUI, restart the daemon, and verify account, review settings, and known metadata remain. Confirm a subsequent browse refreshes unattended via the keyring.
 - Revoke the application's access in Google account settings. Browse again: authorization failure must retain metadata and offer reconnection. Attempt reconnection using a different account; it must not replace the existing account's identity/state.
 - Repeat after network interruption and interrupted enumeration. An error/incomplete state is not a successfully empty account. Do not infer deletion from absence.
+- Only after separately authorizing uploads to a named disposable fixture, create a nested folder and ordinary file through the mount, then edit the file with independently known bytes. Record local save acknowledgement separately from pending/uploading/confirmed uploaded state. Compare bytes, account, parent and remote identity independently in Drive after confirmed completion. Reopen locally and restart the owned daemon to check retained bytes and pending state; use authorized network interruption to observe upload failure/recovery without discarding pending contents. Do not use real documents or infer write permission from read-only acceptance.
+- With explicit permission to change that same disposable remote fixture concurrently, retain a local pending edit, independently edit the remote file, and attempt synchronization. Verify a visible persistent conflict hold, preserved local bytes, and unchanged independently edited remote bytes rather than a silent overwrite. Check that a separate safe disposable item can still upload. There is no resolution UI to exercise. If permission-denial testing is separately authorized, verify known denial rejects new writes and later denial preserves already acknowledged pending work. Record each actual outcome; these instructions are not live verification or permission to mutate any account.
 
 A controlled adapter/PTY test does not prove Google sign-in, Secret Service behavior on the user's desktop, production verification, or Wayland/X11 browser integration. Record these checks separately; do not mark them passed without running them.
 
@@ -110,9 +122,9 @@ uses an isolated real daemon/public status control and the actual TUI in a PTY:
 a failed checkpoint cannot send `q`; a matching checkpoint closes the TUI while
 the daemon remains usable. No Google consent, credentials, user keyring, real
 desktop, or live action is needed. This tooling does not prove live authorization
-or discovery. All dedicated-account permission gates above and the
-`drive.readonly` scope apply to this slice; they grant no permission for
-remote fixture writes/deletes or additional authorization.
+or discovery. All dedicated-account permission gates above apply to this slice;
+the full `drive` scope does not itself grant permission for remote fixture
+writes/deletes or additional authorization.
 
 ### Durable local workflow
 

@@ -5,6 +5,8 @@ use std::{collections::HashMap, fs, os::unix::fs::{MetadataExt, OpenOptionsExt, 
 use tokio::sync::Mutex;
 #[path = "stream.rs"]
 mod stream;
+#[path = "uploads.rs"]
+mod uploads;
 
 #[derive(Clone)]
 pub struct Engine(Arc<Shared>);
@@ -21,6 +23,8 @@ struct Shared {
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
     cache: PathBuf,
+    sync: Mutex<()>,
+    sync_worker_started: std::sync::atomic::AtomicBool,
 }
 struct State {
     database: Connection,
@@ -75,6 +79,9 @@ impl Engine {
         snapshot.authorizing = false;
         for account in &mut snapshot.accounts {
             account.mount = MountState::Unmounted;
+            for upload in &mut account.uploads {
+                if matches!(upload.state, UploadState::Uploading) { upload.state = UploadState::Pending; }
+            }
             for download in &mut account.downloads {
                 if matches!(download.state, ContentState::Downloading) {
                     download.state = ContentState::Failed("Download interrupted; open again to retry. No partial content is valid.".into());
@@ -94,7 +101,7 @@ impl Engine {
         let metadata = fs::symlink_metadata(&cache)?;
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache })))
+        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, sync: Mutex::new(()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) })))
     }
 
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
@@ -104,6 +111,19 @@ impl Engine {
         } else { None };
         let mut state = self.0.state.lock().await;
         match command {
+            Command::OpenNativePath { path } => {
+                drop(state);
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    let result = engine.open_native_path(&path).await;
+                    if let Err(error) = &result {
+                        let mut state = engine.0.state.lock().await;
+                        state.snapshot.notice = Some(format!("Cannot open Google document: {error:#}")); state.persist()?;
+                    }
+                    result
+                }).await??;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::Snapshot => {},
             Command::ReviewName { account_id, entry_id } => {
                 drop(state); self.resolve_name_owned(account_id, entry_id, None, None).await?;
@@ -116,6 +136,10 @@ impl Engine {
             Command::InspectName { account_id, entry_id, destination } => {
                 drop(state); self.resolve_name_owned(account_id, entry_id, None, Some(destination)).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::SyncNow { account_id } => {
+                anyhow::ensure!(state.snapshot.accounts.iter().any(|account| account.identity.id == account_id && account.activated), "Unknown activated account");
+                self.enqueue_sync(account_id);
             },
             Command::Mount { account_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -189,9 +213,10 @@ impl Engine {
                 account.mount_path = mount_path;
                 account.cache_bytes = cache_bytes;
                 account.activated = true;
-                state.snapshot.notice = Some("Activation approved. Mounting read-only My Drive; contents download only on open. Cache budget enforcement and writes are not supported in this slice.".into());
+                state.snapshot.notice = Some("Activation approved. Local saves are durable pending uploads; cloud completion is separate. Local disk failure can lose work before upload.".into());
                 state.persist()?;
                 self.enqueue_mount(account_id);
+                self.start_sync_worker();
             },
             Command::Browse { account_id, folder_id, more } => {
                 anyhow::ensure!(!state.snapshot.authorizing, "Finish or cancel authorization before browsing");
@@ -203,7 +228,7 @@ impl Engine {
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
-                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default() });
+                        account.listings.push(Listing { folder_id: folder_id.clone(), entries: Vec::new(), state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default(), represented_collisions: Default::default() });
                         account.listings.len() - 1
                     }
                 };
@@ -387,7 +412,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new() });
             }
             Ok(())
         })();
@@ -429,10 +454,12 @@ impl Engine {
             .map_err(|_| ProviderError::Unavailable)?
             .map_err(|_| ProviderError::Configuration("Cannot securely save refreshed authorization; unlock the desktop keyring".into()))?;
         drop(publication);
-        let (cursor, replay) = {
+        let (cursor, replay, remote_folder_id) = {
             let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            let remote_folder_id = remote_entry_id(account, folder_id).ok_or_else(|| ProviderError::Configuration("Folder is still pending upload; retry after it reaches Drive".into()))?.to_owned();
             let listing = find_listing(&state.snapshot, account_id, folder_id)?;
-            (listing.change_cursor.clone(), listing.replay_pending)
+            (listing.change_cursor.clone(), listing.replay_pending, remote_folder_id)
         };
         if cursor.is_none() {
             if page.is_some() || replay {
@@ -445,13 +472,15 @@ impl Engine {
             persist_discovery(&mut state)?;
         }
         if !replay {
-            let page = self.0.dependencies.drive.list(&credentials, folder_id, page).await?;
-            if page.entries.iter().any(|entry| entry.id.is_empty() || !entry.parents.iter().any(|id| id == folder_id)) {
+            let page = self.0.dependencies.drive.list(&credentials, &remote_folder_id, page).await?;
+            if page.entries.iter().any(|entry| entry.id.is_empty() || !entry.parents.iter().any(|id| id == &remote_folder_id)) {
                 return Err(ProviderError::InvalidResponse);
             }
             let mut state = self.0.state.lock().await;
+            let mut incoming = page.entries;
+            reconcile_upload_inventory(&mut state.snapshot, account_id, &mut incoming);
             let listing = find_listing_mut(&mut state.snapshot, account_id, folder_id)?;
-            merge_entries(&mut listing.entries, page.entries);
+            merge_entries(&mut listing.entries, incoming);
             listing.next_page = page.next_page;
             listing.incomplete |= page.incomplete;
             listing.replay_pending = listing.next_page.is_none();
@@ -473,6 +502,16 @@ impl Engine {
                 return Err(ProviderError::InvalidResponse);
             }
             let mut state = self.0.state.lock().await;
+            let mut incoming = changes.changes.iter().filter_map(|c| c.entry.clone()).collect::<Vec<_>>();
+            reconcile_upload_inventory(&mut state.snapshot, account_id, &mut incoming);
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            let mut changes = changes;
+            for change in &mut changes.changes {
+                if let Some(entry) = change.entry.as_mut() {
+                    let id = mount_entry_id(account, &entry.id);
+                    if let Some(current) = incoming.iter().find(|e| e.id == id) { *entry = current.clone(); }
+                }
+            }
             let listing = find_listing_mut(&mut state.snapshot, account_id, folder_id)?;
             let mut entries = Vec::new();
             for change in changes.changes {
@@ -542,4 +581,42 @@ fn empty_mount(path: &Path) -> Result<PathBuf> {
     anyhow::ensure!(fs::read_dir(&path)?.next().is_none(), "Mount location is populated; select a dedicated empty directory");
     anyhow::ensure!(path.parent().is_some(), "Filesystem root is not a dedicated mount location");
     Ok(path)
+}
+
+fn remote_entry_id<'a>(account: &'a Account, entry_id: &'a str) -> Option<&'a str> {
+    match account.uploads.iter().find(|upload| upload.entry_id == entry_id) {
+        Some(upload) => upload.remote_id.as_deref(),
+        None => Some(entry_id),
+    }
+}
+
+fn mount_entry_id<'a>(account: &'a Account, remote_id: &'a str) -> &'a str {
+    account.uploads.iter().find(|upload| upload.remote_id.as_deref() == Some(remote_id)).map_or(remote_id, |upload| upload.entry_id.as_str())
+}
+
+fn reconcile_upload_inventory(snapshot: &mut Snapshot, account_id: &str, entries: &mut Vec<Entry>) {
+    let Some(account) = snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) else { return; };
+    for entry in entries {
+        if let Some(upload) = account.uploads.iter().find(|u| u.remote_id.as_deref() == Some(&entry.id)) {
+            if !matches!(upload.state, UploadState::Uploaded) {
+                // Inventory has no ETag: version-only drift must be checked by
+                // fresh inspection before upload, not treated as a changed validator.
+                if upload.baseline.as_ref().is_some_and(|baseline| !same_upload_metadata(&baseline.entry, entry)) && !account.conflicts.iter().any(|c| c.entry_id == upload.entry_id) {
+                    account.conflicts.push(PendingConflict { entry_id: upload.entry_id.clone(), reason: "Remote metadata changed while local upload is pending".into() });
+                }
+                *entry = upload.entry.clone();
+            } else { entry.id = upload.entry_id.clone(); }
+        }
+        let id = mount_entry_id(account, &entry.id);
+        if id != entry.id { entry.id = id.to_owned(); }
+        for parent in &mut entry.parents {
+            let id = mount_entry_id(account, parent);
+            if id != parent.as_str() { *parent = id.to_owned(); }
+        }
+    }
+}
+
+fn same_upload_metadata(left: &Entry, right: &Entry) -> bool {
+    left.id == right.id && left.name == right.name && left.mime_type == right.mime_type
+        && left.parents == right.parents && left.size == right.size && left.modified_time == right.modified_time
 }

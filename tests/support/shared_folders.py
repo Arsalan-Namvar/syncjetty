@@ -62,31 +62,45 @@ def resize(rows, columns):
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
     os.killpg(process.pid, signal.SIGWINCH)
 
-def settled():
+def snapshot():
+    with socket.socket(socket.AF_UNIX) as control:
+        control.connect(str(runtime / "syncjetty/control.sock"))
+        control.sendall(b'"Snapshot"\n')
+        def exact(size):
+            data = b""
+            while len(data) < size:
+                # The daemon and TUI share a runtime in this fixture. Drain
+                # redraws while awaiting IPC so a full PTY cannot block both.
+                global buffer
+                readable, _, _ = select.select([control, master], [], [], 8)
+                if not readable:
+                    raise AssertionError("Timed out awaiting public status response")
+                if master in readable:
+                    buffer += os.read(master, 65536)
+                if control not in readable:
+                    continue
+                chunk = control.recv(size - len(data))
+                if not chunk:
+                    raise AssertionError("Incomplete public status response")
+                data += chunk
+            return data
+        response = b""
+        while True:
+            size = struct.unpack(">I", exact(4))[0]
+            if not size:
+                break
+            response += exact(size)
+    return json.loads(response)["Ok"]
+
+
+def settled_offline():
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        with socket.socket(socket.AF_UNIX) as control:
-            control.connect(str(runtime / "syncjetty/control.sock"))
-            control.sendall(b'"Snapshot"\n')
-            def exact(size):
-                data = b""
-                while len(data) < size:
-                    chunk = control.recv(size - len(data))
-                    if not chunk:
-                        raise AssertionError("Incomplete public status response")
-                    data += chunk
-                return data
-            response = b""
-            while True:
-                size = struct.unpack(">I", exact(4))[0]
-                if not size:
-                    break
-                response += exact(size)
-        snapshot = json.loads(response)["Ok"]
-        if not any(listing["state"] == "Loading" for account in snapshot["accounts"] for listing in account["listings"]):
+        accounts = snapshot()["accounts"]
+        if (all(account["work_offline"] for account in accounts)
+                and not any(listing["state"] == "Loading" for account in accounts for listing in account["listings"])):
             return
-        time.sleep(0.02)
-    raise AssertionError("Discovery did not settle before account connection")
+    raise AssertionError("Offline discovery did not settle before account connection")
 
 
 try:
@@ -141,9 +155,13 @@ try:
     key(b"h\r")
     expect("Folder: Shared with you / Shared writable")
     expect("Shared nested")
+    # An idle snapshot alone races the periodic discovery worker. Acknowledge
+    # Work offline first: in-flight discovery can finish, but none can restart.
+    key(b"o")
+    expect("Working offline. Cached contents and local saves remain available")
+    settled_offline()
     # A newly connected account starts at My Drive; returning to Alice keeps
     # Alice's shared-folder breadcrumb instead of borrowing Bob's root.
-    settled()
     key(b"c")
     expect("Account authorized. Review activation")
     key(b"\t")

@@ -56,10 +56,11 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
 }
 
 pub(super) fn scope_held(account: &Account, id: &str) -> bool {
-    if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == account.identity.root_id || affected_entries(account, &listing.folder_id).contains(id))) { return true; }
+    if shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available || account.shared_drive_error.is_some()) { return true; }
+    if account.listings.iter().any(|listing| listing.incomplete && ((listing.folder_id == account.identity.root_id && shared_drives::containing_drive(account, id).is_none()) || affected_entries(account, &listing.folder_id).contains(id))) { return true; }
     account.discovery_holds.keys().any(|held| {
         let local = mount_entry_id(account, held);
-        local == account.identity.root_id || affected_entries(account, local).contains(id)
+        (local == account.identity.root_id && shared_drives::containing_drive(account, id).is_none()) || affected_entries(account, local).contains(id)
     })
 }
 
@@ -85,6 +86,7 @@ fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
         listing.entries.retain(|entry| !affected.contains(&entry.id));
     }
     account.listings.retain(|listing| !affected.contains(&listing.folder_id));
+    account.change_scopes.retain(|folder, _| !affected.contains(folder));
     account.downloads.retain(|download| !affected.contains(&download.entry_id));
     let remote_ids = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id)).filter_map(|upload| upload.remote_id.clone()).collect::<HashSet<_>>();
     account.remote_files.retain(|remote| !affected.contains(&remote.entry.id) && !remote_ids.contains(&remote.entry.id));
@@ -92,15 +94,22 @@ fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
 }
 
 pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataChange>, outside: &HashSet<String>) {
+    // A membership event anywhere in a page invalidates destructive authority
+    // for its whole scope, even when file events precede it in provider order.
+    for change in &changes {
+        if change.removed && account.shared_drives.iter().any(|drive| drive.id == change.id) {
+            account.discovery_holds.insert(change.id.clone(), "Shared Drive root unavailable or membership changed; local data retained".into());
+        }
+    }
     for change in changes {
         let id = mount_entry_id(account, &change.id).to_owned();
         let known = account.listings.iter().any(|listing| listing.folder_id == id || listing.entries.iter().any(|entry| entry.id == id));
         if change.removed {
-            if account.listings.iter().any(|listing| listing.incomplete) {
-                account.discovery_holds.insert(id, "Incomplete inventory cannot confirm destructive changes; retry complete discovery".into());
+            if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == id || affected_entries(account, &listing.folder_id).contains(&id))) || shared_drives::containing_drive(account, &id).is_some_and(|drive| !drive.available || account.shared_drive_error.is_some()) {
+                account.discovery_holds.insert(id, "Incomplete or unavailable inventory cannot confirm destructive changes; retry complete discovery".into());
                 continue;
             }
-            if id == account.identity.root_id {
+            if id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == id) {
                 account.discovery_holds.insert(id, "Storage root disappeared or access was lost; data retained, reconnect or restore access".into());
             } else if known {
                 if change.entry.is_some() {
@@ -115,7 +124,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
             continue;
         }
         let Some(mut entry) = change.entry else { continue; };
-        if id == account.identity.root_id { continue; }
+        if id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == id) { continue; }
         if !account.listings.iter().any(|listing| listing.folder_id == id && listing.incomplete) {
             account.discovery_holds.remove(&id);
         }
@@ -166,6 +175,12 @@ impl Engine {
             (account.identity.root_id.clone(), account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| remote_entry_id(account, &entry.id).unwrap_or(&entry.id).to_owned()).collect::<HashSet<_>>())
         };
         known.insert(root);
+        {
+            let state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id) {
+                known.extend(account.shared_drives.iter().map(|drive| drive.id.clone()));
+            }
+        }
         let mut resolved = Vec::new();
         let mut outside = HashSet::new();
         for change in changes {
@@ -232,6 +247,7 @@ impl Engine {
 
     pub(super) async fn poll_discovery(&self, account_id: &str) {
         if self.finish_remote_deletions(account_id).await.is_err() { return; }
+        self.refresh_shared_drives(account_id).await;
         let mut visited = HashSet::new();
         loop {
             let next = {
@@ -239,8 +255,9 @@ impl Engine {
                 let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect) else { return; };
                 if account.listings.iter().any(|listing| listing.state == Discovery::Loading) { return; }
                 std::iter::once(&account.identity.root_id).chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| &entry.id))
-                    .find(|id| !visited.contains(*id) && remote_entry_id(account, id).is_some()
-                        && account.listings.iter().find(|listing| &listing.folder_id == *id).is_none_or(|listing| listing.namespace_verified && listing.next_page.is_none()))
+                    .find(|id| id.as_str() != SHARED_DRIVES_ROOT && !visited.contains(*id) && remote_entry_id(account, id).is_some()
+                        && !shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available)
+                        && account.listings.iter().find(|listing| &listing.folder_id == *id).is_none_or(|listing| listing.next_page.is_none() && (listing.namespace_verified || shared_drives::containing_drive(account, id).is_some())))
                     .cloned()
             };
             let Some(folder) = next else { return; };

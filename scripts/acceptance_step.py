@@ -24,6 +24,11 @@ def stable_snapshot(snapshot):
     stable = deepcopy(snapshot)
     stable.pop("notice", None)
     for account in stable["accounts"]:
+        account.pop("shared_drive_check", None)
+        for drive in account.get("shared_drives", []):
+            drive.pop("last_success", None)
+        if "shared_drives" in account:
+            account["shared_drives"].sort(key=lambda drive: drive["id"])
         for listing in account["listings"]:
             if "duplicate_names" in listing:
                 listing["duplicate_names"].sort()
@@ -112,7 +117,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries"))
+               ("mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -121,6 +126,23 @@ def public_snapshot(raw):
             raise ValueError("invalid public status cache budget")
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
+        scopes = account.get("change_scopes", {})
+        if not isinstance(scopes, dict):
+            raise ValueError("invalid change scopes")
+        for folder, scope in scopes.items():
+            text(folder)
+            text(scope)
+        text(account.get("shared_drive_error"), nullable=True)
+        if account.get("shared_drive_check") is not None:
+            natural(account["shared_drive_check"])
+        for drive in sequence(account.get("shared_drives", [])):
+            fields(drive, ("id", "name", "available", "last_success", "error"))
+            text(drive["id"])
+            text(drive["name"])
+            boolean(drive["available"])
+            text(drive["error"], nullable=True)
+            if drive["last_success"] is not None:
+                natural(drive["last_success"])
         holds = account.get("discovery_holds", {})
         if not isinstance(holds, dict):
             raise ValueError("invalid discovery holds")

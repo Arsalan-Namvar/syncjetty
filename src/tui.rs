@@ -1,4 +1,4 @@
-use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ContentState, DELETION_WARNING, Discovery, MountState, SHARED_DRIVES_ROOT, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -178,6 +178,18 @@ impl View {
                     if self.send(sender, command) { self.review.as_mut().unwrap().submitting = true; }
                 }
             }
+            KeyCode::Char('g') => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    let id = account.identity.id.clone();
+                    let root = account.identity.root_id.clone();
+                    let stack = self.folders.entry(id).or_insert_with(|| vec![(root, "My Drive".into())]);
+                    if stack.last().is_none_or(|(folder, _)| folder != SHARED_DRIVES_ROOT) {
+                        stack.push((SHARED_DRIVES_ROOT.into(), "Shared Drives".into()));
+                    }
+                    self.selected = 0;
+                    self.browse(sender, false);
+                }
+            }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
                 if let Some(account) = self.account() {
@@ -301,14 +313,48 @@ fn sync_status(account: &Account) -> Option<String> {
         .map(|upload| format!("{}: {}", upload.entry.name, upload_status(upload)))
 }
 
+fn checked(time: Option<u64>) -> String {
+    time.map_or_else(|| "never".into(), |time| time.to_string())
+}
+
+fn capabilities(account: &Account, entry: &crate::Entry) -> String {
+    match account.remote_files.iter().find(|remote| remote.entry.id == entry.id) {
+        Some(remote) => format!("Capabilities (inspected): can_edit={} | can_add_children={}", remote.can_edit, remote.can_add_children),
+        None => "Capabilities: not inspected; no permission assumptions".into(),
+    }
+}
+
+fn shared_status(view: &View, account: &Account, folder: &str, selected: Option<&crate::Entry>) -> Vec<String> {
+    let stack = view.folders.get(&account.identity.id);
+    let drive = selected.and_then(|entry| account.shared_drives.iter().find(|drive| drive.id == entry.id))
+        .or_else(|| account.shared_drives.iter().find(|drive| drive.id == folder))
+        .or_else(|| {
+            if folder == SHARED_DRIVES_ROOT { return None; }
+            stack.and_then(|stack| stack.iter().rev().find_map(|(id, _)| account.shared_drives.iter().find(|drive| drive.id == *id)))
+        });
+    if folder != SHARED_DRIVES_ROOT && drive.is_none() { return Vec::new(); }
+    let mut lines = Vec::new();
+    if let Some(drive) = drive {
+        lines.push(format!("Shared Drive: {}", drive.name));
+        lines.push(format!("Stable drive ID: {} | available: {}", drive.id, drive.available));
+        lines.push(format!("Drive error: {}", drive.error.as_deref().unwrap_or("none")));
+        lines.push(format!("Drive last successful check (Unix seconds): {}", checked(drive.last_success)));
+        let root_check = account.listings.iter().find(|listing| listing.folder_id == drive.id).and_then(|listing| listing.last_success);
+        lines.push(format!("Drive root listing last successful check (Unix seconds): {}", checked(root_check)));
+    }
+    lines.push(format!("Membership error: {}", account.shared_drive_error.as_deref().unwrap_or("none")));
+    lines.push(format!("Membership last successful check (Unix seconds): {}", checked(account.shared_drive_check)));
+    lines
+}
+
 fn draw(view: &mut View) -> Result<()> {
     let (width, height) = terminal::size()?;
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive streamed drive | durable local saves and background uploads",
+    for heading in ["Syncjetty | My Drive and Shared Drives | durable local saves and background uploads",
         "c connect | Esc cancel | r reconnect | Tab account | q close interface",
-        "Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
+        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
     view.review_visible = false;
@@ -324,7 +370,7 @@ fn draw(view: &mut View) -> Result<()> {
         if account.needs_reconnect { wrap(&mut lines, "Authorization expired or revoked. Press r to reconnect this account.", width); }
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
-            wrap(&mut lines, "Exposed storage: My Drive streamed filesystem. Reads download on demand; ordinary-file saves are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review.", width);
+            wrap(&mut lines, "Exposed storage: My Drive and Workspace Shared Drives streamed filesystem. My Drive paths are preserved; Shared Drives appear under Shared Drives. Reads download on demand; ordinary-file saves are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for review. Permissions use inspected capabilities, not guessed membership roles.", width);
             wrap(&mut lines, DELETION_WARNING, width);
             wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
             wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); not enforced yet: downloaded contents are retained.", review.cache_gib), width);
@@ -353,8 +399,18 @@ fn draw(view: &mut View) -> Result<()> {
                 .unwrap_or_else(|| name.to_owned());
             wrap(&mut lines, &format!("Folder: {hierarchy} | stable ID: {folder}"), width);
             let listing = account.listings.iter().find(|listing| listing.folder_id == folder);
+            let selected_entry = listing.and_then(|listing| listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1))));
+            let shared = shared_status(view, account, folder, selected_entry);
+            for status in &shared { wrap(&mut lines, status, width); }
             match listing {
-                None => lines.push("Not discovered yet; f starts discovery.".into()),
+                None => {
+                    wrap(&mut lines, "Not discovered yet; f starts discovery.", width);
+                    if !shared.is_empty() && lines.len() > height {
+                        lines = vec!["g Shared Drives | Backspace parent | f refresh".into()];
+                        lines.extend(shared);
+                        lines.push("Not discovered yet; f starts discovery.".into());
+                    }
+                }
                 Some(listing) => {
                     let status = match &listing.state {
                         Discovery::NotStarted => "Not discovered; f starts discovery".to_owned(),
@@ -367,8 +423,9 @@ fn draw(view: &mut View) -> Result<()> {
                     };
                     wrap(&mut lines, &status, width);
                     lines.push(format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" }));
-                    wrap(&mut lines, &format!("Last successful check (Unix seconds): {}", listing.last_success.map_or_else(|| "never".into(), |time| time.to_string())), width);
-                    let selected_entry = listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1)));
+                    let listing_check = format!("Listing last successful check (Unix seconds): {}", checked(listing.last_success));
+                    wrap(&mut lines, &listing_check, width);
+                    let selected_capabilities = selected_entry.map(|entry| capabilities(account, entry));
                     let selected_status = selected_entry.map(|entry| {
                         let hold = listing.hold_reason(entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
                         format!("Selected: {}{hold}", content_status(account, entry))
@@ -381,6 +438,8 @@ fn draw(view: &mut View) -> Result<()> {
                             wrap(&mut lines, view.snapshot.notice.as_deref().unwrap_or("Checking remote permissions"), width);
                         }
                         wrap(&mut lines, &format!("Selected ID: {} | type: {} | size: {} | modified: {}", entry.id, entry.mime_type, entry.size.as_deref().unwrap_or("n/a"), entry.modified_time.as_deref().unwrap_or("unknown")), width);
+                        if let Some(capabilities) = &selected_capabilities { wrap(&mut lines, capabilities, width); }
+                        wrap(&mut lines, "Permissions are capability-based, not guessed membership roles; actions revalidate access.", width);
                         wrap(&mut lines, "Name resolution: R explicit remote rename | D inspection download to new local path. Permission is revalidated before action; owner restrictions never bypassed.", width);
                     }
                     if let Some(status) = &selected_status { wrap(&mut lines, status, width); }
@@ -393,15 +452,23 @@ fn draw(view: &mut View) -> Result<()> {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
                             "c connect | Esc cancel | r reconnect | Tab account | q close".into(),
-                            "Enter open/folder | Backspace parent | s sync/retry | M mount | U unmount".into(),
+                            "g Shared Drives | Enter open/folder | Backspace parent | s sync/retry | M mount | U unmount".into(),
                             format!("Mount: {mount}"),
                         ];
                         // Optional context is clipped to one row each, rather
                         // than allowing unbounded breadcrumbs to bury entries.
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
                         let discovery = account.discovery_holds.iter().next().map(|(identity, reason)| format!("Discovery paused | ID: {identity} | {reason}"));
-                        for context in discovery.into_iter().chain(sync).chain(selected_status).chain(notice).chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
-                            format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
+                        if !shared.is_empty() {
+                            lines.truncate(1);
+                            lines.push("g Shared Drives | Enter open | Backspace parent | f refresh".into());
+                        }
+                        let listing_check = (!shared.is_empty()).then_some(listing_check);
+                        for context in shared.into_iter().chain(selected_capabilities).chain(listing_check)
+                            .chain(discovery).chain(sync).chain(selected_status).chain(notice)
+                            .chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
+                                "Permissions: inspected capabilities, not guessed roles".into(),
+                                format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
                             if lines.len() >= header_budget { break; }
                             lines.push(context);
                         }

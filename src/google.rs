@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, UploadRequest};
+use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, UploadRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -225,7 +225,7 @@ impl Google {
     }
 
     async fn content_metadata(&self, credentials: &Credentials, entry: &Entry) -> Result<ContentMetadata, ProviderError> {
-        let response = self.client.get(format!("{DRIVE_URL}/files/{}", entry.id))
+        let response = self.client.get(format!("{}/files/{}", self.drive_url(), entry.id))
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("fields", "id,mimeType,version,size,sha256Checksum,trashed,capabilities(canDownload)"),
@@ -495,9 +495,38 @@ impl Drive for Google {
         Ok(entry)
     }
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
+        self.list_in_drive(credentials, folder, page, None).await
+    }
+
+    async fn shared_drives(&self, credentials: &Credentials, page: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
+        if page.is_some_and(|token| !valid_page_token(token)) {
+            return Err(ProviderError::InvalidResponse);
+        }
+        if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
+        let mut request = self.client.get(format!("{}/drives", self.drive_url()))
+            .bearer_auth(&credentials.access_token)
+            .query(&[("fields", "drives(id,name),nextPageToken"), ("pageSize", "100")]);
+        if let Some(page) = page { request = request.query(&[("pageToken", page)]); }
+        let listing: SharedDriveList = metadata_json(request.send().await.map_err(|_| ProviderError::Unavailable)?).await?;
+        let mut ids = std::collections::HashSet::with_capacity(listing.drives.len());
+        if listing.drives.len() > 100 || listing.drives.iter().any(|drive| !valid_id(&drive.id) || !ids.insert(&drive.id))
+            || listing.next_page_token.as_deref().is_some_and(|token| !valid_page_token(token) || Some(token) == page)
+        {
+            return Err(ProviderError::InvalidResponse);
+        }
+        Ok(SharedDrivesPage {
+            drives: listing.drives.into_iter().map(|drive| SharedDrive {
+                id: drive.id, name: drive.name, available: true, last_success: None, error: None,
+            }).collect(),
+            next_page: listing.next_page_token,
+        })
+    }
+
+    async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, drive_id: Option<&str>) -> Result<Page, ProviderError> {
         // Strict IDs exclude quote/backslash characters, so none can escape the
         // Drive query literal or introduce another query predicate.
-        if !valid_id(folder) || page.is_some_and(|token| !valid_page_token(token)) {
+        if !valid_id(folder) || page.is_some_and(|token| !valid_page_token(token))
+            || drive_id.is_some_and(|id| !valid_id(id)) {
             return Err(ProviderError::InvalidResponse);
         }
         if credentials.access_token.is_empty() {
@@ -511,10 +540,13 @@ impl Drive for Google {
                 ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum),nextPageToken,incompleteSearch"),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
-                ("corpora", "user"),
+                ("corpora", if drive_id.is_some() { "drive" } else { "user" }),
                 ("supportsAllDrives", "true"),
                 ("includeItemsFromAllDrives", "true"),
             ]);
+        if let Some(drive_id) = drive_id {
+            request = request.query(&[("driveId", drive_id)]);
+        }
         if let Some(page) = page {
             request = request.query(&[("pageToken", page)]);
         }
@@ -523,7 +555,7 @@ impl Drive for Google {
         if listing.files.len() > 1000 || listing.files.iter().any(|file| {
             !file.valid() || file.trashed
                 || !file.parents.iter().any(|id| id == folder)
-        }) || listing.next_page_token.as_ref().is_some_and(|token| !valid_page_token(token)) {
+        }) || listing.next_page_token.as_deref().is_some_and(|token| !valid_page_token(token) || Some(token) == page) {
             return Err(ProviderError::InvalidResponse);
         }
         Ok(Page {
@@ -534,15 +566,23 @@ impl Drive for Google {
     }
 
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> {
+        self.start_drive_changes(credentials, None).await
+    }
+
+    async fn start_drive_changes(&self, credentials: &Credentials, drive_id: Option<&str>) -> Result<String, ProviderError> {
+        if drive_id.is_some_and(|id| !valid_id(id)) { return Err(ProviderError::InvalidResponse); }
         if credentials.access_token.is_empty() {
             return Err(ProviderError::Unauthorized);
         }
-        // User-scoped token: getStartPageToken has no restrictToMyDrive parameter.
-        let response = self.client.get(format!("{}/changes/startPageToken", self.drive_url()))
+        // User-scoped tokens have no restrictToMyDrive parameter; shared-drive
+        // tokens must be obtained and consumed with the same drive ID.
+        let mut request = self.client.get(format!("{}/changes/startPageToken", self.drive_url()))
             .bearer_auth(&credentials.access_token)
-            .query(&[("fields", "startPageToken")])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
-        let start: StartPageToken = metadata_json(response).await?;
+            .query(&[("fields", "startPageToken")]);
+        if let Some(drive_id) = drive_id {
+            request = request.query(&[("driveId", drive_id), ("supportsAllDrives", "true")]);
+        }
+        let start: StartPageToken = metadata_json(request.send().await.map_err(|_| ProviderError::Unavailable)?).await?;
         if !valid_page_token(&start.start_page_token) {
             return Err(ProviderError::InvalidResponse);
         }
@@ -550,24 +590,31 @@ impl Drive for Google {
     }
 
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
-        if !valid_page_token(cursor) {
+        self.drive_changes(credentials, cursor, None).await
+    }
+
+    async fn drive_changes(&self, credentials: &Credentials, cursor: &str, drive_id: Option<&str>) -> Result<ChangesPage, ProviderError> {
+        if !valid_page_token(cursor) || drive_id.is_some_and(|id| !valid_id(id)) {
             return Err(ProviderError::InvalidResponse);
         }
         if credentials.access_token.is_empty() {
             return Err(ProviderError::Unauthorized);
         }
-        let response = self.client.get(format!("{}/changes", self.drive_url()))
+        let mut request = self.client.get(format!("{}/changes", self.drive_url()))
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("pageToken", cursor),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
-                ("restrictToMyDrive", "true"),
+                ("restrictToMyDrive", if drive_id.is_some() { "false" } else { "true" }),
                 ("includeRemoved", "true"),
-                ("includeItemsFromAllDrives", "false"),
-                ("fields", "changes(fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum)),nextPageToken,newStartPageToken"),
-            ])
-            .send().await.map_err(|_| ProviderError::Unavailable)?;
+                ("includeItemsFromAllDrives", if drive_id.is_some() { "true" } else { "false" }),
+                ("fields", "changes(changeType,driveId,fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum)),nextPageToken,newStartPageToken"),
+            ]);
+        if let Some(drive_id) = drive_id {
+            request = request.query(&[("driveId", drive_id), ("supportsAllDrives", "true")]);
+        }
+        let response = request.send().await.map_err(|_| ProviderError::Unavailable)?;
         if matches!(response.status(), StatusCode::BAD_REQUEST | StatusCode::GONE) {
             return Err(ProviderError::Configuration(
                 "Google rejected the metadata change cursor. Retry discovery to start a fresh metadata enumeration.".into(),
@@ -576,18 +623,38 @@ impl Drive for Google {
         let listing: ChangeList = metadata_json(response).await?;
         if listing.changes.len() > 1000
             || listing.next_page_token.is_some() == listing.new_start_page_token.is_some()
-            || listing.next_page_token.as_ref().is_some_and(|token| !valid_page_token(token))
+            || listing.next_page_token.as_ref().is_some_and(|token| !valid_page_token(token) || token == cursor)
             || listing.new_start_page_token.as_ref().is_some_and(|token| !valid_page_token(token))
         {
             return Err(ProviderError::InvalidResponse);
         }
         let mut changes = Vec::with_capacity(listing.changes.len());
         for change in listing.changes {
-            if !valid_id(&change.file_id) {
+            match change.change_type.as_deref() {
+                Some("drive") => {
+                    let id = change.drive_id.ok_or(ProviderError::InvalidResponse)?;
+                    if !valid_id(&id) || Some(id.as_str()) != drive_id
+                        || change.file_id.is_some() || change.file.is_some()
+                    {
+                        return Err(ProviderError::InvalidResponse);
+                    }
+                    // Membership loss is not positive file-deletion evidence.
+                    // Surface the root's ambiguous removal so the engine pauses
+                    // this scope; ordinary drive updates need no file application.
+                    if change.removed {
+                        changes.push(MetadataChange { id, entry: None, removed: true });
+                    }
+                    continue;
+                }
+                None | Some("file") => {}
+                Some(_) => return Err(ProviderError::InvalidResponse),
+            }
+            let file_id = change.file_id.ok_or(ProviderError::InvalidResponse)?;
+            if !valid_id(&file_id) {
                 return Err(ProviderError::InvalidResponse);
             }
             if let Some(file) = &change.file {
-                if !file.valid() || file.id != change.file_id
+                if !file.valid() || file.id != file_id
                 {
                     return Err(ProviderError::InvalidResponse);
                 }
@@ -598,7 +665,7 @@ impl Drive for Google {
             // A removed event can also mean lost access. Only readable, current
             // trashed metadata is positive deletion evidence; 404 is ambiguous.
             let file = if change.removed || change.file.as_ref().is_some_and(|file| file.trashed) {
-                match self.current_file(credentials, &change.file_id).await {
+                match self.current_file(credentials, &file_id).await {
                     Ok(file) => Some(file),
                     Err(ProviderError::NotFound | ProviderError::PermissionDenied(_)) => None,
                     Err(error) => return Err(error),
@@ -608,7 +675,7 @@ impl Drive for Google {
             };
             let removed = file.as_ref().is_none_or(|file| file.trashed);
             changes.push(MetadataChange {
-                id: change.file_id,
+                id: file_id,
                 entry: file.map(DriveFile::into_entry),
                 removed,
             });
@@ -659,7 +726,7 @@ impl Drive for Google {
             return Err(ProviderError::Configuration("This file has no verified Drive version. Refresh discovery before opening it.".into()));
         }
         let before = self.content_metadata(credentials, entry).await?;
-        let response = self.client.get(format!("{DRIVE_URL}/files/{}", entry.id))
+        let response = self.client.get(format!("{}/files/{}", self.drive_url(), entry.id))
             .bearer_auth(&credentials.access_token)
             .query(&[("alt", "media"), ("supportsAllDrives", "true")])
             // The metadata client's short total timeout must not limit large files.
@@ -1189,6 +1256,17 @@ struct Root { id: String, mime_type: String }
 struct ScopeMetadata { id: String, mime_type: String, trashed: bool }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SharedDriveList {
+    #[serde(default)]
+    drives: Vec<DriveMembership>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DriveMembership { id: String, name: String }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FileList {
     #[serde(default)]
     files: Vec<DriveFile>,
@@ -1209,7 +1287,9 @@ struct ChangeList {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DriveChange {
-    file_id: String,
+    change_type: Option<String>,
+    drive_id: Option<String>,
+    file_id: Option<String>,
     #[serde(default)]
     removed: bool,
     file: Option<DriveFile>,
@@ -1410,6 +1490,9 @@ mod upload_tests {
                 assert_eq!(headers.get("if-match").map(String::as_str), step.condition);
                 let url = Url::parse(&format!("http://controlled{target}")).unwrap();
                 let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                if !step.path.ends_with("generateIds") && !(step.method == "PUT" && step.condition.is_none()) {
+                    assert_eq!(query.get("supportsAllDrives").map(String::as_str), Some("true"));
+                }
                 if step.method == "GET" && !step.path.ends_with("generateIds") {
                     assert_eq!(query.get("fields").map(String::as_str), Some(REMOTE_V2_FIELDS));
                 }
@@ -1778,6 +1861,20 @@ mod upload_tests {
     }
 
     #[tokio::test]
+    async fn shared_drive_capabilities_block_writes_before_opening_source() {
+        for (create, capability) in [(true, "canAddChildren"), (false, "canEdit"), (false, "canModifyContent")] {
+            let id = if create { "parent" } else { "reserved-id" };
+            let mut metadata = v2_metadata(id, if create { "2" } else { "7" }, create);
+            metadata["capabilities"][capability] = json!(false);
+            let path = if create { "/upload/drive/v3/files/parent" } else { "/upload/drive/v3/files/reserved-id" };
+            let (google, server) = transport(vec![step("GET", path, metadata)]).await;
+            assert!(matches!(google.upload(&credentials(), &upload_request(create), Path::new("/not-opened")).await,
+                Err(ProviderError::PermissionDenied(_))));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn permission_missing_identity_and_duplicate_create_errors_remain_distinct() {
         for (status, reason) in [(403, "insufficientFilePermissions"), (404, "notFound"), (409, "conflict"), (403, "userRateLimitExceeded")] {
             let mut get = step("GET", "/upload/drive/v3/files/reserved-id", json!({"error":{"errors":[{"reason":reason}]}}));
@@ -1979,6 +2076,219 @@ mod name_metadata_tests {
 
 #[cfg(test)]
 mod discovery_tests {
+    fn query(request: &str) -> std::collections::HashMap<String, String> {
+        let target = request.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+        Url::parse(&format!("http://controlled{target}")).unwrap().query_pairs().into_owned().collect()
+    }
+
+    #[tokio::test]
+    async fn shared_drive_membership_is_paginated_and_preserves_identity() {
+        let (google, task) = server(vec![
+            (200, json!({"drives":[{"id":"team-a", "name":"Engineering / 客户"}], "nextPageToken":"members-next"})),
+            (200, json!({"drives":[{"id":"team-b", "name":"Engineering / 客户"}]})),
+        ]).await;
+        let first = google.shared_drives(&credentials(), None).await.unwrap();
+        assert_eq!(first.drives[0].id, "team-a");
+        assert_eq!(first.drives[0].name, "Engineering / 客户");
+        assert!(first.drives[0].available);
+        assert!(first.drives[0].last_success.is_none() && first.drives[0].error.is_none());
+        let second = google.shared_drives(&credentials(), first.next_page.as_deref()).await.unwrap();
+        assert_eq!(second.drives[0].id, "team-b");
+        assert!(second.next_page.is_none());
+        let requests = task.await.unwrap();
+        for request in &requests {
+            assert_request(request, "drives", &["drives(id,name)", "nextPageToken"]);
+            assert_eq!(query(request)["pageSize"], "100");
+        }
+        assert_eq!(query(&requests[1])["pageToken"], "members-next");
+    }
+
+    #[tokio::test]
+    async fn shared_drive_membership_rejects_invalid_ids_duplicates_and_pagination() {
+        for body in [
+            json!({"drives":[{"id":"bad/id", "name":"Invalid"}]}),
+            json!({"drives":[{"id":"team", "name":"One"}, {"id":"team", "name":"Two"}]}),
+            json!({"nextPageToken":""}), json!({"nextPageToken":"again"}),
+            json!({"nextPageToken":"bad\npage"}),
+        ] {
+            let (google, task) = server(vec![(200, body)]).await;
+            assert!(matches!(google.shared_drives(&credentials(), Some("again")).await, Err(ProviderError::InvalidResponse)));
+            task.await.unwrap();
+        }
+        for status in [401, 403, 404, 503] {
+            let (google, task) = server(vec![(status, json!({}))]).await;
+            assert!(matches!((status, google.shared_drives(&credentials(), None).await),
+                (401, Err(ProviderError::Unauthorized)) | (403, Err(ProviderError::PermissionDenied(_)))
+                | (404, Err(ProviderError::NotFound)) | (503, Err(ProviderError::Unavailable))));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_drive_listing_scopes_every_page_without_changing_my_drive() {
+        let mut shared_file = file("held", false);
+        shared_file["parents"] = json!(["team-a"]);
+        let (google, task) = server(vec![
+            (200, json!({"files":[shared_file], "nextPageToken":"files-next", "incompleteSearch":false})),
+            (200, json!({"files":[], "incompleteSearch":false})),
+            (200, json!({"files":[], "incompleteSearch":false})),
+        ]).await;
+        let first = google.list_in_drive(&credentials(), "team-a", None, Some("team-a")).await.unwrap();
+        assert_eq!(first.entries[0].parents, vec!["team-a"]);
+        assert_eq!(first.entries[0].content_revision.as_deref(), Some(SHA256));
+        google.list_in_drive(&credentials(), "team-a", first.next_page.as_deref(), Some("team-a")).await.unwrap();
+        google.list(&credentials(), "root", None).await.unwrap();
+        let requests = task.await.unwrap();
+        for request in &requests[..2] {
+            let params = query(request);
+            assert_eq!(params["corpora"], "drive");
+            assert_eq!(params["driveId"], "team-a");
+            assert_eq!(params["supportsAllDrives"], "true");
+            assert_eq!(params["includeItemsFromAllDrives"], "true");
+            assert_eq!(params["q"], "'team-a' in parents and trashed = false");
+        }
+        assert_eq!(query(&requests[1])["pageToken"], "files-next");
+        let my_drive = query(&requests[2]);
+        assert_eq!(my_drive["corpora"], "user");
+        assert!(!my_drive.contains_key("driveId"));
+    }
+
+    #[tokio::test]
+    async fn shared_drive_cursors_keep_scope_and_resolve_removed_state_safely() {
+        let (google, task) = server(vec![
+            (200, json!({"startPageToken":"team-start"})),
+            (200, json!({"changes":[{"fileId":"held", "removed":true}], "nextPageToken":"team-next"})),
+            (403, json!({})),
+            (200, json!({"changes":[], "newStartPageToken":"team-done"})),
+        ]).await;
+        let start = google.start_drive_changes(&credentials(), Some("team-a")).await.unwrap();
+        let first = google.drive_changes(&credentials(), &start, Some("team-a")).await.unwrap();
+        assert!(first.changes[0].removed && first.changes[0].entry.is_none());
+        let last = google.drive_changes(&credentials(), first.next_page.as_deref().unwrap(), Some("team-a")).await.unwrap();
+        assert_eq!(last.new_start.as_deref(), Some("team-done"));
+        let requests = task.await.unwrap();
+        for index in [0, 1, 3] {
+            let params = query(&requests[index]);
+            assert_eq!(params["driveId"], "team-a");
+            assert_eq!(params["supportsAllDrives"], "true");
+            if index != 0 {
+                assert_eq!(params["includeItemsFromAllDrives"], "true");
+                assert_eq!(params["restrictToMyDrive"], "false");
+                assert_eq!(params["includeRemoved"], "true");
+            }
+        }
+        assert_eq!(query(&requests[3])["pageToken"], "team-next");
+        assert_request(&requests[2], "files/held", &["trashed"]);
+        assert_eq!(query(&requests[2])["supportsAllDrives"], "true");
+    }
+
+    #[tokio::test]
+    async fn mixed_drive_and_file_events_advance_only_the_scoped_cursor() {
+        let (google, task) = server(vec![
+            (200, json!({"changes":[
+                {"changeType":"drive", "driveId":"team-a"},
+                {"changeType":"file", "fileId":"held", "file":file("held", false)},
+                {"fileId":"legacy", "file":file("legacy", false)}
+            ], "nextPageToken":"team-next"})),
+            (200, json!({"changes":[{"changeType":"drive", "driveId":"team-a"}],
+                "newStartPageToken":"team-done"})),
+        ]).await;
+        let first = google.drive_changes(&credentials(), "team-start", Some("team-a")).await.unwrap();
+        assert_eq!(first.changes.len(), 2);
+        assert_eq!(first.changes[0].id, "held");
+        assert_eq!(first.changes[1].id, "legacy");
+        assert!(first.changes.iter().all(|change| !change.removed && change.entry.is_some()));
+        assert_eq!(first.next_page.as_deref(), Some("team-next"));
+        assert!(first.new_start.is_none());
+        let last = google.drive_changes(&credentials(), first.next_page.as_deref().unwrap(), Some("team-a")).await.unwrap();
+        assert!(last.changes.is_empty() && last.next_page.is_none());
+        assert_eq!(last.new_start.as_deref(), Some("team-done"));
+        let requests = task.await.unwrap();
+        for request in &requests {
+            assert_request(request, "changes", &["changeType", "driveId", "fileId"]);
+            assert_eq!(query(request)["driveId"], "team-a");
+        }
+        assert_eq!(query(&requests[0])["pageToken"], "team-start");
+        assert_eq!(query(&requests[1])["pageToken"], "team-next");
+    }
+
+    #[tokio::test]
+    async fn drive_membership_removal_preserves_root_uncertainty_and_cursor() {
+        let (google, task) = server(vec![
+            (200, json!({"changes":[{"changeType":"drive", "driveId":"team-a", "removed":true}],
+                "nextPageToken":"team-next"})),
+            (200, json!({"changes":[{"changeType":"drive", "driveId":"team-a", "removed":true}],
+                "newStartPageToken":"team-done"})),
+        ]).await;
+        let first = google.drive_changes(&credentials(), "team-start", Some("team-a")).await.unwrap();
+        assert_eq!(first.next_page.as_deref(), Some("team-next"));
+        assert!(first.new_start.is_none());
+        let last = google.drive_changes(&credentials(), first.next_page.as_deref().unwrap(), Some("team-a")).await.unwrap();
+        assert!(last.next_page.is_none());
+        assert_eq!(last.new_start.as_deref(), Some("team-done"));
+        for page in [first, last] {
+            assert_eq!(page.changes.len(), 1);
+            assert_eq!(page.changes[0].id, "team-a");
+            assert!(page.changes[0].removed);
+            assert!(page.changes[0].entry.is_none());
+        }
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_request(request, "changes", &["changeType", "driveId"]);
+            assert_eq!(query(request)["driveId"], "team-a");
+        }
+        assert_eq!(query(&requests[1])["pageToken"], "team-next");
+    }
+
+    #[tokio::test]
+    async fn drive_events_require_matching_scope_and_file_events_keep_validation() {
+        for (scope, change) in [
+            (Some("team-a"), json!({"changeType":"drive", "driveId":"team-b", "removed":true})),
+            (Some("team-a"), json!({"changeType":"drive", "driveId":"bad/id"})),
+            (Some("team-a"), json!({"changeType":"drive", "removed":true})),
+            (None, json!({"changeType":"drive", "driveId":"team-a", "removed":true})),
+            (Some("team-a"), json!({"changeType":"drive", "driveId":"team-a", "fileId":"held"})),
+            (Some("team-a"), json!({"changeType":"unknown", "fileId":"held", "file":file("held", false)})),
+            (Some("team-a"), json!({"changeType":"file", "driveId":"team-a", "removed":true})),
+            (Some("team-a"), json!({"changeType":"file", "fileId":"bad/id", "removed":true})),
+            (Some("team-a"), json!({"changeType":"file", "fileId":"held", "file":file("other", false)})),
+            (Some("team-a"), json!({"changeType":"file", "fileId":"held"})),
+        ] {
+            let (google, task) = server(vec![(200, changes(change))]).await;
+            assert!(matches!(google.drive_changes(&credentials(), "cursor", scope).await,
+                Err(ProviderError::InvalidResponse)));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_shared_drive_scope_and_tokens_never_send_requests() {
+        let (google, task) = server(vec![]).await;
+        task.await.unwrap();
+        assert!(matches!(google.shared_drives(&credentials(), Some("bad\npage")).await, Err(ProviderError::InvalidResponse)));
+        assert!(matches!(google.list_in_drive(&credentials(), "root", None, Some("bad/id")).await, Err(ProviderError::InvalidResponse)));
+        assert!(matches!(google.start_drive_changes(&credentials(), Some("bad/id")).await, Err(ProviderError::InvalidResponse)));
+        assert!(matches!(google.drive_changes(&credentials(), "cursor", Some("bad/id")).await, Err(ProviderError::InvalidResponse)));
+        let empty = Credentials { access_token: String::new(), refresh_token: String::new() };
+        assert!(matches!(google.shared_drives(&empty, None).await, Err(ProviderError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn shared_drive_download_denial_prevents_media_request() {
+        let mut metadata = file("held", false);
+        metadata["capabilities"] = json!({"canDownload":false});
+        let entry = serde_json::from_value::<DriveFile>(metadata.clone()).unwrap().into_entry();
+        let (google, task) = server(vec![(200, metadata)]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("held");
+        assert!(google.download(&credentials(), &entry, &destination).await.unwrap_err().to_string().contains("does not permit downloading"));
+        assert!(!destination.exists());
+        let requests = task.await.unwrap();
+        assert_request(&requests[0], "files/held", &["canDownload"]);
+        assert_eq!(query(&requests[0])["supportsAllDrives"], "true");
+    }
+
     use super::*;
     use serde_json::{Value, json};
 

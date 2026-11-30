@@ -65,6 +65,8 @@ fn account_snapshot() -> Snapshot {
             conflicts: vec![PendingConflict { entry_id: "entry-b".into(), reason: "Remote edit".into() }],
             remote_files: vec![remote],
             discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
+            shared_drives: vec![], shared_drive_check: None, shared_drive_error: None,
+            change_scopes: Default::default(),
         }],
         authorizing: false, notice: None,
     }

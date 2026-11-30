@@ -115,3 +115,157 @@ async fn keyboard_onboarding_browsing_and_restart_on_real_terminal() {
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert_eq!(std::fs::read(temp.path().join("populated/keep.txt")).unwrap(), b"untouched user contents");
 }
+
+struct SharedDriveFixture;
+impl SharedDriveFixture {
+    fn root() -> std::path::PathBuf { std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap().into() }
+    fn entry(id: &str, name: &str, parent: &str) -> Entry {
+        Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
+            parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, size: None,
+            modified_time: None, version: Some("v1".into()), content_revision: None }
+    }
+}
+#[async_trait]
+impl Drive for SharedDriveFixture {
+    async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+        Ok((Identity { id: "workspace".into(), email: "workspace@example.test".into(), name: "Workspace user".into(), root_id: "my-root".into() },
+            Credentials { access_token: "access".into(), refresh_token: "refresh".into() }))
+    }
+    async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { Ok(credentials.clone()) }
+    async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if matches!(folder, "my-root" | "team-stable-id" | "project" | "personal") { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
+    async fn list(&self, _: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+        Ok(Page { entries: if folder == "my-root" { vec![Self::entry("personal", "Personal documents", "my-root")] } else { vec![] }, next_page: None, incomplete: false })
+    }
+    async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("personal-cursor".into()) }
+    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("personal-cursor".into()) })
+    }
+    async fn shared_drives(&self, _: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
+        if Self::root().join("membership-denied").exists() { return Err(ProviderError::PermissionDenied("Workspace membership check denied".into())); }
+        Ok(SharedDrivesPage { drives: vec![SharedDrive { id: "team-stable-id".into(), name: "Research Workspace".into(), available: true,
+            last_success: None, error: None }], next_page: None })
+    }
+    async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, drive: Option<&str>) -> Result<Page, ProviderError> {
+        if drive.is_none() { return self.list(credentials, folder, page).await; }
+        assert_eq!(drive, Some("team-stable-id"));
+        assert!(matches!(folder, "team-stable-id" | "project"));
+        if Self::root().join("drive-denied").exists() { return Err(ProviderError::PermissionDenied("Workspace files access denied".into())); }
+        Ok(Page { entries: if folder == "team-stable-id" { vec![Self::entry("project", "Shared project", folder)] } else { vec![] }, next_page: None, incomplete: false })
+    }
+    async fn start_drive_changes(&self, credentials: &Credentials, drive: Option<&str>) -> Result<String, ProviderError> {
+        if drive.is_none() { return self.start_changes(credentials).await; }
+        assert_eq!(drive, Some("team-stable-id"));
+        Ok("team-cursor".into())
+    }
+    async fn drive_changes(&self, credentials: &Credentials, cursor: &str, drive: Option<&str>) -> Result<ChangesPage, ProviderError> {
+        if drive.is_none() { return self.changes(credentials, cursor).await; }
+        assert_eq!(drive, Some("team-stable-id"));
+        if Self::root().join("drive-denied").exists() { return Err(ProviderError::PermissionDenied("Workspace files access denied".into())); }
+        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("team-cursor".into()) })
+    }
+    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        if id != "my-root" { return Err(ProviderError::NotFound); }
+        Ok(RemoteFile { entry: Self::entry(id, "My Drive", ""), revision: "v1".into(), can_edit: false, can_add_children: false })
+    }
+}
+
+#[tokio::test]
+async fn shared_drive_navigation_and_retained_status_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_TEST_SHARED_TUI_CHILD").is_some() {
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(SharedDriveFixture), credentials: Arc::new(Keyring::default()) }).unwrap();
+        engine.command(Command::Connect { reconnect: None }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !engine.command(Command::Snapshot).await.unwrap().accounts.is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let mount = SharedDriveFixture::root().join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        engine.command(Command::Activate { account_id: "workspace".into(), mount_path: mount, cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        assert!(engine.shutdown().await);
+        serve.abort();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"
+import errno, fcntl, os, pathlib, pty, re, select, signal, struct, subprocess, sys, termios, time
+root = pathlib.Path(sys.argv[2])
+runtime = root / 'runtime'
+runtime.mkdir(mode=0o700)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 45, 180, 0, 0))
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / 'state'), SYNCJETTY_OPENER_ROOT=str(root))
+process = subprocess.Popen([sys.argv[1], '--exact', 'shared_drive_navigation_and_retained_status_on_real_terminal', '--nocapture'], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+os.close(slave)
+buffer = b''
+def expect(text, regex=False):
+    global buffer
+    needle = re.compile(text.encode() if regex else re.escape(text.encode()))
+    deadline = time.monotonic() + 3
+    while not needle.search(buffer):
+        if time.monotonic() >= deadline:
+            raise AssertionError('Missing ' + repr(text) + '\\n' + buffer.decode(errors='replace'))
+        if select.select([master], [], [], .05)[0]:
+            try: part = os.read(master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO: part = b''
+                else: raise
+            if not part: raise AssertionError('TUI exited: ' + buffer.decode(errors='replace'))
+            buffer += part
+    match = needle.search(buffer)
+    buffer = buffer[match.end():]
+    return match.group()
+def key(data):
+    global buffer
+    buffer = b''
+    while select.select([master], [], [], 0)[0]: os.read(master, 65536)
+    os.write(master, data)
+try:
+    expect('g Shared Drives')
+    expect('Personal documents')
+    key(b'g')
+    expect('Shared Drive: Research Workspace')
+    expect('Stable drive ID: team-stable-id | available: true')
+    expect(r'Membership last successful check \(Unix seconds\): [0-9]+', regex=True)
+    key(b'\r')
+    expect('Shared project')
+    root_check = expect(r'Drive root listing last successful check \(Unix seconds\): [0-9]+', regex=True)
+    expect('Capabilities: not inspected; no permission assumptions')
+    expect('Permissions are capability-based, not guessed membership roles')
+    (root / 'drive-denied').touch()
+    key(b'f')
+    expect('Drive error: Permission denied: Workspace files access denied')
+    expect(root_check.decode())
+    expect('Shared project')
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 12, 120, 0, 0))
+    os.killpg(process.pid, signal.SIGWINCH)
+    expect('Shared Drive: Research Workspace')
+    expect('Stable drive ID: team-stable-id | available: true')
+    expect('Drive error: Permission denied: Workspace files access denied')
+    expect('Shared project')
+    (root / 'membership-denied').touch()
+    key(b'\x7f')
+    expect('Stable drive ID: team-stable-id | available: true')
+    key(b'f')
+    expect('Membership error: Permission denied: Workspace membership check denied')
+    expect('Research Workspace')
+    key(b'\x7f')
+    expect('Personal documents')
+    key(b'q')
+    assert process.wait(timeout=3) == 0
+finally:
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    os.close(master)
+"#;
+    let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path())
+        .env("SYNCJETTY_TEST_SHARED_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}

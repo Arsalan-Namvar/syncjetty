@@ -13,6 +13,22 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use engine::Engine;
 
 pub const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub const SHARED_DRIVES_ROOT: &str = "syncjetty-shared-drives";
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct SharedDrive {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub last_success: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct SharedDrivesPage {
+    pub drives: Vec<SharedDrive>,
+    pub next_page: Option<String>,
+}
 pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. Confirmed remote deletions remove nonconflicting streamed entries permanently; filesystem deletion is not yet supported.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -259,6 +275,15 @@ pub struct Account {
     pub pending_deletions: Vec<Entry>,
     #[serde(default)]
     pub cached_entries: Vec<Entry>,
+    #[serde(default)]
+    pub shared_drives: Vec<SharedDrive>,
+    #[serde(default)]
+    pub shared_drive_check: Option<u64>,
+    #[serde(default)]
+    pub shared_drive_error: Option<String>,
+    /// Folder identity to change-log scope; an empty scope denotes the user log.
+    #[serde(default)]
+    pub change_scopes: HashMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -332,6 +357,21 @@ pub trait Drive: Send + Sync {
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError>;
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError>;
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError>;
+    async fn shared_drives(&self, _: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
+        Ok(SharedDrivesPage { drives: vec![], next_page: None })
+    }
+    async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, drive_id: Option<&str>) -> Result<Page, ProviderError> {
+        if drive_id.is_some() { return Err(ProviderError::Configuration("Shared Drive inventories unavailable for this provider".into())); }
+        self.list(credentials, folder, page).await
+    }
+    async fn start_drive_changes(&self, credentials: &Credentials, drive_id: Option<&str>) -> Result<String, ProviderError> {
+        if drive_id.is_some() { return Err(ProviderError::Configuration("Shared Drive change tracking unavailable for this provider".into())); }
+        self.start_changes(credentials).await
+    }
+    async fn drive_changes(&self, credentials: &Credentials, cursor: &str, drive_id: Option<&str>) -> Result<ChangesPage, ProviderError> {
+        if drive_id.is_some() { return Err(ProviderError::Configuration("Shared Drive change tracking unavailable for this provider".into())); }
+        self.changes(credentials, cursor).await
+    }
     async fn name_metadata(&self, _: &Credentials, _: &str) -> Result<NameMetadata, ProviderError> {
         Err(ProviderError::Configuration("Remote name permissions are unavailable for this provider".into()))
     }

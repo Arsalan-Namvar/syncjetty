@@ -256,10 +256,21 @@ class AcceptanceStepTests(unittest.TestCase):
 
     def test_stable_checkpoint_allows_notice_last_success_and_entry_order(self):
         self.prepare_restart(STABLE_SNAPSHOT)
-        changed = json.loads(json.dumps(STABLE_SNAPSHOT))
+        baseline = json.loads(json.dumps(STABLE_SNAPSHOT))
+        baseline["accounts"][0]["shared_drive_check"] = 1
+        baseline["accounts"][0]["shared_drives"] = [
+            {"id": "team-b", "name": "Team", "available": True, "last_success": 1, "error": None},
+            {"id": "team-a", "name": "Team", "available": False, "last_success": 1, "error": "Access lost"},
+        ]
+        self.checkpoint.write_text(json.dumps(baseline))
+        changed = json.loads(json.dumps(baseline))
         changed["notice"] = "transient notice"
         changed["accounts"][0]["listings"][0]["last_success"] = 99
         changed["accounts"][0]["listings"][0]["entries"].reverse()
+        changed["accounts"][0]["shared_drive_check"] = 99
+        for drive in changed["accounts"][0]["shared_drives"]:
+            drive["last_success"] = 99
+        changed["accounts"][0]["shared_drives"].reverse()
         self.snapshot.write_text(json.dumps(changed))
         result = self.run_step(runner_args=("--stable",))
         self.assertEqual(result.returncode, 0, result.stderr)

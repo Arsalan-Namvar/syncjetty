@@ -18,7 +18,7 @@ impl Drive for Provider {
     async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
     async fn list(&self, _: &Credentials, _: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         let page: usize = page.unwrap_or("0").parse().unwrap();
-        Ok(Page { entries: (0..1000).map(|index| Entry { id: format!("{page}-{index}"), name: format!("{page}-{index}-{}", "x".repeat(240)), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None, content_revision: None, access: None }).collect(), next_page: (page < 14).then(|| (page + 1).to_string()), incomplete: false })
+        Ok(Page { entries: (0..1000).map(|index| Entry { shortcut: None, id: format!("{page}-{index}"), name: format!("{page}-{index}-{}", "x".repeat(240)), mime_type: "text/plain".into(), parents: vec!["root".into()], modified_time: None, size: None, version: None, content_revision: None, access: None }).collect(), next_page: (page < 14).then(|| (page + 1).to_string()), incomplete: false })
     }
 }
 struct Vault;

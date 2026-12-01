@@ -7,23 +7,19 @@ use syncjetty::{
 
 // Compile against the production model so public-status schema changes reach Python.
 fn account_snapshot() -> Snapshot {
-    let entry = Entry {
-        id: "entry-b".into(), name: "entry-b".into(), mime_type: "text/plain".into(),
-        parents: vec!["root".into()], modified_time: Some("2026-11-30T10:00:00Z".into()),
-        size: Some("1".into()), version: Some("2".into()),
-        content_revision: None,
-        access: Some(syncjetty::EntryAccess { shared_with_me: true, owners: vec!["owner@example.invalid".into()], can_edit: false, can_add_children: false }),
-    };
+    let entry = Entry { shortcut: None, id: "entry-b".into(), name: "entry-b".into(), mime_type: "text/plain".into(),
+    parents: vec!["root".into()], modified_time: Some("2026-11-30T10:00:00Z".into()),
+    size: Some("1".into()), version: Some("2".into()),
+    content_revision: None,
+    access: Some(syncjetty::EntryAccess { shared_with_me: true, owners: vec!["owner@example.invalid".into()], can_edit: false, can_add_children: false }), };
     let mut entries = vec![entry.clone(), Entry { id: "entry-a".into(), name: "entry-a".into(), ..entry.clone() }];
     for (id, mime_type) in [
         ("native-doc", "application/vnd.google-apps.document"),
         ("native-sheet", "application/vnd.google-apps.spreadsheet"),
         ("native-slides", "application/vnd.google-apps.presentation"),
     ] {
-        entries.push(Entry {
-            id: id.into(), name: id.into(), mime_type: mime_type.into(),
-            size: None, version: None, modified_time: None, ..entry.clone()
-        });
+        entries.push(Entry { shortcut: None, id: id.into(), name: id.into(), mime_type: mime_type.into(),
+        size: None, version: None, modified_time: None, ..entry.clone() });
     }
     let remote = RemoteFile {
         entry: entry.clone(), revision: "reviewed-etag".into(),
@@ -82,6 +78,7 @@ fn account_snapshot() -> Snapshot {
             discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
             shared_drives: vec![], shared_drive_check: None, shared_drive_error: None,
             change_scopes: Default::default(),
+            shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],
             namespace_changes: vec![syncjetty::PendingNamespace {
                 entry_id: "entry-b".into(), original: remote.entry.clone(), baseline: Some(remote.clone()),
                 desired: None, error: Some("Remote edit requires review".into()), attempted: false, observed: Some(remote),

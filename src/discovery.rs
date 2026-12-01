@@ -1,17 +1,18 @@
 use super::*;
 
 pub(super) fn shared_section(root: &str) -> Entry {
-    Entry { id: SHARED_FOLDER_ID.into(), name: "Shared with you".into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![root.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
+    Entry { shortcut: None, id: SHARED_FOLDER_ID.into(), name: "Shared with you".into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![root.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
 }
 
 pub(super) fn in_shared_scope(account: &Account, id: &str) -> bool {
-    id == SHARED_FOLDER_ID || account.listings.iter().find(|listing| listing.folder_id == SHARED_FOLDER_ID)
-        .is_some_and(|listing| listing.entries.iter().any(|entry| affected_entries(account, &entry.id).contains(id)))
+    account.shortcut_targets.iter().filter(|entry| entry.is_folder()).any(|entry| entry.id == id || affected_entries(account, &entry.id).contains(id))
+        || id == SHARED_FOLDER_ID || account.listings.iter().find(|listing| listing.folder_id == SHARED_FOLDER_ID)
+            .is_some_and(|listing| listing.entries.iter().any(|entry| affected_entries(account, &entry.id).contains(id)))
 }
 
 // Checksums identify bytes; Drive's version/ETag also changes for names and permissions.
 pub(super) fn same_content(left: &Entry, right: &Entry) -> bool {
-    left.mime_type == right.mime_type && left.size == right.size
+    left.mime_type == right.mime_type && left.size == right.size && left.shortcut == right.shortcut
         && match (&left.content_revision, &right.content_revision) {
             (Some(left), Some(right)) => left == right,
             _ => left.version == right.version,
@@ -185,7 +186,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
         // Only identities reachable from this account's streamed root enter its namespace.
         let in_scope = entry.is_shared_root() || entry.parents.iter().any(|parent| {
             let local = mount_entry_id(account, parent);
-            local == account.identity.root_id || account.listings.iter().flat_map(|listing| &listing.entries).any(|entry| entry.id == local && entry.is_folder())
+            local == account.identity.root_id || account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|entry| entry.id == local && entry.is_folder())
         });
         if !in_scope {
             if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == id && !matches!(upload.state, UploadState::Uploaded)
@@ -220,7 +221,7 @@ impl Engine {
         let (root, mut known) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-            (account.identity.root_id.clone(), account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| remote_entry_id(account, &entry.id).unwrap_or(&entry.id).to_owned()).collect::<HashSet<_>>())
+            (account.identity.root_id.clone(), account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).filter(|entry| entry.is_folder()).map(|entry| remote_entry_id(account, &entry.id).unwrap_or(&entry.id).to_owned()).collect::<HashSet<_>>())
         };
         known.insert(root);
         {
@@ -304,7 +305,7 @@ impl Engine {
                 let state = self.0.state.lock().await;
                 let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect && !account.work_offline) else { return; };
                 if account.listings.iter().any(|listing| listing.state == Discovery::Loading) { return; }
-                [account.identity.root_id.as_str(), SHARED_FOLDER_ID].into_iter().chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| entry.id.as_str()))
+                [account.identity.root_id.as_str(), SHARED_FOLDER_ID].into_iter().chain(account.listings.iter().flat_map(|listing| &listing.entries).chain(account.shortcut_targets.iter().filter(|target| account.listings.iter().any(|listing| listing.folder_id == target.id))).filter(|entry| entry.is_folder()).map(|entry| entry.id.as_str()))
                     .find(|id| *id != SHARED_DRIVES_ROOT && !visited.contains(*id) && remote_entry_id(account, id).is_some()
                         && !shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available)
                         && account.listings.iter().find(|listing| listing.folder_id == *id).is_none_or(|listing| (listing.namespace_verified || listing.state == Discovery::NotStarted || shared_drives::containing_drive(account, id).is_some()) && listing.next_page.is_none()))

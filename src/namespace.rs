@@ -30,11 +30,11 @@ fn same_review(left: &Entry, right: &Entry) -> bool {
 // proves ordinary-file bytes unchanged; the mutation still uses the fresh tag.
 fn same_intent_state(left: &Entry, right: &Entry) -> bool {
     same_upload_metadata(left, right)
-        && (left.is_folder() || (left.content_revision.is_some() && right.content_revision.is_some() && discovery::same_content(left, right)))
+        && (left.is_folder() || (left.is_shortcut() && left.shortcut == right.shortcut) || (left.content_revision.is_some() && right.content_revision.is_some() && discovery::same_content(left, right)))
 }
 
 fn protected(account: &Account, id: &str) -> bool {
-    id == account.identity.root_id || id == SHARED_FOLDER_ID || id == SHARED_DRIVES_ROOT
+    id == account.identity.root_id || id == SHARED_FOLDER_ID || id == SHARED_DRIVES_ROOT || id == shortcuts::PORTAL_ID
         || account.shared_drives.iter().any(|drive| drive.id == id)
         || account.listings.iter().find(|listing| listing.folder_id == SHARED_FOLDER_ID).is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == id))
 }
@@ -62,6 +62,7 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id && account.activated).ok_or(libc::ENOENT)?;
         if protected(account, entry_id) || parent_id == SHARED_FOLDER_ID || parent_id == SHARED_DRIVES_ROOT { return Err(libc::EACCES); }
+        if parent_id == shortcuts::PORTAL_ID || name == shortcuts::PORTAL_NAME { return Err(libc::EACCES); }
         if hidden(account, entry_id) { return Err(libc::ENOENT); }
         let entry = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id).cloned().ok_or(libc::ENOENT)?;
         if shared_drives::containing_drive(account, entry_id).map(|drive| &drive.id) != shared_drives::containing_drive(account, parent_id).map(|drive| &drive.id) { return Err(libc::EXDEV); }
@@ -342,4 +343,6 @@ pub(super) fn finish_delete(account: &mut Account, id: &str) {
     account.namespace_changes.retain(|change| change.entry_id != id);
     account.change_scopes.remove(id);
     account.remote_files.retain(|remote| remote.entry.id != id);
+    account.pinned_shortcuts.retain(|shortcut| shortcut != id);
+    account.shortcut_errors.remove(id);
 }

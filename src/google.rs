@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, DeletionRemote, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, UploadRequest};
+use crate::{ChangesPage, CredentialStore, Credentials, DeletionRemote, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, ShortcutDetails, UploadRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -13,11 +13,12 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    collections::HashMap,
     io::{Read, Write},
     path::Path,
     pin::Pin,
     process::{Command as ProcessCommand, Stdio},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -33,7 +34,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_URL: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_V2_URL: &str = "https://www.googleapis.com/drive/v2";
-const NAME_FIELDS_V2: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,etag,labels(trashed),sha256Checksum,md5Checksum,capabilities(canRename,canDownload)";
+const NAME_FIELDS_V2: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,etag,labels(trashed),sha256Checksum,md5Checksum,shortcutDetails(targetId,targetMimeType,targetResourceKey),capabilities(canRename,canDownload)";
 const UPLOAD_V2_URL: &str = "https://www.googleapis.com/upload/drive/v2";
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -46,9 +47,9 @@ const MAX_SECRET: usize = 16 * 1024;
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3";
 const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)";
+const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,shortcutDetails(targetId,targetMimeType,targetResourceKey),sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)";
 const REMOTE_FIELDS: &str = FILE_FIELDS;
-const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,driveId,capabilities(canEdit,canModifyContent,canAddChildren,canRename,canDelete,canMoveItemWithinDrive,canMoveItemOutOfDrive)";
+const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,shortcutDetails(targetId,targetMimeType,targetResourceKey),driveId,capabilities(canEdit,canModifyContent,canAddChildren,canRename,canDelete,canMoveItemWithinDrive,canMoveItemOutOfDrive)";
 
 trait PolicySend {
     async fn policy_send(self) -> Result<Response, ProviderError>;
@@ -68,29 +69,28 @@ pub struct Google {
     upload_idle_timeout: Duration,
     client_id: Option<&'static str>,
     client_secret: Option<&'static str>,
+    // Refresh-token fingerprints keep resource keys account-local across token renewal.
+    resource_keys: Mutex<HashMap<[u8; 32], HashMap<String, String>>>,
     #[cfg(test)]
     endpoint: Option<String>,
 }
 
 impl Google {
     pub fn new() -> anyhow::Result<Self> {
-        Ok(Self {
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .read_timeout(Duration::from_secs(30))
-                .https_only(true)
-                .build()?,
-            drive_v2_url: DRIVE_V2_URL.into(),
-            upload_client: Self::upload_client_builder().https_only(true).build()?,
-            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
-            client_id: option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").filter(|id| !id.trim().is_empty()),
-            client_secret: option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET")
-                .filter(|secret| !secret.is_empty()),
-            #[cfg(test)]
-            endpoint: None,
-        })
+        Ok(Self { resource_keys: Mutex::new(HashMap::new()), client: Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(30))
+            .https_only(true)
+            .build()?, drive_v2_url: DRIVE_V2_URL.into(),
+        upload_client: Self::upload_client_builder().https_only(true).build()?,
+        upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
+        client_id: option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").filter(|id| !id.trim().is_empty()),
+        client_secret: option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET")
+            .filter(|secret| !secret.is_empty()),
+        #[cfg(test)]
+        endpoint: None, })
     }
 
     fn upload_client_builder() -> reqwest::ClientBuilder {
@@ -116,13 +116,10 @@ impl Google {
 
     #[cfg(test)]
     pub(crate) fn controlled_http(endpoint: String) -> Self {
-        Self {
-            client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(2)).build().unwrap(),
-            upload_client: Self::upload_client_builder().no_proxy().build().unwrap(),
-            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
-            drive_v2_url: endpoint.clone().into(), endpoint: Some(endpoint),
-            client_id: None, client_secret: None,
-        }
+        Self { resource_keys: Mutex::new(HashMap::new()), client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(2)).build().unwrap(), upload_client: Self::upload_client_builder().no_proxy().build().unwrap(),
+        upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
+        drive_v2_url: endpoint.clone().into(), endpoint: Some(endpoint),
+        client_id: None, client_secret: None, }
     }
 
     fn metadata_url(&self) -> &str {
@@ -138,15 +135,51 @@ impl Google {
     }
 
     async fn current_file(&self, credentials: &Credentials, id: &str) -> Result<DriveFile, ProviderError> {
+        self.current_file_with_key(credentials, id, None).await
+    }
+
+    async fn current_file_with_key(&self, credentials: &Credentials, id: &str, key: Option<&str>) -> Result<DriveFile, ProviderError> {
         if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
         if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
-        let response = self.client.get(format!("{}/files/{id}", self.drive_url()))
+        let mut request = self.client.get(format!("{}/files/{id}", self.drive_url()))
             .bearer_auth(&credentials.access_token)
-            .query(&[("fields", FILE_FIELDS), ("supportsAllDrives", "true")])
-            .policy_send().await?;
+            .query(&[("fields", FILE_FIELDS), ("supportsAllDrives", "true")]);
+        request = if let Some(key) = key {
+            request.header("X-Goog-Drive-Resource-Keys", format!("{id}/{key}"))
+        } else {
+            self.resource_request(request, credentials, &[id])
+        };
+        let response = request.policy_send().await?;
         let file: DriveFile = metadata_json(response).await?;
         if file.id != id || !file.valid() { return Err(ProviderError::InvalidResponse); }
         Ok(file)
+    }
+
+    fn credential_scope(credentials: &Credentials) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        if credentials.refresh_token.is_empty() {
+            digest.update(b"access:");
+            digest.update(credentials.access_token.as_bytes());
+        } else {
+            digest.update(b"refresh:");
+            digest.update(credentials.refresh_token.as_bytes());
+        }
+        digest.finalize().into()
+    }
+
+    fn resource_request(&self, request: reqwest::RequestBuilder, credentials: &Credentials, ids: &[&str]) -> reqwest::RequestBuilder {
+        let keys = self.resource_keys.lock().expect("resource-key cache poisoned");
+        let Some(keys) = keys.get(&Self::credential_scope(credentials)) else { return request; };
+        let mut header = String::new();
+        for id in ids {
+            if let Some(key) = keys.get(*id) {
+                if !header.is_empty() { header.push(','); }
+                header.push_str(id);
+                header.push('/');
+                header.push_str(key);
+            }
+        }
+        if header.is_empty() { request } else { request.header("X-Goog-Drive-Resource-Keys", header) }
     }
 
     fn client_id(&self) -> Result<&'static str, ProviderError> {
@@ -249,7 +282,7 @@ impl Google {
     }
 
     async fn content_metadata(&self, credentials: &Credentials, entry: &Entry) -> Result<ContentMetadata, ProviderError> {
-        let response = self.client.get(format!("{}/files/{}", self.drive_url(), entry.id))
+        let response = self.resource_request(self.client.get(format!("{}/files/{}", self.drive_url(), entry.id)), credentials, &[&entry.id])
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("fields", "id,mimeType,version,size,sha256Checksum,trashed,capabilities(canDownload)"),
@@ -272,7 +305,7 @@ impl Google {
         if !valid_id(entry_id) {
             return Err(ProviderError::InvalidResponse);
         }
-        let response = self.client.get(format!("{}/files/{entry_id}", self.metadata_url()))
+        let response = self.resource_request(self.client.get(format!("{}/files/{entry_id}", self.metadata_url())), credentials, &[entry_id])
             .bearer_auth(&credentials.access_token)
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .query(&[("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
@@ -359,7 +392,7 @@ impl Drive for Google {
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
         if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
         if !valid_id(folder) { return Err(ProviderError::InvalidResponse); }
-        let response = self.client.get(format!("{}/files/{folder}", self.drive_url()))
+        let response = self.resource_request(self.client.get(format!("{}/files/{folder}", self.drive_url())), credentials, &[folder])
             .bearer_auth(&credentials.access_token)
             .query(&[("fields", "id,mimeType,trashed"), ("supportsAllDrives", "true")])
             .policy_send().await?;
@@ -401,7 +434,7 @@ impl Drive for Google {
         if !current.can_delete {
             return Err(ProviderError::PermissionDenied("Google does not permit permanently deleting this item. Trashing or removing access is not a substitute.".into()));
         }
-        let response = check_drive_response(self.client.delete(format!("{}/files/{}", self.metadata_url(), expected.file.entry.id))
+        let response = check_drive_response(self.resource_request(self.client.delete(format!("{}/files/{}", self.metadata_url(), expected.file.entry.id)), credentials, &[&expected.file.entry.id])
             .bearer_auth(&credentials.access_token)
             .header(reqwest::header::IF_MATCH, &expected.file.revision)
             .query(&[("supportsAllDrives", "true")])
@@ -417,6 +450,7 @@ impl Drive for Google {
         if !strong_revision(&expected.revision) { return Err(missing_revision()); }
         if let Some(desired) = desired {
             if desired.id != expected.entry.id || desired.mime_type != expected.entry.mime_type
+                || desired.shortcut != expected.entry.shortcut
                 || desired.name.is_empty() || matches!(desired.name.as_str(), "." | "..")
                 || desired.mount_name().len() > 255 || desired.name.contains(['/', '\0'])
                 || desired.parents.len() != 1 || !valid_id(&desired.parents[0]) || desired.parents[0] == desired.id
@@ -451,7 +485,7 @@ impl Drive for Google {
                     return Err(ProviderError::PermissionDenied("Google does not permit moving this item to the destination drive.".into()));
                 }
             }
-            let mut request = self.client.patch(url)
+            let mut request = self.resource_request(self.client.patch(url), credentials, &[&expected.entry.id, &desired.parents[0]])
                 .bearer_auth(&credentials.access_token)
                 .header(reqwest::header::IF_MATCH, &expected.revision)
                 .query(&[("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")]);
@@ -473,6 +507,7 @@ impl Drive for Google {
             if updated.entry.name != desired.name || updated.entry.parents != desired.parents
                 || updated.entry.mime_type != expected.entry.mime_type || updated.entry.size != expected.entry.size
                 || updated.entry.content_revision != expected.entry.content_revision
+                || updated.entry.shortcut != expected.entry.shortcut
             {
                 return Err(ProviderError::Conflict);
             }
@@ -487,7 +522,7 @@ impl Drive for Google {
                 // creation before Drive recursively deletes the folder.
                 return Err(ProviderError::Configuration("Folder deletion held: Drive cannot atomically guarantee emptiness; concurrent children must not be recursively deleted.".into()));
             }
-            let response = check_drive_response(self.client.delete(url)
+            let response = check_drive_response(self.resource_request(self.client.delete(url), credentials, &[&expected.entry.id])
                 .bearer_auth(&credentials.access_token)
                 .header(reqwest::header::IF_MATCH, &expected.revision)
                 .query(&[("supportsAllDrives", "true")])
@@ -571,7 +606,7 @@ impl Drive for Google {
             // A resumable initiation condition is not a documented final-commit
             // condition. Replace existing contents in one conditional request.
             let (reader, mut checksum, progress) = UploadSource::new(file, size);
-            let upload = self.upload_client.put(format!("{}/files/{}", self.update_url(), entry.id))
+            let upload = self.resource_request(self.upload_client.put(format!("{}/files/{}", self.update_url(), entry.id)), credentials, &[&entry.id])
                 .bearer_auth(&credentials.access_token)
                 .query(&[("uploadType", "media"), ("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
                 .header(reqwest::header::IF_MATCH, revision)
@@ -647,6 +682,21 @@ impl Drive for Google {
         }
     }
 
+    async fn shortcut_target(&self, credentials: &Credentials, shortcut: &Entry) -> Result<Entry, ProviderError> {
+        if !shortcut.is_shortcut() { return Err(ProviderError::InvalidResponse); }
+        let details = shortcut.shortcut.as_ref().ok_or(ProviderError::InvalidResponse)?;
+        if !valid_shortcut(details) { return Err(ProviderError::InvalidResponse); }
+        let file = self.current_file_with_key(credentials, &details.target_id, details.target_resource_key.as_deref()).await?;
+        if file.trashed { return Err(ProviderError::NotFound); }
+        // Cache only after this account has positively accessed the target.
+        if let Some(key) = &details.target_resource_key {
+            self.resource_keys.lock().expect("resource-key cache poisoned")
+                .entry(Self::credential_scope(credentials)).or_default()
+                .insert(details.target_id.clone(), key.clone());
+        }
+        Ok(file.into_entry())
+    }
+
     async fn native_document(&self, credentials: &Credentials, id: &str) -> Result<Entry, ProviderError> {
         let file = self.current_file(credentials, id).await?;
         if file.trashed { return Err(ProviderError::NotFound); }
@@ -693,11 +743,11 @@ impl Drive for Google {
             return Err(ProviderError::Unauthorized);
         }
         let query = format!("'{folder}' in parents and trashed = false");
-        let mut request = self.client.get(format!("{}/files", self.drive_url()))
+        let mut request = self.resource_request(self.client.get(format!("{}/files", self.drive_url())), credentials, &[folder])
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("q", query.as_str()),
-                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)),nextPageToken,incompleteSearch"),
+                ("fields", &format!("files({FILE_FIELDS}),nextPageToken,incompleteSearch")),
                 ("pageSize", "1000"),
                 ("spaces", "drive"),
                 ("corpora", if drive_id.is_some() { "drive" } else { "user" }),
@@ -736,7 +786,7 @@ impl Drive for Google {
             .bearer_auth(&credentials.access_token)
             .query(&[
                 ("q", "sharedWithMe = true and mimeType = 'application/vnd.google-apps.folder' and trashed = false"),
-                ("fields", "files(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)),nextPageToken,incompleteSearch"),
+                ("fields", &format!("files({FILE_FIELDS}),nextPageToken,incompleteSearch")),
                 ("pageSize", "1000"), ("spaces", "drive"), ("corpora", "user"),
                 ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true"),
             ]);
@@ -805,7 +855,7 @@ impl Drive for Google {
                 ("includeRemoved", "true"),
                 ("includeItemsFromAllDrives", "true"),
                 ("supportsAllDrives", "true"),
-                ("fields", "changes(changeType,driveId,fileId,removed,file(id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren))),nextPageToken,newStartPageToken"),
+                ("fields", &format!("changes(changeType,driveId,fileId,removed,file({FILE_FIELDS})),nextPageToken,newStartPageToken")),
             ]);
         if let Some(drive_id) = drive_id { request = request.query(&[("driveId", drive_id)]); }
         let response = request.policy_send().await?;
@@ -883,7 +933,7 @@ impl Drive for Google {
 
     async fn name_metadata(&self, credentials: &Credentials, id: &str) -> Result<NameMetadata, ProviderError> {
         if !valid_id(id) { return Err(ProviderError::InvalidResponse); }
-        let response = check_drive_response(self.client.get(format!("{}/files/{id}", self.drive_v2_url))
+        let response = check_drive_response(self.resource_request(self.client.get(format!("{}/files/{id}", self.drive_v2_url)), credentials, &[id])
             .bearer_auth(&credentials.access_token).query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
             .policy_send().await?).await?;
         parse_name_metadata(response, id).await
@@ -893,7 +943,7 @@ impl Drive for Google {
         let current = self.name_metadata(credentials, &expected.entry.id).await?;
         if !expected.can_rename || !current.can_rename { return Err(ProviderError::PermissionDenied("Remote rename permission was removed; refresh before retrying".into())); }
         if current.entry != expected.entry || current.revision != expected.revision { return Err(ProviderError::Conflict); }
-        let response = self.client.patch(format!("{}/files/{}", self.drive_v2_url, expected.entry.id))
+        let response = self.resource_request(self.client.patch(format!("{}/files/{}", self.drive_v2_url, expected.entry.id)), credentials, &[&expected.entry.id])
             .bearer_auth(&credentials.access_token).header(reqwest::header::IF_MATCH, revision)
             .query(&[("fields", NAME_FIELDS_V2), ("supportsAllDrives", "true")])
             .json(&serde_json::json!({"title":name})).policy_send().await?;
@@ -901,7 +951,8 @@ impl Drive for Google {
             return Err(ProviderError::Conflict);
         }
         let metadata = parse_name_metadata(response, &expected.entry.id).await?;
-        if metadata.entry.name != name || metadata.entry.parents != expected.entry.parents || metadata.entry.mime_type != expected.entry.mime_type {
+        if metadata.entry.name != name || metadata.entry.parents != expected.entry.parents || metadata.entry.mime_type != expected.entry.mime_type
+            || metadata.entry.shortcut != expected.entry.shortcut {
             return Err(ProviderError::InvalidResponse);
         }
         Ok(metadata.entry)
@@ -921,7 +972,7 @@ impl Drive for Google {
             return Err(ProviderError::Configuration("This file has no verified Drive version. Refresh discovery before opening it.".into()));
         }
         let before = self.content_metadata(credentials, entry).await?;
-        let response = self.client.get(format!("{}/files/{}", self.drive_url(), entry.id))
+        let response = self.resource_request(self.client.get(format!("{}/files/{}", self.drive_url(), entry.id)), credentials, &[&entry.id])
             .bearer_auth(&credentials.access_token)
             .query(&[("alt", "media"), ("supportsAllDrives", "true")])
             // The metadata client's short total timeout must not limit large files.
@@ -1186,6 +1237,7 @@ struct V2Metadata {
     etag: Option<String>,
     sha256_checksum: Option<String>,
     md5_checksum: Option<String>,
+    shortcut_details: Option<ShortcutDetails>,
     drive_id: Option<String>,
     #[serde(default)]
     capabilities: WriteCapabilities,
@@ -1210,6 +1262,7 @@ impl V2Metadata {
                 parents: self.parents.into_iter().map(|parent| parent.id).collect(),
                 modified_time: self.modified_date, size: self.file_size, version: self.version,
                 trashed: self.labels.trashed, sha256_checksum: self.sha256_checksum, md5_checksum: self.md5_checksum,
+                shortcut_details: self.shortcut_details,
                 shared_with_me: None, shared_with_me_time: None, owners: vec![], capabilities: Some(self.capabilities) },
         }.into_inspected_with_trash(expected_id, revision, allow_trashed).map(|mut inspected| {
             inspected.remote.entry.access = None;
@@ -1256,6 +1309,7 @@ struct InspectedFile {
 impl InspectedMetadata {
     fn into_inspected_with_trash(self, expected_id: &str, revision: String, allow_trashed: bool) -> Result<InspectedFile, ProviderError> {
         if self.file.id != expected_id || !valid_id(&self.file.id) || self.file.mime_type.is_empty()
+            || self.file.shortcut_details.as_ref().is_some_and(|details| !valid_shortcut(details))
             || self.file.parents.iter().any(|parent| !valid_id(parent))
             || self.file.version.as_deref().is_none_or(|version| !decimal(version))
             || self.file.size.as_deref().is_some_and(|size| !decimal(size))
@@ -1267,7 +1321,7 @@ impl InspectedMetadata {
             return Err(ProviderError::NotFound);
         }
         let can_edit = self.file.capabilities.as_ref().is_some_and(|caps| {
-            caps.can_edit && (self.file.mime_type == "application/vnd.google-apps.folder" || caps.can_modify_content == Some(true))
+            caps.can_edit && (matches!(self.file.mime_type.as_str(), "application/vnd.google-apps.folder" | "application/vnd.google-apps.shortcut") || caps.can_modify_content == Some(true))
         });
         let can_add_children = self.file.capabilities.as_ref().is_some_and(|caps| caps.can_add_children);
         let capabilities = self.file.capabilities.as_ref();
@@ -1548,6 +1602,7 @@ struct DriveFile {
     version: Option<String>,
     sha256_checksum: Option<String>,
     md5_checksum: Option<String>,
+    shortcut_details: Option<ShortcutDetails>,
     trashed: bool,
     shared_with_me: Option<bool>,
     shared_with_me_time: Option<String>,
@@ -1566,32 +1621,36 @@ struct DriveOwner {
 impl DriveFile {
     fn valid(&self) -> bool {
         valid_id(&self.id) && !self.mime_type.is_empty()
+            && self.shortcut_details.as_ref().is_none_or(valid_shortcut)
             && self.parents.iter().all(|id| valid_id(id))
     }
 
     fn into_entry(self) -> Entry {
-        Entry {
-            access: (self.shared_with_me.is_some() || self.shared_with_me_time.is_some() || self.capabilities.is_some() || !self.owners.is_empty()).then(|| EntryAccess {
-                shared_with_me: self.shared_with_me.unwrap_or(self.shared_with_me_time.is_some()),
-                owners: self.owners.into_iter().filter_map(|owner| match (owner.display_name, owner.email_address) {
-                    (Some(name), Some(email)) if !name.is_empty() && !email.is_empty() => Some(format!("{name} <{email}>")),
-                    (Some(name), _) if !name.is_empty() => Some(name),
-                    (_, Some(email)) if !email.is_empty() => Some(email),
-                    _ => None,
-                }).collect(),
-                can_edit: self.capabilities.as_ref().is_some_and(|caps| caps.can_edit && caps.can_modify_content == Some(true)),
-                can_add_children: self.capabilities.as_ref().is_some_and(|caps| caps.can_add_children),
-            }),
-            content_revision: content_revision(&self.mime_type, self.sha256_checksum, self.md5_checksum),
-            id: self.id,
-            name: self.name,
-            mime_type: self.mime_type,
-            parents: self.parents,
-            modified_time: self.modified_time,
-            size: self.size,
-            version: self.version,
-        }
+        Entry { shortcut: self.shortcut_details, access: (self.shared_with_me.is_some() || self.shared_with_me_time.is_some() || self.capabilities.is_some() || !self.owners.is_empty()).then(|| EntryAccess {
+            shared_with_me: self.shared_with_me.unwrap_or(self.shared_with_me_time.is_some()),
+            owners: self.owners.into_iter().filter_map(|owner| match (owner.display_name, owner.email_address) {
+                (Some(name), Some(email)) if !name.is_empty() && !email.is_empty() => Some(format!("{name} <{email}>")),
+                (Some(name), _) if !name.is_empty() => Some(name),
+                (_, Some(email)) if !email.is_empty() => Some(email),
+                _ => None,
+            }).collect(),
+            can_edit: self.capabilities.as_ref().is_some_and(|caps| caps.can_edit && (self.mime_type == "application/vnd.google-apps.shortcut" || caps.can_modify_content == Some(true))),
+            can_add_children: self.capabilities.as_ref().is_some_and(|caps| caps.can_add_children),
+        }),
+        content_revision: content_revision(&self.mime_type, self.sha256_checksum, self.md5_checksum),
+        id: self.id,
+        name: self.name,
+        mime_type: self.mime_type,
+        parents: self.parents,
+        modified_time: self.modified_time,
+        size: self.size,
+        version: self.version, }
     }
+}
+
+fn valid_shortcut(details: &ShortcutDetails) -> bool {
+    valid_id(&details.target_id) && !details.target_mime_type.is_empty()
+        && details.target_resource_key.as_deref().is_none_or(valid_id)
 }
 
 fn content_revision(mime: &str, sha256: Option<String>, md5: Option<String>) -> Option<String> {
@@ -1786,12 +1845,10 @@ mod upload_tests {
                 socket.write_all(&body).await.unwrap();
             }
         });
-        (Google {
-            client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap(),
-            upload_client: Google::upload_client_builder().no_proxy().build().unwrap(),
-            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
-            client_id: None, client_secret: None, endpoint: Some(endpoint), drive_v2_url: DRIVE_V2_URL.into(),
-        }, server)
+        (Google { resource_keys: Mutex::new(HashMap::new()), client: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().unwrap(),
+        upload_client: Google::upload_client_builder().no_proxy().build().unwrap(),
+        upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
+        client_id: None, client_secret: None, endpoint: Some(endpoint), drive_v2_url: DRIVE_V2_URL.into(), }, server)
     }
 
     fn credentials() -> Credentials {
@@ -1821,7 +1878,7 @@ mod upload_tests {
     }
 
     fn upload_request(create: bool) -> UploadRequest {
-        UploadRequest { entry: Entry { id: "reserved-id".into(), name: "note.txt".into(), mime_type: "text/plain".into(),
+        UploadRequest { entry: Entry { shortcut: None, id: "reserved-id".into(), name: "note.txt".into(), mime_type: "text/plain".into(),
             parents: vec!["parent".into()], modified_time: None, size: Some("3".into()), version: if create { None } else { Some("7".into()) }, content_revision: None, access: None },
             expected_revision: if create { None } else { Some("\"etag-7\"".into()) } }
     }
@@ -2196,6 +2253,91 @@ mod upload_tests {
         delete.bytes = Some(vec![]);
         delete.status = status;
         delete
+    }
+
+    fn shortcut_metadata() -> Value {
+        let mut metadata = namespace_metadata(false);
+        metadata["mimeType"] = json!("application/vnd.google-apps.shortcut");
+        metadata["shortcutDetails"] = json!({"targetId":"target-id", "targetMimeType":"text/plain", "targetResourceKey":"target-key"});
+        metadata["fileSize"] = Value::Null;
+        metadata["sha256Checksum"] = Value::Null;
+        metadata["capabilities"]["canModifyContent"] = json!(false);
+        metadata
+    }
+
+    #[tokio::test]
+    async fn shortcut_namespace_mutations_condition_the_shortcut_identity_only() {
+        for operation in ["rename", "move", "delete", "stale-delete", "stale-move"] {
+            let metadata = shortcut_metadata();
+            let baseline = namespace_baseline(&metadata);
+            assert!(baseline.can_edit);
+            let mut desired = baseline.entry.clone();
+            desired.name = "renamed-shortcut".into();
+            let deleting = operation.ends_with("delete");
+            let moving = operation.ends_with("move");
+            let mut steps = vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata.clone())];
+            if moving {
+                desired.parents = vec!["destination".into()];
+                steps.push(step("GET", "/upload/drive/v3/files/destination", v2_metadata("destination", "2", true)));
+            }
+            let mut mutation = if deleting { namespace_delete(204) } else {
+                let mut updated = metadata.clone();
+                updated["title"] = json!(desired.name);
+                updated["parents"] = json!([{"id":desired.parents[0]}]);
+                updated["etag"] = json!("\"etag-8\"");
+                let mut patch = step("PATCH", "/upload/drive/v3/files/reserved-id", updated);
+                patch.condition = Some("\"etag-7\"");
+                patch.body = Some(json!({"title":desired.name}));
+                if moving { patch.query.extend([("addParents", "destination"), ("removeParents", "parent")]); }
+                patch
+            };
+            if operation.starts_with("stale") { mutation.status = 412; mutation.response = json!({}); }
+            steps.push(mutation);
+            let (google, server) = transport(steps).await;
+            let result = google.mutate_namespace(&credentials(), &baseline, if deleting { None } else { Some(&desired) }).await;
+            if operation.starts_with("stale") { assert!(matches!(result, Err(ProviderError::Conflict))); }
+            else if deleting { assert_eq!(result.unwrap(), None); }
+            else {
+                let updated = result.unwrap().unwrap();
+                assert_eq!(updated.entry.shortcut, baseline.entry.shortcut);
+                assert_eq!(updated.entry.id, baseline.entry.id);
+                assert_eq!(updated.entry.parents, desired.parents);
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shortcut_target_drift_holds_preflight_and_mutation_completion() {
+        for phase in ["preflight", "completion", "desired"] {
+            for field in ["targetId", "targetMimeType", "targetResourceKey"] {
+                let metadata = shortcut_metadata();
+                let baseline = namespace_baseline(&metadata);
+                let mut desired = baseline.entry.clone();
+                desired.name = "renamed-shortcut".into();
+                let mut changed = metadata.clone();
+                changed["shortcutDetails"][field] = json!(if field == "targetMimeType" { "text/html" } else { "changed-id" });
+                let steps = match phase {
+                    "preflight" => vec![step("GET", "/upload/drive/v3/files/reserved-id", changed)],
+                    "completion" => {
+                        changed["title"] = json!(desired.name);
+                        let mut patch = step("PATCH", "/upload/drive/v3/files/reserved-id", changed);
+                        patch.condition = Some("\"etag-7\"");
+                        patch.body = Some(json!({"title":desired.name}));
+                        vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata), patch]
+                    }
+                    "desired" => {
+                        desired.shortcut = serde_json::from_value(changed["shortcutDetails"].clone()).unwrap();
+                        vec![]
+                    }
+                    _ => unreachable!(),
+                };
+                let (google, server) = transport(steps).await;
+                let result = google.mutate_namespace(&credentials(), &baseline, Some(&desired)).await;
+                assert!(matches!(result, Err(ProviderError::Conflict | ProviderError::InvalidResponse)), "{phase}/{field}");
+                server.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -2598,6 +2740,7 @@ struct NameFileV2 {
     version: Option<String>,
     sha256_checksum: Option<String>,
     md5_checksum: Option<String>,
+    shortcut_details: Option<ShortcutDetails>,
     etag: Option<String>,
     labels: NameLabelsV2,
     capabilities: NameCapabilitiesV2,
@@ -2627,17 +2770,16 @@ fn strong_etag(value: &str) -> bool {
 async fn parse_name_metadata(response: Response, id: &str) -> Result<NameMetadata, ProviderError> {
     let file: NameFileV2 = metadata_json(response).await?;
     if file.id != id || file.labels.trashed || file.mime_type.is_empty()
+        || file.shortcut_details.as_ref().is_some_and(|details| !valid_shortcut(details))
         || file.parents.iter().any(|parent| !valid_id(&parent.id)) {
         return Err(ProviderError::InvalidResponse);
     }
     Ok(NameMetadata {
-        entry: Entry {
-            content_revision: content_revision(&file.mime_type, file.sha256_checksum, file.md5_checksum),
-            id: file.id, name: file.title, mime_type: file.mime_type,
-            parents: file.parents.into_iter().map(|parent| parent.id).collect(),
-            modified_time: file.modified_date, size: file.file_size, version: file.version,
-            access: None,
-        },
+        entry: Entry { shortcut: file.shortcut_details, content_revision: content_revision(&file.mime_type, file.sha256_checksum, file.md5_checksum),
+        id: file.id, name: file.title, mime_type: file.mime_type,
+        parents: file.parents.into_iter().map(|parent| parent.id).collect(),
+        modified_time: file.modified_date, size: file.file_size, version: file.version,
+        access: None, },
         can_rename: file.capabilities.can_rename,
         can_download: file.capabilities.can_download,
         revision: file.etag.filter(|value| strong_etag(value)),
@@ -2686,7 +2828,7 @@ mod name_metadata_tests {
             }
             requests
         });
-        (Google { client: Client::new(), upload_client: Google::upload_client_builder().build().unwrap(), upload_idle_timeout: UPLOAD_IDLE_TIMEOUT, endpoint: None, drive_v2_url: format!("http://{address}/drive/v2").into(), client_id: None, client_secret: None }, task)
+        (Google { resource_keys: Mutex::new(HashMap::new()), client: Client::new(), upload_client: Google::upload_client_builder().build().unwrap(), upload_idle_timeout: UPLOAD_IDLE_TIMEOUT, endpoint: None, drive_v2_url: format!("http://{address}/drive/v2").into(), client_id: None, client_secret: None }, task)
     }
 
     fn credentials() -> Credentials {
@@ -2763,6 +2905,127 @@ mod name_metadata_tests {
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
+    }
+
+    fn shortcut_file(name: &str, target: &str) -> String {
+        let mut metadata: serde_json::Value = serde_json::from_str(&file(name, Some("\"base\""))).unwrap();
+        metadata["mimeType"] = "application/vnd.google-apps.shortcut".into();
+        metadata["shortcutDetails"] = serde_json::json!({"targetId":target,"targetMimeType":"text/plain","targetResourceKey":"target-key"});
+        metadata["capabilities"]["canDownload"] = false.into();
+        metadata.to_string()
+    }
+
+    #[tokio::test]
+    async fn shortcut_rename_preserves_target_and_rejects_retargeting() {
+        for changed in [false, true] {
+            let target = if changed { "other-target" } else { "target-id" };
+            let (google, task) = server(vec![(200, shortcut_file("same", "target-id")), (200, shortcut_file("same", "target-id")), (200, shortcut_file("changed", target))]).await;
+            let metadata = google.name_metadata(&credentials(), "held").await.unwrap();
+            assert!(metadata.entry.is_shortcut());
+            assert!(!metadata.can_download);
+            let result = google.rename(&credentials(), &metadata, "changed").await;
+            if changed { assert!(matches!(result, Err(ProviderError::InvalidResponse))); }
+            else { assert_eq!(result.unwrap().shortcut, metadata.entry.shortcut); }
+            let requests = task.await.unwrap();
+            assert!(requests[2].to_ascii_lowercase().contains("if-match: \"base\"\r\n"));
+            assert_eq!(requests[2].split("\r\n\r\n").nth(1).unwrap(), r#"{"title":"changed"}"#);
+        }
+    }
+
+    #[tokio::test]
+    async fn shortcut_resource_keys_follow_reads_but_never_other_accounts() {
+        let shortcut: NameFileV2 = serde_json::from_str(&shortcut_file("same", "target-id")).unwrap();
+        let source = Entry { shortcut: shortcut.shortcut_details, id: "held".into(), name: "same".into(), mime_type: shortcut.mime_type,
+            parents: vec!["root".into()], modified_time: None, size: None, version: None, content_revision: None, access: None };
+        let target = serde_json::json!({"id":"target-id","name":"target.txt","mimeType":"text/plain","parents":[],"version":"1","size":"3","trashed":false,
+            "sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "capabilities":{"canDownload":true}}).to_string();
+        let folder = serde_json::json!({"id":"folder-id","name":"folder","mimeType":"application/vnd.google-apps.folder","parents":[],"version":"1","trashed":false}).to_string();
+        let (mut google, task) = server(vec![(200,target.clone()), (200,target.clone()), (200,"abc".into()), (200,target.clone()),
+            (404,"{}".into()), (200,folder), (200,serde_json::json!({"files":[],"incompleteSearch":false}).to_string())]).await;
+        google.endpoint = Some(google.drive_v2_url.to_string());
+        let owner = Credentials { access_token: "owner-old".into(), refresh_token: "owner-refresh".into() };
+        let resolved = google.shortcut_target(&owner, &source).await.unwrap();
+        assert_eq!(resolved.id, "target-id");
+        let renewed = Credentials { access_token: "owner-new".into(), refresh_token: "owner-refresh".into() };
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("download");
+        google.download(&renewed, &resolved, &destination).await.unwrap();
+        assert_eq!(tokio::fs::read(destination).await.unwrap(), b"abc");
+        let other = Credentials { access_token: "other-account".into(), refresh_token: "other-refresh".into() };
+        assert!(matches!(google.current_file(&other, "target-id").await, Err(ProviderError::NotFound)));
+        let mut folder_source = source.clone();
+        let details = folder_source.shortcut.as_mut().unwrap();
+        details.target_id = "folder-id".into(); details.target_mime_type = "application/vnd.google-apps.folder".into();
+        google.shortcut_target(&renewed, &folder_source).await.unwrap();
+        google.list(&renewed, "folder-id", None).await.unwrap();
+        let requests = task.await.unwrap();
+        for (index, request) in requests.iter().enumerate() {
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains("supportsallDrives=true".to_ascii_lowercase().as_str()));
+            if index == 4 {
+                assert!(request.contains("authorization: bearer other-account\r\n"));
+                assert!(!request.contains("x-goog-drive-resource-keys:"));
+            } else {
+                let id = if index < 4 { "target-id" } else { "folder-id" };
+                assert!(request.contains(&format!("x-goog-drive-resource-keys: {id}/target-key\r\n")));
+                assert!(request.contains(if index == 0 { "authorization: bearer owner-old\r\n" } else { "authorization: bearer owner-new\r\n" }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shortcut_metadata_survives_inventory_and_change_log() {
+        let source = serde_json::json!({"id":"held","name":"shortcut","mimeType":"application/vnd.google-apps.shortcut","parents":["root"],"trashed":false,
+            "shortcutDetails":{"targetId":"target-id","targetMimeType":"text/plain","targetResourceKey":"target-key"}, "capabilities":{"canEdit":true,"canModifyContent":false}});
+        let (mut google, task) = server(vec![(200,serde_json::json!({"files":[source.clone()],"incompleteSearch":false}).to_string()),
+            (200,serde_json::json!({"changes":[{"fileId":"held","file":source}],"newStartPageToken":"next"}).to_string())]).await;
+        google.endpoint = Some(google.drive_v2_url.to_string());
+        let listed = google.list(&credentials(), "root", None).await.unwrap().entries.remove(0);
+        assert!(listed.is_shortcut());
+        assert!(listed.access.as_ref().unwrap().can_edit);
+        assert_eq!(listed.shortcut.as_ref().unwrap().target_resource_key.as_deref(), Some("target-key"));
+        let changed = google.changes(&credentials(), "cursor").await.unwrap().changes.remove(0).entry.unwrap();
+        assert_eq!(changed.shortcut, listed.shortcut);
+        for request in task.await.unwrap() {
+            let target = request.split_whitespace().nth(1).unwrap();
+            let url = Url::parse(&format!("http://controlled{target}")).unwrap();
+            let fields = url.query_pairs().find(|(key,_)| key == "fields").unwrap().1.into_owned();
+            assert!(fields.contains("shortcutDetails(targetId,targetMimeType,targetResourceKey)"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shortcut_resolution_uses_current_target_metadata_and_never_downloads_shortcut_bytes() {
+        for (status, body, accessible) in [
+            (200, serde_json::json!({"id":"target-id","name":"next","mimeType":"application/vnd.google-apps.shortcut","parents":[],"trashed":false,
+                "shortcutDetails":{"targetId":"terminal-id","targetMimeType":"text/plain"}}).to_string(), true),
+            (200, serde_json::json!({"id":"target-id","name":"gone","mimeType":"text/plain","parents":[],"trashed":true}).to_string(), false),
+            (403, "{}".into(), false), (404, "{}".into(), false),
+        ] {
+            let (mut google, task) = server(vec![(200, shortcut_file("same", "target-id")), (status, body)]).await;
+            let source = google.name_metadata(&credentials(), "held").await.unwrap().entry;
+            google.endpoint = Some(google.drive_v2_url.to_string());
+            let result = google.shortcut_target(&credentials(), &source).await;
+            match status {
+                200 if accessible => {
+                    let entry = result.unwrap();
+                    assert!(entry.is_shortcut());
+                    assert_eq!(entry.shortcut.unwrap().target_id, "terminal-id");
+                }
+                200 => assert!(matches!(result, Err(ProviderError::NotFound))),
+                403 => assert!(matches!(result, Err(ProviderError::PermissionDenied(_)))),
+                404 => assert!(matches!(result, Err(ProviderError::NotFound))),
+                _ => unreachable!(),
+            }
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("shortcut-bytes");
+            assert!(matches!(google.download(&credentials(), &source, &destination).await, Err(ProviderError::Configuration(_))));
+            assert!(!destination.exists());
+            let requests = task.await.unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].starts_with("GET /drive/v2/files/target-id?"));
+            assert!(requests[1].to_ascii_lowercase().contains("x-goog-drive-resource-keys: target-id/target-key\r\n"));
+        }
     }
 }
 

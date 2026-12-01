@@ -17,7 +17,11 @@ mod conflicts;
 mod deletion_conflicts;
 #[path = "namespace.rs"]
 mod namespace;
+#[path = "shortcuts.rs"]
+mod shortcuts;
 use discovery::{apply_observations, reconcile_observed_entry};
+
+pub(crate) fn filesystem_error(error: anyhow::Error) -> i32 { uploads::filesystem_errno(error) }
 
 #[derive(Clone)]
 pub struct Engine(Arc<Shared>);
@@ -208,6 +212,16 @@ impl Engine {
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::Snapshot => {},
+            Command::ResolveShortcut { account_id, entry_id } => {
+                drop(state);
+                self.resolve_shortcut(&account_id, &entry_id).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::PinShortcut { account_id, entry_id, pinned } => {
+                drop(state);
+                Box::pin(self.pin_shortcut(&account_id, &entry_id, pinned)).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::RenameLocal { account_id, entry_id, parent_id, name, replace } => {
                 drop(state);
                 self.filesystem_rename(&account_id, &entry_id, &parent_id, &name, replace).await.map_err(std::io::Error::from_raw_os_error)?;
@@ -356,7 +370,7 @@ impl Engine {
                 }
                 anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before retrying");
                 anyhow::ensure!(!account.listings.iter().any(|l| l.state == Discovery::Loading), "Account discovery is already loading; wait before browsing another folder");
-                anyhow::ensure!(folder_id == SHARED_FOLDER_ID || folder_id == SHARED_DRIVES_ROOT || folder_id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == folder_id) || account.listings.iter().flat_map(|l| &l.entries).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
+                anyhow::ensure!(folder_id == SHARED_FOLDER_ID || folder_id == SHARED_DRIVES_ROOT || folder_id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == folder_id) || account.listings.iter().flat_map(|l| &l.entries).chain(&account.shortcut_targets).any(|e| e.id == folder_id && e.is_folder()), "Folder not discovered in this account");
                 let index = match account.listings.iter().position(|l| l.folder_id == folder_id) {
                     Some(index) => index,
                     None => {
@@ -556,7 +570,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new() });
             }
             Ok(())
         })();
@@ -878,7 +892,7 @@ fn reconcile_upload_inventory(snapshot: &mut Snapshot, account_id: &str, entries
 
 fn same_upload_metadata(left: &Entry, right: &Entry) -> bool {
     left.id == right.id && left.name == right.name && left.mime_type == right.mime_type
-        && left.parents == right.parents && left.size == right.size && left.modified_time == right.modified_time
+        && left.parents == right.parents && left.size == right.size && left.modified_time == right.modified_time && left.shortcut == right.shortcut
 }
 
 #[cfg(test)]
@@ -929,6 +943,7 @@ mod request_policy_tests {
                 listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
                 remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
                 namespace_changes: vec![],
+                shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],
                 shared_drives: vec![], shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(),
             });
             state.persist().unwrap();
@@ -937,7 +952,7 @@ mod request_policy_tests {
             let engine = engine.clone();
             tokio::spawn(async move {
                 let credentials = Credentials { access_token: "controlled".into(), refresh_token: "controlled".into() };
-                let upload = UploadRequest { entry: Entry { id: "reserved".into(), name: "new-folder".into(), mime_type: "application/vnd.google-apps.folder".into(),
+                let upload = UploadRequest { entry: Entry { shortcut: None, id: "reserved".into(), name: "new-folder".into(), mime_type: "application/vnd.google-apps.folder".into(),
                     parents: vec!["parent".into()], size: None, modified_time: None, version: None, content_revision: None, access: None }, expected_revision: None };
                 engine.provider_call("account", google.upload(&credentials, &upload, Path::new("/not-opened-for-folders"))).await
             })

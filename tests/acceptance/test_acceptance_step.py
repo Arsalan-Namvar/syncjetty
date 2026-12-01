@@ -30,7 +30,7 @@ if not os.environ.get("SYNCJETTY_ACCEPTANCE_BINARY") or not os.environ.get("SYNC
 # hand-maintained copy of its JSON schema.
 STABLE_SNAPSHOT = json.loads(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
 sys.path.insert(0, str(RUNNER.parent))
-from acceptance_step import public_snapshot
+from acceptance_step import public_snapshot, stable_snapshot
 
 
 class PublicSnapshotContractTests(unittest.TestCase):
@@ -81,6 +81,62 @@ class PublicSnapshotContractTests(unittest.TestCase):
         self.assertEqual(change["baseline"], failed["baseline"])
         self.assertIsNone(change["desired"])
         self.assertEqual(change["error"], "Remote edit requires review")
+
+    def test_shortcut_evidence_is_preserved_and_stably_ordered(self):
+        snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+        account = snapshot["accounts"][0]
+        shortcut = account["listings"][0]["entries"][0]
+        shortcut["shortcut"] = {
+            "targetId": "target-b", "targetMimeType": "text/plain",
+            "targetResourceKey": "resource-key",
+        }
+        target = json.loads(json.dumps(shortcut))
+        target["id"] = "target-b"
+        target["shortcut"] = None
+        other = json.loads(json.dumps(target))
+        other["id"] = "target-a"
+        account["shortcut_targets"] = [target, other]
+        account["shortcut_errors"] = {"broken-shortcut": "Target access denied"}
+        account["pinned_shortcuts"] = ["shortcut-b", "shortcut-a"]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        expected = json.loads(json.dumps(snapshot))
+        expected["accounts"][0]["shortcut_targets"].reverse()
+        expected["accounts"][0]["pinned_shortcuts"].reverse()
+        self.assertEqual(stable_snapshot(snapshot), stable_snapshot(expected))
+        expected["accounts"][0]["listings"][0]["entries"][0]["shortcut"]["targetResourceKey"] = None
+        self.assertEqual(public_snapshot(json.dumps(expected)), expected)
+        self.assertNotEqual(stable_snapshot(snapshot), stable_snapshot(expected))
+
+    def test_invalid_shortcut_evidence_is_rejected(self):
+        details = {"targetId": "target", "targetMimeType": "text/plain", "targetResourceKey": None}
+        for field, value in (
+            ("shortcut_targets", {}),
+            ("shortcut_targets", [{"secret": "not-public"}]),
+            ("shortcut_errors", []),
+            ("shortcut_errors", {"shortcut": None}),
+            ("shortcut_errors", {"shortcut": {"secret": "not-public"}}),
+            ("pinned_shortcuts", "shortcut"),
+            ("pinned_shortcuts", [False]),
+            ("pinned_shortcuts", [{"secret": "not-public"}]),
+            ("shortcut", []),
+            ("shortcut", {**details, "secret": "not-public"}),
+            ("shortcut", {**details, "unknown": "not-public"}),
+            ("shortcut", {**details, "targetId": None}),
+            ("shortcut", {**details, "targetMimeType": False}),
+            ("shortcut", {**details, "targetResourceKey": 42}),
+            ("shortcut", {"targetId": "target", "targetMimeType": "text/plain"}),
+        ):
+            with self.subTest(field=field, value=value):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                account = snapshot["accounts"][0]
+                if field == "shortcut":
+                    target = json.loads(json.dumps(account["listings"][0]["entries"][0]))
+                    target["shortcut"] = value
+                    account["shortcut_targets"] = [target]
+                else:
+                    account[field] = value
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
 
     def test_invalid_mutations_of_rust_snapshot_are_strictly_rejected(self):
         account = ("accounts", 0)

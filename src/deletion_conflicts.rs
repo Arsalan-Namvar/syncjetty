@@ -33,7 +33,7 @@ impl Engine {
             let change = account.namespace_changes.iter().find(|c| c.entry_id == id && c.desired.is_none());
             let upload = account.uploads.iter().find(|u| u.entry_id == id);
             let local = change.map(|c| c.original.clone()).or_else(|| upload.map(|u| u.entry.clone())).context("Missing synchronized identity")?;
-            anyhow::ensure!(!local.is_folder() && !local.mime_type.starts_with("application/vnd.google-apps."), "Only ordinary-file deletion conflicts can be resolved");
+            anyhow::ensure!(local.is_shortcut() || (!local.is_folder() && !local.mime_type.starts_with("application/vnd.google-apps.")), "Only ordinary-file and shortcut deletion conflicts can be resolved");
             let remote_id = remote_entry_id(account, id).context("Remote identity unavailable")?.to_owned();
             (local, upload.map_or(0, |u| u.generation), remote_id, change.is_some(), conflict.deletion_journal.clone())
         };
@@ -56,19 +56,31 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         } else { None };
-        let remote = match self.provider_call(account_id, self.0.dependencies.drive.inspect_deletion(credentials, &remote_id)).await {
-            Ok(remote) => remote,
-            Err(ProviderError::NotFound) if restored.is_some() => journal.as_ref().context("Restoration intent unavailable")?.original.remote.clone(),
-            Err(error) => return Err(error.into()),
+        let remote = if local.is_shortcut() {
+            // Shortcut metadata is the survivor: neither the link nor its target
+            // has an ordinary-file blob to capture or recreate.
+            DeletionRemote { file: self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &remote_id)).await?, trashed: false }
+        } else {
+            match self.provider_call(account_id, self.0.dependencies.drive.inspect_deletion(credentials, &remote_id)).await {
+                Ok(remote) => remote,
+                Err(ProviderError::NotFound) if restored.is_some() => journal.as_ref().context("Restoration intent unavailable")?.original.remote.clone(),
+                Err(error) => return Err(error.into()),
+            }
         };
         anyhow::ensure!(remote.file.entry.id == remote_id && !remote.file.revision.is_empty() && remote.file.entry.mime_type == local.mime_type, "Remote identity, type or validator changed");
+        if local.is_shortcut() {
+            let revision = &remote.file.revision;
+            anyhow::ensure!(revision.len() >= 2 && revision.len() <= 1024 && revision.starts_with('"') && revision.ends_with('"')
+                && revision.as_bytes()[1..revision.len() - 1].iter().all(|byte| matches!(*byte, 0x21 | 0x23..=0x7e | 0x80..=0xff)), "Shortcut inspection requires a strong fresh validator");
+            anyhow::ensure!(remote.file.entry.shortcut.is_some(), "Shortcut target details unavailable");
+        }
         if !local_deleted && !remote.trashed {
             // A present file is a deletion-side state only after its complete
             // accessible ancestry proves that it left the synchronized scope.
             let (_, outside) = self.resolve_change_ancestry(account_id, credentials, vec![MetadataChange { id: remote_id.clone(), entry: Some(remote.file.entry.clone()), removed: false }]).await?;
             anyhow::ensure!(outside.contains(&remote_id) || journal.is_some(), "Two surviving in-scope versions require the two-version conflict review");
         }
-        let local_digest = if local_deleted { None } else { Some(digest_file(&self.working_path(account_id, id))?) };
+        let local_digest = if local_deleted || local.is_shortcut() { None } else { Some(digest_file(&self.working_path(account_id, id))?) };
         Ok(DeletionReview { account_id: account_id.into(), local, local_generation: generation, local_digest, remote, local_deleted, restored })
     }
 
@@ -103,6 +115,88 @@ impl Engine {
             .any(|e| e.id != id && e.id != destination.id && e.parents.iter().any(|p| p == parent) && e.mount_name() == destination.name))
     }
 
+    async fn resolve_shortcut_deletion(&self, account_id: &str, id: &str, current: &DeletionReview, choice: DeletionChoice, credentials: &Credentials) -> Result<()> {
+        anyhow::ensure!(current.local_deleted, "Shortcut deletion review requires a local deletion intent");
+        let saved = {
+            let state = self.0.state.lock().await;
+            state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).and_then(|a| a.conflicts.iter().find(|c| c.entry_id == id)).and_then(|c| c.deletion_journal.clone())
+        };
+        let mut journal = if let Some(saved) = saved {
+            anyhow::ensure!(saved.choice == choice, "Interrupted resolution requires retrying its explicit choice");
+            anyhow::ensure!(saved.original.local == current.local && saved.original.local_generation == current.local_generation, "Local deletion intent changed since interrupted resolution");
+            saved
+        } else {
+            let mut destination = current.remote.file.entry.clone();
+            destination.name = current.local.name.clone();
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            destination.parents = current.local.parents.iter().map(|p| remote_entry_id(account, p).map(str::to_owned).context("Remote parent unavailable")).collect::<Result<_>>()?;
+            drop(state);
+            // This journal records namespace intent and receipts only. Empty
+            // source/digest fields deliberately denote no captured file bytes.
+            let journal = DeletionJournal { choice, original: current.clone(), source: String::new(), digest: String::new(), destination, attempted: false, result: None, deleted: false };
+            self.save_deletion_journal(account_id, id, &journal).await?;
+            journal
+        };
+        if choice == DeletionChoice::DeleteBoth {
+            if !journal.deleted {
+                let fresh = self.inspect_deletion_conflict(account_id, id, credentials).await?;
+                if fresh != *current { self.save_deletion_review(account_id, id, Some(fresh)).await?; bail!("Deletion state changed; confirm refreshed review"); }
+                journal.original = current.clone(); journal.attempted = true;
+                self.save_deletion_journal(account_id, id, &journal).await?;
+                anyhow::ensure!(self.provider_call(account_id, self.0.dependencies.drive.mutate_namespace(credentials, &current.remote.file, None)).await?.is_none(), "Provider returned a shortcut after deletion");
+                journal.deleted = true;
+                self.save_deletion_journal(account_id, id, &journal).await?;
+            }
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            namespace::finish_delete(account, id);
+            account.conflicts.retain(|c| c.entry_id != id);
+            state.snapshot.notice = Some("Conflict resolved: Delete both permanently applied to the shortcut; target unchanged".into());
+            state.persist()?;
+        } else {
+            self.verify_conflict_ancestry(account_id, credentials, &journal.destination.parents[0]).await?;
+            anyhow::ensure!(!self.deletion_name_occupied(account_id, id, &journal.destination, &current.remote.file.entry.id, credentials).await?, "Intended filename is occupied; no sibling will be overwritten");
+            let fresh = self.inspect_deletion_conflict(account_id, id, credentials).await?;
+            if fresh != *current { self.save_deletion_review(account_id, id, Some(fresh)).await?; bail!("Survivor changed; confirm refreshed review"); }
+            // A reviewed newer survivor retains its own shortcut target details.
+            // Only placement is restored; no target or content write is allowed.
+            journal.destination = Entry { name: journal.destination.name.clone(), parents: journal.destination.parents.clone(), ..current.remote.file.entry.clone() };
+            journal.original = current.clone(); journal.attempted = true;
+            self.save_deletion_journal(account_id, id, &journal).await?;
+            let remote = if current.remote.file.entry.name == journal.destination.name && current.remote.file.entry.parents == journal.destination.parents {
+                current.remote.file.clone()
+            } else {
+                self.provider_call(account_id, self.0.dependencies.drive.mutate_namespace(credentials, &current.remote.file, Some(&journal.destination))).await?.context("Provider omitted restored shortcut")?
+            };
+            anyhow::ensure!(remote.entry.id == journal.destination.id && remote.entry.name == journal.destination.name && remote.entry.parents == journal.destination.parents
+                && remote.entry.mime_type == journal.destination.mime_type && remote.entry.shortcut == journal.destination.shortcut, "Provider returned unexpected restored shortcut identity, placement or target details");
+            journal.result = Some(remote.clone());
+            self.save_deletion_journal(account_id, id, &journal).await?;
+            anyhow::ensure!(self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &remote.entry.id)).await? == remote, "Restored shortcut changed before local completion");
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            anyhow::ensure!(!discovery::scope_held(account, id), "Access uncertainty appeared; restored shortcut and journal retained");
+            let mut local = remote.entry.clone(); local.id = id.into();
+            local.parents = local.parents.iter().map(|p| mount_entry_id(account, p).to_owned()).collect();
+            account.uploads.retain(|u| u.entry_id != id);
+            account.downloads.retain(|d| d.entry_id != id);
+            account.pending_deletions.retain(|e| e.id != id);
+            account.remote_files.retain(|r| r.entry.id != remote.entry.id); account.remote_files.push(remote);
+            account.namespace_changes.retain(|c| c.entry_id != id);
+            account.conflicts.retain(|c| c.entry_id != id);
+            account.shortcut_errors.remove(id);
+            for listing in &mut account.listings {
+                listing.entries.retain(|e| e.id != id);
+                if local.parents.contains(&listing.folder_id) { listing.entries.push(local.clone()); listing.verified_names.insert(id.into(), local.name.clone()); }
+                listing.refresh_namespace();
+            }
+            state.snapshot.notice = Some("Conflict resolved: Keep edited shortcut on both applied; target unchanged".into());
+            state.persist()?;
+        }
+        Ok(())
+    }
+
     async fn deletion_conflict_checked(&self, account_id: &str, id: &str, resolution: Option<(DeletionReview, DeletionChoice)>) -> Result<()> {
         let transfer = self.0.transfers.lock().unwrap().entry((account_id.into(), id.into())).or_default().clone();
         let _transfer = transfer.lock().await;
@@ -114,6 +208,12 @@ impl Engine {
         self.save_deletion_review(account_id, id, Some(current.clone())).await?;
         let Some((review, choice)) = resolution else { return Ok(()); };
         anyhow::ensure!(review == current, "Reviewed deletion conflict changed; explicitly confirm the refreshed states");
+        if current.local.is_shortcut() {
+            self.resolve_shortcut_deletion(account_id, id, &current, choice, &credentials).await?;
+            drop(_content);
+            self.finish_remote_deletions(account_id).await?;
+            return self.invalidate_namespace(account_id).await;
+        }
         let saved = {
             let state = self.0.state.lock().await;
             state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).and_then(|a| a.conflicts.iter().find(|c| c.entry_id == id)).and_then(|c| c.deletion_journal.clone())

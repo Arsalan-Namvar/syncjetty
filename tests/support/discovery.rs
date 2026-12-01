@@ -17,13 +17,11 @@ fn credentials() -> Credentials { Credentials { access_token: "alice".into(), re
 #[derive(Clone)]
 pub struct Item { pub metadata: RemoteFile, pub bytes: Vec<u8> }
 pub fn entry(id: &str, name: &str, parent: &str, folder: bool) -> Entry {
-    Entry {
-        id: id.into(), name: name.into(),
-        mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
-        parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
-        modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()),
-        version: Some("1".into()), content_revision: (!folder).then(|| "checksum-original".into()), access: None,
-    }
+    Entry { shortcut: None, id: id.into(), name: name.into(),
+    mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
+    parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
+    modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()),
+    version: Some("1".into()), content_revision: (!folder).then(|| "checksum-original".into()), access: None, }
 }
 #[derive(Clone)]
 struct Event { id: String, removed: bool, confirmed: Option<Entry> }

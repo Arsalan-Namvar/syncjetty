@@ -29,6 +29,10 @@ def stable_snapshot(snapshot):
             drive.pop("last_success", None)
         if "shared_drives" in account:
             account["shared_drives"].sort(key=lambda drive: drive["id"])
+        if "shortcut_targets" in account:
+            account["shortcut_targets"].sort(key=lambda target: target["id"])
+        if "pinned_shortcuts" in account:
+            account["pinned_shortcuts"].sort()
         for listing in account["listings"]:
             if "duplicate_names" in listing:
                 listing["duplicate_names"].sort()
@@ -97,7 +101,7 @@ def public_snapshot(raw):
             raise ValueError("invalid public status state")
 
     def entry(value):
-        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version", "content_revision", "access"))
+        fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version", "content_revision", "access", "shortcut"))
         for key in ("id", "name", "mime_type"):
             text(value[key])
         for parent in sequence(value["parents"]):
@@ -111,6 +115,12 @@ def public_snapshot(raw):
                 boolean(access[key])
             for owner in sequence(access["owners"]):
                 text(owner)
+        shortcut = value.get("shortcut")
+        if shortcut is not None:
+            fields(shortcut, ("targetId", "targetMimeType", "targetResourceKey"))
+            text(shortcut["targetId"])
+            text(shortcut["targetMimeType"])
+            text(shortcut["targetResourceKey"], nullable=True)
 
     def remote_file(value):
         fields(value, ("entry", "revision", "can_edit", "can_add_children"))
@@ -153,7 +163,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes"))
+               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -169,6 +179,16 @@ def public_snapshot(raw):
         for folder, scope in scopes.items():
             text(folder)
             text(scope)
+        for target in sequence(account.get("shortcut_targets", [])):
+            entry(target)
+        for identifier in sequence(account.get("pinned_shortcuts", [])):
+            text(identifier)
+        shortcut_errors = account.get("shortcut_errors", {})
+        if not isinstance(shortcut_errors, dict):
+            raise ValueError("invalid shortcut errors")
+        for identifier, reason in shortcut_errors.items():
+            text(identifier)
+            text(reason)
         text(account.get("shared_drive_error"), nullable=True)
         if account.get("shared_drive_check") is not None:
             natural(account["shared_drive_check"])

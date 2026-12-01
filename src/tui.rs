@@ -33,7 +33,7 @@ struct Review {
     editing: Option<Field>,
     submitting: bool,
 }
-struct Reply { activation: Option<String>, conflict: bool, result: Result<Snapshot> }
+struct Reply { activation: Option<String>, conflict: bool, shortcut: Option<(String, String)>, result: Result<Snapshot> }
 
 struct ConflictConfirmation {
     account_id: String,
@@ -428,13 +428,22 @@ impl View {
                     self.selected = (self.selected + 1).min(count.saturating_sub(1));
                 }
             }
+            KeyCode::Char('p') => {
+                if let Some(account) = self.account() {
+                    if let Some(entry) = self.folder().and_then(|(id, _)| account.listings.iter().find(|listing| listing.folder_id == id)).and_then(|listing| listing.entries.get(self.selected)).filter(|entry| entry.is_shortcut()) {
+                        self.send(sender, Command::PinShortcut { account_id: account.identity.id.clone(), entry_id: entry.id.clone(), pinned: !account.pinned_shortcuts.contains(&entry.id) });
+                    }
+                }
+            }
             KeyCode::Enter => {
                 if let Some(account) = self.account().filter(|account| account.activated) {
                     let entry = self.folder().and_then(|(id, _)| account.listings.iter().find(|listing| listing.folder_id == id))
                         .and_then(|listing| listing.entries.get(self.selected));
                     if let Some(entry) = entry {
                         let account_id = account.identity.id.clone();
-                        if entry.is_folder() {
+                        if entry.is_shortcut() {
+                            self.send(sender, Command::ResolveShortcut { account_id, entry_id: entry.id.clone() });
+                        } else if entry.is_folder() {
                             // Held names still remain navigable in the metadata browser.
                             let root = account.identity.root_id.clone();
                             let entry = (entry.id.clone(), entry.name.clone());
@@ -518,6 +527,11 @@ fn content_status(account: &Account, entry: &crate::Entry) -> String {
     }
     if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == entry.id || upload.remote_id.as_deref() == Some(entry.id.as_str())) {
         return upload_status(upload);
+    }
+    if entry.is_shortcut() {
+        let target = entry.shortcut.as_ref().map_or("missing target metadata", |details| details.target_id.as_str());
+        let status = account.shortcut_errors.get(&entry.id).map(String::as_str).unwrap_or(if account.pinned_shortcuts.contains(&entry.id) { "offline requested" } else { "Enter follows; p pins target" });
+        return format!("Drive shortcut -> {target} | account: {} | {status}", account.identity.email);
     }
     if entry.is_folder() { return "folder".into(); }
     if let Some((_, _, kind)) = entry.native_kind() { return format!("{kind} | browser: {} | original: {} | mounted: {} | browser only; no offline editing or file pin/download", entry.native_url().unwrap_or_default(), entry.name, entry.mount_name()); }
@@ -776,6 +790,12 @@ fn deletion_conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<
         wrap(&mut details, &format!("DRIVE | name: {} | ID: {} | current parents: {} | version: {} | bytes: {} | modified: {} | validator: {} | trashed: {}",
             remote.entry.name, remote.entry.id, remote.entry.parents.join(", "), remote.entry.version.as_deref().unwrap_or("unknown"),
             remote.entry.size.as_deref().unwrap_or("unknown"), remote.entry.modified_time.as_deref().unwrap_or("unknown"), remote.revision, review.remote.trashed), width);
+        if remote.entry.is_shortcut() {
+            let local_target = review.local.shortcut.as_ref().map(|shortcut| shortcut.target_id.as_str()).unwrap_or("unavailable");
+            let drive_target = remote.entry.shortcut.as_ref().map(|shortcut| shortcut.target_id.as_str()).unwrap_or("unavailable");
+            wrap(&mut details, &format!("SHORTCUT TARGETS | local intent: {local_target} | reviewed Drive target: {drive_target} | account: {}", account.identity.email), width);
+            wrap(&mut details, "Both choices affect only the shortcut identity. Target files and folders are never deleted or rewritten.", width);
+        }
         if let Some(restored) = &review.restored {
             wrap(&mut details, &format!("INTERRUPTED RESTORATION | name: {} | ID: {} | parents: {} | version: {} | validator: {}", restored.entry.name, restored.entry.id, restored.entry.parents.join(", "), restored.entry.version.as_deref().unwrap_or("unknown"), restored.revision), width);
             wrap(&mut details, "Keep edited reapplies the reviewed LOCAL survivor to this restored identity conditionally, replacing its reviewed contents; newer restored edits reject this confirmation.", width);
@@ -804,7 +824,7 @@ fn deletion_conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<
         view.conflict_visible = width > 0 && lines.len() <= height && lines.iter().all(|line| UnicodeWidthStr::width(line.as_str()) <= width);
         if !view.conflict_visible {
             lines.truncate(height.saturating_sub(1));
-            lines.push("Enlarge terminal to read complete deletion confirmation; approval disabled.".into());
+            lines.push("Enlarge terminal; approval disabled.".into());
         }
     } else {
         let available = height.saturating_sub(lines.len() + 1);
@@ -1045,7 +1065,7 @@ fn draw(view: &mut View) -> Result<()> {
                     let start = selected.saturating_sub(visible.saturating_sub(1));
                     for (index, entry) in listing.entries.iter().enumerate().skip(start).take(visible) {
                         let hold = entry_hold(account, folder, listing, entry).map(|reason| format!(" | Held from mount: {reason}")).unwrap_or_default();
-                        lines.push(format!("{} {} {} | {}{hold}", if index == selected { ">" } else { " " }, if entry.is_folder() { "[folder]" } else { "[file]" }, entry.name, content_status(account, entry)));
+                        lines.push(format!("{} {} {} | {}{hold}", if index == selected { ">" } else { " " }, if entry.is_shortcut() { "[shortcut]" } else if entry.is_folder() { "[folder]" } else { "[file]" }, entry.name, content_status(account, entry)));
                     }
                     if listing.entries.len() > visible { lines.push(format!("Scroll with Up/Down ({}/{})", selected + 1, listing.entries.len())); }
                 }
@@ -1094,8 +1114,9 @@ pub async fn run(client: Client) -> Result<()> {
             };
             let activation = match &command { Command::Activate { account_id, .. } => Some(account_id.clone()), _ => None };
             let conflict = matches!(command, Command::ResolveConflict { .. } | Command::ResolveDeletionConflict { .. });
+            let shortcut = match &command { Command::ResolveShortcut { account_id, entry_id } => Some((account_id.clone(), entry_id.clone())), _ => None };
             let result = client.request(command).await;
-            if replies.send(Reply { activation, conflict, result }).await.is_err() { break; }
+            if replies.send(Reply { activation, conflict, shortcut, result }).await.is_err() { break; }
         }
     });
     let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
@@ -1112,6 +1133,22 @@ pub async fn run(client: Client) -> Result<()> {
                         let selected_id = view.account().map(|account| account.identity.id.clone());
                         let selected_account = selected_id.as_ref().and_then(|id| snapshot.accounts.iter().position(|account| &account.identity.id == id));
                         view.snapshot = snapshot;
+                        if let Some((account_id, source)) = &reply.shortcut {
+                            if let Some(account) = view.snapshot.accounts.iter().find(|account| &account.identity.id == account_id) {
+                                let mut id = source.as_str();
+                                let mut visited = HashSet::new();
+                                while visited.insert(id) {
+                                    let entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == id);
+                                    let Some(entry) = entry else { break; };
+                                    if let Some(details) = &entry.shortcut { id = &details.target_id; continue; }
+                                    if entry.is_folder() {
+                                        view.folders.entry(account_id.clone()).or_insert_with(|| vec![(account.identity.root_id.clone(), "My Drive".into())]).push((entry.id.clone(), entry.name.clone()));
+                                        view.selected = 0;
+                                    } else { view.send(&commands, Command::Open { account_id: account_id.clone(), entry_id: source.clone() }); }
+                                    break;
+                                }
+                            }
+                        }
                         let index = selected_account.unwrap_or(0);
                         view.select_account(index);
                         view.conflict_selected = view.conflict_selected.min(view.account().map_or(0, |account| account.conflicts.len().saturating_sub(1)));

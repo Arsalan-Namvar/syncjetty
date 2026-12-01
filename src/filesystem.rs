@@ -58,12 +58,13 @@ pub(crate) struct StreamedFs {
 }
 impl StreamedFs {
     pub(crate) fn new(engine: EngineRef, runtime: tokio::runtime::Handle, account: String, root: String, namespace: Arc<Mutex<Namespace>>) -> Self {
-        let entry = Entry { id: root.clone(), name: String::new(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![], modified_time: None, size: None, version: None, content_revision: None, access: None };
+        let entry = Entry { shortcut: None, id: root.clone(), name: String::new(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![], modified_time: None, size: None, version: None, content_revision: None, access: None };
         Self { engine, runtime, account, nodes: HashMap::from([(1, Node { entry, parent: 1 })]), identities: HashMap::from([(root, 1)]), namespace, handles: Arc::new(Mutex::new(HashMap::new())), next_handle: 1, links: HashMap::new(), link_handles: HashMap::new() }
     }
     fn children(&mut self, ino: u64) -> Result<Vec<(u64, Entry)>, i32> {
         let parent = self.entry(ino)?;
         if !parent.is_folder() { return Err(libc::ENOTDIR); }
+        if parent.id == "syncjetty:shortcut-targets" { return Ok(Vec::new()); }
         let engine = self.engine.upgrade().ok_or(libc::EIO)?;
         let namespace = self.namespace.clone();
         loop {
@@ -104,7 +105,7 @@ impl StreamedFs {
             else { opened.ok_or(libc::EBADF)?.file.metadata().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?.len() }
         } else if let Some(bytes) = self.links.get(&ino) { bytes.len() as u64 } else if entry.mime_type.starts_with("application/vnd.google-apps.") { 0 } else { entry.size.as_ref().and_then(|s| s.parse().ok()).ok_or(libc::EOPNOTSUPP)? };
         Ok(FileAttr { ino, size, blocks: size.div_ceil(512), atime: UNIX_EPOCH, mtime: UNIX_EPOCH, ctime: UNIX_EPOCH, crtime: UNIX_EPOCH,
-            kind: if entry.is_folder() { FileType::Directory } else { FileType::RegularFile }, perm: if entry.is_folder() { if entry.id == crate::SHARED_FOLDER_ID || entry.access.as_ref().is_some_and(|access| !access.can_add_children) { 0o555 } else { 0o755 } } else if entry.native_kind().is_some() || entry.access.as_ref().is_some_and(|access| !access.can_edit) { 0o444 } else { 0o644 },
+            kind: if entry.is_shortcut() { FileType::Symlink } else if entry.is_folder() { FileType::Directory } else { FileType::RegularFile }, perm: if entry.is_shortcut() { 0o777 } else if entry.is_folder() { if entry.id == crate::SHARED_FOLDER_ID || entry.access.as_ref().is_some_and(|access| !access.can_add_children) { 0o555 } else { 0o755 } } else if entry.native_kind().is_some() || entry.access.as_ref().is_some_and(|access| !access.can_edit) { 0o444 } else { 0o644 },
             nlink: if entry.is_folder() { 2 } else { 1 }, uid: unsafe { libc::geteuid() }, gid: unsafe { libc::getegid() }, rdev: 0, blksize: 4096, flags: 0 })
     }
     fn add(&mut self, parent: u64, entry: Entry) -> u64 {
@@ -138,7 +139,35 @@ impl StreamedFs {
     }
 }
 impl Filesystem for StreamedFs {
+    fn readlink(&mut self, _: &Request<'_>, ino: u64, reply: ReplyData) {
+        use std::os::unix::ffi::OsStrExt;
+        let result = self.entry(ino).and_then(|entry| {
+            if !entry.is_shortcut() { return Err(libc::EINVAL); }
+            let engine = self.engine.upgrade().ok_or(libc::EIO)?;
+            self.runtime.block_on(engine.shortcut_link(&self.account, &entry.id)).map_err(|error| crate::engine::filesystem_error(error))
+        });
+        match result { Ok(path) => reply.data(path.as_os_str().as_bytes()), Err(error) => reply.error(error) }
+    }
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let special = (|| {
+            let entry = self.entry(parent)?;
+            let engine = self.engine.upgrade().ok_or(libc::EIO)?;
+            if parent == 1 && name == OsStr::new(".syncjetty-targets") {
+                let entry = self.runtime.block_on(engine.filesystem_entry(&self.account, "syncjetty:shortcut-targets"))?;
+                return Ok(Some(self.add(parent, entry)));
+            }
+            if entry.id == "syncjetty:shortcut-targets" {
+                let source = name.to_str().ok_or(libc::EINVAL)?;
+                let target = self.runtime.block_on(engine.shortcut_portal_target(&self.account, source)).map_err(crate::engine::filesystem_error)?;
+                return Ok(Some(self.add(parent, target)));
+            }
+            Ok(None)
+        })();
+        match special {
+            Ok(Some(ino)) => { match self.attr(ino, None) { Ok(attr) => reply.entry(&Duration::ZERO, &attr, 0), Err(error) => reply.error(error) }; return; },
+            Err(error) => { reply.error(error); return; },
+            Ok(None) => {},
+        }
         match self.children(parent).and_then(|entries| entries.into_iter().find(|(_, entry)| OsStr::new(entry.mount_name().as_ref()) == name).map(|(ino, _)| ino).ok_or(libc::ENOENT)).and_then(|ino| self.attr(ino, None)) {
             Ok(attr) => reply.entry(&Duration::ZERO, &attr, 0), Err(error) => reply.error(error),
         }
@@ -149,7 +178,7 @@ impl Filesystem for StreamedFs {
     fn readdir(&mut self, _: &Request<'_>, ino: u64, _: u64, offset: i64, mut reply: ReplyDirectory) {
         let entries = match self.children(ino) { Ok(entries) => entries, Err(error) => { reply.error(error); return; } };
         let mut rows = vec![(ino, FileType::Directory, ".".to_owned()), (self.nodes[&ino].parent, FileType::Directory, "..".to_owned())];
-        rows.extend(entries.into_iter().map(|(ino, entry)| (ino, if entry.is_folder() { FileType::Directory } else { FileType::RegularFile }, entry.mount_name().into_owned())));
+        rows.extend(entries.into_iter().map(|(ino, entry)| (ino, if entry.is_shortcut() { FileType::Symlink } else if entry.is_folder() { FileType::Directory } else { FileType::RegularFile }, entry.mount_name().into_owned())));
         for (index, (ino, kind, name)) in rows.into_iter().enumerate().skip(offset.max(0) as usize) {
             if reply.add(ino, (index + 1) as i64, kind, name) { break; }
         }
@@ -159,6 +188,7 @@ impl Filesystem for StreamedFs {
         let writable = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
         let entry = match self.entry(ino) { Ok(entry) => entry, Err(error) => { reply.error(error); return; } };
         if entry.is_folder() { reply.error(libc::EISDIR); return; }
+        if entry.is_shortcut() { reply.error(libc::ELOOP); return; }
         if entry.native_kind().is_some() {
             let Some(engine) = self.engine.upgrade() else { reply.error(libc::EIO); return; };
             let valid = self.runtime.block_on(engine.native_link_available(&self.account, &entry.id));

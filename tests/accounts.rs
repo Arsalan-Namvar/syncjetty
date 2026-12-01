@@ -53,13 +53,11 @@ impl Cloud {
             let items = [("root", "Root", true), ("existing", "same.bin", false)].into_iter().map(|(entry_id, name, folder)| {
                 let content = if folder { vec![] } else { bytes(id, "original") };
                 let revision = format!("{id}:initial");
-                let entry = Entry {
-                    id: entry_id.into(), name: name.into(),
-                    mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
-                    parents: if folder { vec![] } else { vec!["root".into()] },
-                    modified_time: None, size: (!folder).then(|| content.len().to_string()),
-                    version: Some(revision.clone()), content_revision: (!folder).then(|| revision.clone()), access: None,
-                };
+                let entry = Entry { shortcut: None, id: entry_id.into(), name: name.into(),
+                mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
+                parents: if folder { vec![] } else { vec!["root".into()] },
+                modified_time: None, size: (!folder).then(|| content.len().to_string()),
+                version: Some(revision.clone()), content_revision: (!folder).then(|| revision.clone()), access: None, };
                 (entry_id.into(), Item { file: RemoteFile { entry, revision, can_edit: true, can_add_children: true }, bytes: content })
             }).collect();
             ((*id).into(), RemoteAccount { items, events: vec!["existing".into(); index], reserved: HashSet::new(), denied: false, serial: 0 })

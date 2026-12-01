@@ -81,7 +81,7 @@ impl Drive for DriveFixture {
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
         if entry_id == "delete-me" {
             if root.join("deleted-remotely").exists() { return Err(ProviderError::NotFound); }
-            return Ok(RemoteFile { entry: Entry { id: entry_id.into(), name: "delete-me.txt".into(), mime_type: "text/plain".into(), parents: vec!["folder".into()], size: Some("24".into()), modified_time: None, version: Some("delete-v1".into()), content_revision: None, access: None }, revision: "delete-v1".into(), can_edit: true, can_add_children: false });
+            return Ok(RemoteFile { entry: Entry { shortcut: None, id: entry_id.into(), name: "delete-me.txt".into(), mime_type: "text/plain".into(), parents: vec!["folder".into()], size: Some("24".into()), modified_time: None, version: Some("delete-v1".into()), content_revision: None, access: None }, revision: "delete-v1".into(), can_edit: true, can_add_children: false });
         }
         let deep_name = "long-breadcrumb-".repeat(40);
         let (name, parent, mime) = match entry_id {
@@ -92,7 +92,7 @@ impl Drive for DriveFixture {
             _ => return Err(ProviderError::NotFound),
         };
         let version = std::fs::read_to_string(root.join("remote-version")).unwrap_or_else(|_| "fixture-v1".into());
-        Ok(RemoteFile { entry: Entry { id: entry_id.into(), name: name.into(), mime_type: mime.into(),
+        Ok(RemoteFile { entry: Entry { shortcut: None, id: entry_id.into(), name: name.into(), mime_type: mime.into(),
             parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
             size: (entry_id == "nested").then(|| std::fs::metadata(root.join("remote-bytes")).map_or(28, |metadata| metadata.len()).to_string()),
             modified_time: None, version: Some(version.clone()), content_revision: None, access: None }, revision: version, can_edit: true, can_add_children: true })
@@ -136,23 +136,23 @@ impl Drive for DriveFixture {
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }
             else if page.is_some() { ("second", "second-page.txt", "text/plain", None) }
             else { ("folder", "Documents", "application/vnd.google-apps.folder", Some("page-2".into())) };
-        let mut entries = vec![Entry { id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: match id { "nested" => Some("28".into()), "second" => Some("17".into()), _ => None }, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None }];
+        let mut entries = vec![Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: mime.into(), parents: vec![folder.into()], size: match id { "nested" => Some("28".into()), "second" => Some("17".into()), _ => None }, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None }];
         if id == "nested" {
             entries[0] = self.inspect(credentials, id).await?.entry;
         }
         if folder == "folder" {
-            entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
+            entries.push(Entry { shortcut: None, id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
             let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
             if root.join("recovery-fixture").exists() && !root.join("deleted-remotely").exists() { entries.push(self.inspect(credentials, "delete-me").await?.entry); }
         } else if folder == "deep" {
-            entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
+            entries.push(Entry { shortcut: None, id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
         }
         Ok(Page { entries, next_page: next, incomplete: false })
     }
 }
 
 fn shared_entry(id: &str, name: &str, parent: &str, writable: bool, shared_with_me: bool) -> Entry {
-    Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
+    Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
         parents: vec![parent.into()], size: None, modified_time: None, version: Some("shared-v1".into()), content_revision: None,
         access: Some(EntryAccess { shared_with_me, owners: vec!["owner@example.test".into()], can_edit: writable, can_add_children: writable }) }
 }
@@ -181,7 +181,7 @@ struct SharedDriveFixture;
 impl SharedDriveFixture {
     fn root() -> std::path::PathBuf { std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap().into() }
     fn entry(id: &str, name: &str, parent: &str) -> Entry {
-        Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
+        Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(),
             parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, size: None,
             modified_time: None, version: Some("v1".into()), content_revision: None, access: None }
     }
@@ -535,7 +535,7 @@ struct AccountsDrive;
 impl AccountsDrive {
     fn root() -> std::path::PathBuf { std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap().into() }
     fn entry(id: &str) -> Entry {
-        Entry { id: id.into(), name: match id { "same-root" => "My Drive", "same-folder" => "Same folder", _ => "same.txt" }.into(),
+        Entry { shortcut: None, id: id.into(), name: match id { "same-root" => "My Drive", "same-folder" => "Same folder", _ => "same.txt" }.into(),
             mime_type: if id == "same-file" { "text/plain" } else { "application/vnd.google-apps.folder" }.into(),
             parents: match id { "same-root" => vec![], "same-folder" => vec!["same-root".into()], _ => vec!["same-folder".into()] },
             size: Some("16".into()), modified_time: None, version: Some("same-version".into()), content_revision: None, access: None }

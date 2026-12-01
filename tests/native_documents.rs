@@ -11,7 +11,7 @@ impl CredentialStore for Vault {
 }
 #[derive(Default)]
 struct Provider { denied: std::sync::atomic::AtomicBool, renamed: std::sync::atomic::AtomicBool, authorizations: std::sync::atomic::AtomicUsize }
-fn entry(id:&str,name:&str,mime:&str)->Entry {Entry{id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],modified_time:None,size:None,version:Some("1".into()),content_revision:None,access:None}}
+fn entry(id:&str,name:&str,mime:&str)->Entry {Entry { shortcut: None, id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],modified_time:None,size:None,version:Some("1".into()),content_revision:None,access:None }}
 #[async_trait]
 impl Drive for Provider {
  async fn verify_scope(&self,_:&Credentials,folder:&str)->Result<(),ProviderError>{if folder=="root"{Ok(())}else{Err(ProviderError::NotFound)}}

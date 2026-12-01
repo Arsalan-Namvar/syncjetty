@@ -47,14 +47,12 @@ struct Cloud {
     download_release: tokio::sync::Notify,
 }
 fn entry(id: &str, name: &str, parent: &str, folder: bool) -> Entry {
-    Entry {
-        id: id.into(), name: name.into(),
-        mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
-        parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
-        modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()), version: Some("1".into()),
-        content_revision: None,
-        access: None,
-    }
+    Entry { shortcut: None, id: id.into(), name: name.into(),
+    mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
+    parents: if parent.is_empty() { vec![] } else { vec![parent.into()] },
+    modified_time: None, size: (!folder).then(|| ORIGINAL.len().to_string()), version: Some("1".into()),
+    content_revision: None,
+    access: None, }
 }
 impl Cloud {
     fn new() -> Self {

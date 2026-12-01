@@ -39,7 +39,7 @@ impl Drive for Google {
     }
     async fn list(&self, value: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         assert_eq!(folder, format!("root-{}", value.access_token));
-        Ok(Page { entries: vec![Entry { id: format!("file-{}", value.access_token), name: "same-name.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("7".into()), version: None, content_revision: None, access: None }], next_page: None, incomplete: false })
+        Ok(Page { entries: vec![Entry { shortcut: None, id: format!("file-{}", value.access_token), name: "same-name.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], modified_time: None, size: Some("7".into()), version: None, content_revision: None, access: None }], next_page: None, incomplete: false })
     }
 }
 

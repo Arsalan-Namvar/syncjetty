@@ -36,6 +36,7 @@ impl Engine {
             engine.poll_discovery(&account).await;
             engine.sync_namespace(&account).await;
             engine.sync_uploads(&account).await;
+            engine.sync_shortcut_pins(&account).await;
             *cycle = Some(tokio::time::Instant::now());
         });
     }
@@ -60,11 +61,12 @@ impl Engine {
         let state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account).ok_or(libc::ENOENT)?;
         if entry == SHARED_DRIVES_ROOT { return Ok(shared_drives::folder_entry(entry, &shared_drives::shared_drives_basename(account), &account.identity.root_id)); }
+        if entry == shortcuts::PORTAL_ID { return Ok(shortcuts::portal_entry(&account.identity.root_id)); }
         if namespace::hidden(account, entry) { return Err(libc::ENOENT); }
         if entry == SHARED_FOLDER_ID { return Ok(discovery::shared_section(&account.identity.root_id)); }
         if let Some(entry) = account.namespace_changes.iter().find(|change| change.entry_id == entry).and_then(|change| change.desired.clone()) { return Ok(entry); }
         account.uploads.iter().find(|u| u.entry_id == entry && !matches!(u.state, UploadState::Uploaded)).map(|u| u.entry.clone())
-            .or_else(|| account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry).cloned()).ok_or(libc::ENOENT)
+            .or_else(|| account.listings.iter().flat_map(|l| &l.entries).chain(&account.shortcut_targets).find(|e| e.id == entry).cloned()).ok_or(libc::ENOENT)
     }
 
     pub(super) async fn write_permission(&self, account_id: &str, entry_id: &str, folder: bool) -> Result<Option<RemoteFile>, i32> {
@@ -74,7 +76,7 @@ impl Engine {
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
             if entry_id == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
             if shared_drives::containing_drive(account, entry_id).is_some_and(|drive| !drive.available) { return Err(libc::EACCES); }
-            if account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id)
+            if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id)
                 .and_then(|entry| entry.access.as_ref()).is_some_and(|access| if folder { !access.can_add_children } else { !access.can_edit }) { return Err(libc::EACCES); }
             let upload = account.uploads.iter().find(|u| u.entry_id == entry_id);
             if upload.is_some_and(|u| u.write_denied) { return Err(libc::EACCES); }
@@ -85,7 +87,7 @@ impl Engine {
                 if account.conflicts.iter().any(|c| c.entry_id == entry_id) { return Err(libc::EBUSY); }
                 return Ok(upload.baseline.clone());
             }
-            let known = account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry_id);
+            let known = account.listings.iter().flat_map(|l| &l.entries).chain(&account.shortcut_targets).find(|e| e.id == entry_id);
             let version = known.and_then(|e| e.version.clone());
             if let Some(baseline) = upload.and_then(|u| u.baseline.as_ref()) {
                 let unchanged = known.is_some_and(|entry| {
@@ -127,6 +129,7 @@ impl Engine {
 
     pub(crate) async fn filesystem_create(&self, account_id: &str, parent: &str, name: &str, folder: bool) -> Result<Entry, i32> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
+        if parent == shortcuts::PORTAL_ID || name == shortcuts::PORTAL_NAME { return Err(libc::EOPNOTSUPP); }
         if parent == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
         {
             let state = self.0.state.lock().await;
@@ -145,7 +148,7 @@ impl Engine {
         use rand::RngCore;
         rand::rngs::OsRng.try_fill_bytes(&mut random).map_err(|_| libc::EIO)?;
         let id = format!("local-{:x}", Sha256::digest(random));
-        let entry = Entry { id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None, content_revision: None, access: None };
+        let entry = Entry { shortcut: None, id: id.clone(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![parent.into()], modified_time: None, size: (!folder).then(|| "0".into()), version: None, content_revision: None, access: None };
         let path = self.working_path(account_id, &id);
         let file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
         file.sync_all().map_err(io_errno)?;
@@ -197,7 +200,7 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
         if namespace::hidden(account, entry) { return Err(libc::ENOENT); }
-        if account.listings.iter().flat_map(|listing| &listing.entries).find(|known| known.id == entry)
+        if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|known| known.id == entry)
             .and_then(|known| known.access.as_ref()).is_some_and(|access| !access.can_edit) { return Err(libc::EACCES); }
         if account.conflicts.iter().any(|c| c.entry_id == entry) { return Err(libc::EBUSY); }
         if shared_drives::containing_drive(account, entry).is_some_and(|drive| !drive.available) { return Err(libc::EACCES); }
@@ -220,7 +223,7 @@ impl Engine {
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
         let upload = account.uploads.iter_mut().find(|u| u.entry_id == entry).unwrap();
         upload.entry.size = Some(size.clone());
-        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry) { known.size = Some(size.clone()); }
+        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).chain(&mut account.shortcut_targets).filter(|e| e.id == entry) { known.size = Some(size.clone()); }
         state.persist().map_err(|_| libc::EIO)?;
         Ok(bytes.len() as u32)
     }
@@ -229,7 +232,7 @@ impl Engine {
         let state = self.0.state.lock().await;
         let account_state = state.snapshot.accounts.iter().find(|a| a.identity.id == account).context("Unknown account")?;
         let Some(upload) = account_state.uploads.iter().find(|u| u.entry_id == entry) else { return Ok(None); };
-        let known = account_state.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry);
+        let known = account_state.listings.iter().flat_map(|l| &l.entries).chain(&account_state.shortcut_targets).find(|e| e.id == entry);
         if matches!(upload.state, UploadState::Uploaded) && known.is_some_and(|e| upload.baseline.as_ref().is_some_and(|b| !discovery::same_content(&b.entry, e))) { return Ok(None); }
         Ok(Some(fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(self.working_path(account, entry))?))
     }
@@ -431,7 +434,7 @@ impl Engine {
         pending.entry.version = remote.entry.version.clone();
         pending.entry.mime_type = remote.entry.mime_type.clone();
         pending.entry.content_revision = remote.entry.content_revision.clone();
-        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).filter(|e| e.id == entry_id) {
+        for known in account.listings.iter_mut().flat_map(|l| &mut l.entries).chain(&mut account.shortcut_targets).filter(|e| e.id == entry_id) {
             known.version = remote.entry.version.clone();
             known.mime_type = remote.entry.mime_type.clone();
             known.content_revision = remote.entry.content_revision.clone();

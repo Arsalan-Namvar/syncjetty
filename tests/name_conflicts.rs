@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]struct Vault(Mutex<HashMap<String,Credentials>>);
 impl CredentialStore for Vault {fn load(&self,id:&str)->anyhow::Result<Credentials>{Ok(self.0.lock().unwrap()[id].clone())}fn save(&self,id:&str,c:&Credentials)->anyhow::Result<()>{self.0.lock().unwrap().insert(id.into(),c.clone());Ok(())}}
 struct Provider(Mutex<Vec<Entry>>);
-fn entry(id:&str,name:&str,mime:&str)->Entry{Entry{id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],size:Some("7".into()),version:Some("1".into()),modified_time:None,content_revision:None,access:None}}
+fn entry(id:&str,name:&str,mime:&str)->Entry{Entry { shortcut: None, id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],size:Some("7".into()),version:Some("1".into()),modified_time:None,content_revision:None,access:None }}
 #[async_trait]impl Drive for Provider{
 async fn verify_scope(&self,_:&Credentials,folder:&str)->Result<(),ProviderError>{if folder=="root" || self.0.lock().unwrap().iter().any(|entry|entry.id==folder && entry.is_folder()){Ok(())}else{Err(ProviderError::NotFound)}}
 async fn authorize(&self,_:CancellationToken)->Result<(Identity,Credentials),ProviderError>{let mut entries=self.0.lock().unwrap();let generation=entries[0].modified_time.as_deref().unwrap_or("0").parse::<u64>().unwrap()+1;entries[0].modified_time=Some(generation.to_string());Ok((Identity{id:"account".into(),email:"names@example.test".into(),name:"Names".into(),root_id:"root".into()},Credentials{access_token:"account".into(),refresh_token:generation.to_string()}))}

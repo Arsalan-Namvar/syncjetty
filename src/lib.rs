@@ -56,6 +56,14 @@ pub struct EntryAccess {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutDetails {
+    pub target_id: String,
+    pub target_mime_type: String,
+    pub target_resource_key: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -70,10 +78,15 @@ pub struct Entry {
     pub content_revision: Option<String>,
     #[serde(default)]
     pub access: Option<EntryAccess>,
+    #[serde(default)]
+    pub shortcut: Option<ShortcutDetails>,
 }
 impl Entry {
     pub fn is_folder(&self) -> bool {
         self.mime_type == "application/vnd.google-apps.folder"
+    }
+    pub fn is_shortcut(&self) -> bool {
+        self.mime_type == "application/vnd.google-apps.shortcut"
     }
     pub fn is_shared_root(&self) -> bool {
         self.is_folder() && self.access.as_ref().is_some_and(|access| access.shared_with_me)
@@ -400,12 +413,18 @@ pub struct Account {
     pub change_scopes: HashMap<String, String>,
     #[serde(default)]
     pub namespace_changes: Vec<PendingNamespace>,
+    #[serde(default)]
+    pub shortcut_targets: Vec<Entry>,
+    #[serde(default)]
+    pub shortcut_errors: HashMap<String, String>,
+    #[serde(default)]
+    pub pinned_shortcuts: Vec<String>,
 }
 
 impl Account {
     pub(crate) fn entry_hold(&self, listing: &Listing, entry: &Entry) -> Option<String> {
-        if listing.folder_id == self.identity.root_id && entry.mount_name() == "Shared with you" {
-            Some("Reserved streamed shared-section name; remote rename needed".into())
+        if listing.folder_id == self.identity.root_id && matches!(entry.mount_name().as_ref(), "Shared with you" | ".syncjetty-targets") {
+            Some("Reserved streamed section name; remote rename needed".into())
         } else { listing.hold_reason(entry) }
     }
 }
@@ -439,6 +458,8 @@ pub enum Command {
     ResolveNamespace { account_id: String, entry_id: String, remote: RemoteFile, keep_local: bool },
     SetOffline { account_id: String, offline: bool },
     OpenNativePath { path: PathBuf },
+    ResolveShortcut { account_id: String, entry_id: String },
+    PinShortcut { account_id: String, entry_id: String, pinned: bool },
     Snapshot,
 }
 
@@ -516,6 +537,10 @@ pub trait Drive: Send + Sync {
     /// Revalidate access and current type by remote identity; never export document contents.
     async fn native_document(&self, _credentials: &Credentials, _id: &str) -> Result<Entry, ProviderError> {
         Err(ProviderError::Configuration("Native-document access validation is unavailable for this provider".into()))
+    }
+    /// Resolve one shortcut hop using only this account's credentials.
+    async fn shortcut_target(&self, _credentials: &Credentials, _shortcut: &Entry) -> Result<Entry, ProviderError> {
+        Err(ProviderError::Configuration("Shortcut target resolution is unavailable for this provider".into()))
     }
     /// Writes verified, complete contents to a new private partial path. On error,
     async fn download(&self, _credentials: &Credentials, _entry: &Entry, _destination: &std::path::Path) -> Result<(), ProviderError> {

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn folder_entry(id: &str, name: &str, parent: &str) -> Entry {
-    Entry { id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![parent.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
+    Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![parent.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
 }
 
 pub(super) fn shared_drives_basename(account: &Account) -> String {
@@ -52,7 +52,7 @@ pub(super) fn containing_drive<'a>(account: &'a Account, id: &str) -> Option<&'a
         if !visited.insert(id) { continue; }
         if let Some(drive) = account.shared_drives.iter().find(|drive| drive.id == id) { return Some(drive); }
         if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == id) { pending.push(&upload.parent_id); }
-        if let Some(entry) = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == id) {
+        if let Some(entry) = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == id) {
             pending.extend(entry.parents.iter().map(String::as_str));
         }
     }

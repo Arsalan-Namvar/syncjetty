@@ -160,10 +160,11 @@ impl Engine {
         let (entry, remote_entry, cached) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
-            let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("File not discovered in this account")?;
-            let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap().clone();
-            anyhow::ensure!(!entry.is_folder() && !entry.mime_type.starts_with("application/vnd.google-apps."), "Native documents and shortcuts are unsupported in this read-only slice");
-            if let Some(reason) = account.entry_hold(listing, &entry) { bail!("{reason}"); }
+            let entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).context("File not discovered in this account")?.clone();
+            anyhow::ensure!(!entry.is_folder() && !entry.mime_type.starts_with("application/vnd.google-apps."), "Only ordinary file targets have downloadable contents");
+            if let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|entry| entry.id == entry_id)) {
+                if let Some(reason) = account.entry_hold(listing, &entry) { bail!("{reason}"); }
+            }
             anyhow::ensure!(entry.version.is_some(), "Refresh metadata before downloading versioned content");
             let cached = account.downloads.iter().any(|d| d.entry_id == entry_id && d.version == entry.version && matches!(d.state, ContentState::Cached { .. }));
             let mut remote_entry = entry.clone();
@@ -208,7 +209,7 @@ impl Engine {
             fs::File::open(&self.0.cache)?.sync_all()?;
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Account unavailable")?;
-            anyhow::ensure!(account.listings.iter().flat_map(|l| &l.entries).any(|known| known == &entry), "Metadata changed during download; retry");
+            anyhow::ensure!(account.listings.iter().flat_map(|l| &l.entries).chain(&account.shortcut_targets).any(|known| known == &entry), "Metadata changed during download; retry");
             // unlink cannot identify which reader copied a file outside the mount.
             // A later reader must not authorize deletion of an earlier copy's counterpart.
             let completed_entry = account.downloads.iter().find(|download| download.entry_id == entry_id).and_then(|download| download.completed_entry.clone()).unwrap_or_else(|| entry.clone());
@@ -225,7 +226,7 @@ impl Engine {
                     && remote.entry.content_revision == remote_entry.content_revision {
                     let mut state = self.0.state.lock().await;
                     if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
-                        if account.listings.iter().flat_map(|listing| &listing.entries).any(|known| known == &entry)
+                        if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|known| known == &entry)
                             && remote_entry_id(account, entry_id) == Some(remote_entry.id.as_str())
                             && entry.parents.iter().zip(&remote_entry.parents).all(|(local, remote)| remote_entry_id(account, local) == Some(remote.as_str())) {
                             account.remote_files.retain(|known| known.entry.id != remote_entry.id);
@@ -249,12 +250,22 @@ impl Engine {
     }
     pub(super) fn open_default<'a>(&'a self, account_id: &'a str, entry_id: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+        let entry = self.filesystem_entry(account_id, entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
+        if entry.is_shortcut() {
+            let target = self.resolve_shortcut(account_id, entry_id).await?;
+            if target.native_kind().is_some() { return self.open_native_document(account_id, &target.id).await; }
+            if !target.is_folder() { self.filesystem_content(account_id, &target.id).await.map_err(std::io::Error::from_raw_os_error)?; }
+            let path = self.shortcut_link(account_id, entry_id).await?;
+            let status = tokio::process::Command::new("xdg-open").arg(path).status().await?;
+            anyhow::ensure!(status.success(), "Default application rejected the shortcut target");
+            return Ok(());
+        }
         let native = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
-            let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Entry not discovered")?;
-            let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
-            if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
+            if let Some(listing) = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)) {
+                if let Some(reason) = account.entry_hold(listing, &entry) { bail!("{reason}"); }
+            }
             entry.native_kind().is_some()
         };
         if native { return self.open_native_document(account_id, entry_id).await; }
@@ -264,28 +275,7 @@ impl Engine {
             shared_drives::containing_drive(account, entry_id).map(|_| account.identity.root_id.clone())
         };
         if let Some(root_id) = shared_root { self.filesystem_listing(account_id, &root_id).await?; }
-        let path = {
-            let state = self.0.state.lock().await;
-            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
-            let mut id = entry_id.to_owned();
-            let mut names = Vec::new();
-            let mut visited = std::collections::HashSet::new();
-            while id != account.identity.root_id {
-                if id == SHARED_FOLDER_ID { names.push("Shared with you".into()); break; }
-                anyhow::ensure!(visited.insert(id.clone()), "Remote parent cycle; cannot resolve path");
-                if id == SHARED_DRIVES_ROOT {
-                    names.push(shared_drives::shared_drives_basename(account));
-                    break;
-                }
-                let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == id)).context("Parent path not discovered; browse from My Drive first")?;
-                let entry = listing.entries.iter().find(|e| e.id == id).unwrap();
-                if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
-                names.push(entry.mount_name().into_owned()); id = listing.folder_id.clone();
-            }
-            let mut path = account.mount_path.clone();
-            for name in names.into_iter().rev() { path.push(name); }
-            path
-        };
+        let path = self.mounted_entry_path(account_id, entry_id).await?;
         // Preflight through the same engine so errors are visible even when the desktop opener exits early.
         self.filesystem_content(account_id, entry_id).await.map_err(|_| anyhow::anyhow!("Download failed; see per-file status"))?;
         let mut child = tokio::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install/configure xdg-utils and a default application")?;
@@ -299,17 +289,14 @@ impl Engine {
     pub(crate) async fn native_link_available(&self, account_id: &str, entry_id: &str) -> bool {
         let state = self.0.state.lock().await;
         state.snapshot.accounts.iter().filter(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted))
-            .any(|account| account.listings.iter().any(|listing| listing.entries.iter().any(|entry| entry.id == entry_id && entry.native_kind().is_some() && account.entry_hold(listing, entry).is_none())))
+            .any(|account| account.listings.iter().any(|listing| listing.entries.iter().any(|entry| entry.id == entry_id && entry.native_kind().is_some() && account.entry_hold(listing, entry).is_none())) || account.shortcut_targets.iter().any(|entry| entry.id == entry_id && entry.native_kind().is_some()))
     }
     async fn open_native_document(&self, account_id: &str, entry_id: &str) -> Result<()> {
         let expected = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted)).context("Mount this account before opening")?;
             anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before opening Google documents");
-            let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Document not discovered in this account")?;
-            let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
-            if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
-            entry.clone()
+            account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).context("Document not discovered in this account")?.clone()
         };
         let credentials = self.write_credentials(account_id).await?;
         let current = self.provider_call(account_id, self.0.dependencies.drive.native_document(&credentials, entry_id)).await.context("Google document unavailable; browser links do not provide offline editing")?;
@@ -327,27 +314,33 @@ impl Engine {
     pub(super) fn open_native_path<'a>(&'a self, path: &'a Path) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
         anyhow::ensure!(path.is_absolute() && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))), "Browser link requires an absolute path without traversal");
-        let (account_id, root, relative) = {
+        let (account_id, root, mount_path, relative) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| matches!(a.mount, MountState::Mounted) && path.starts_with(&a.mount_path)).context("Path is not in an active Syncjetty mount")?;
-            (account.identity.id.clone(), account.identity.root_id.clone(), path.strip_prefix(&account.mount_path)?.to_path_buf())
+            (account.identity.id.clone(), account.identity.root_id.clone(), account.mount_path.clone(), path.strip_prefix(&account.mount_path)?.to_path_buf())
         };
-        let mut current_path = path.to_path_buf();
-        while current_path.parent().is_some() {
-            anyhow::ensure!(!fs::symlink_metadata(&current_path)?.file_type().is_symlink(), "Symbolic-link paths cannot open Google documents");
-            current_path.pop();
+        let mut ancestor = mount_path.to_path_buf();
+        while ancestor.parent().is_some() {
+            anyhow::ensure!(!fs::symlink_metadata(&ancestor)?.file_type().is_symlink(), "Symbolic-link paths outside the streamed drive cannot open Google documents");
+            ancestor.pop();
         }
-        let metadata = fs::symlink_metadata(path)?;
-        let mount_path = { self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Account unavailable")?.mount_path.clone() };
+        let metadata = fs::metadata(path)?;
         anyhow::ensure!(metadata.is_file() && metadata.dev() == fs::metadata(&mount_path)?.dev() && self.0.mounts.lock().unwrap().contains_key(&account_id), "Browser link is not an active mounted entry");
-        let mut id = root;
-        for component in relative.components() {
+        let mut id = root.clone();
+        let mut components = relative.components();
+        while let Some(component) = components.next() {
             let Component::Normal(name) = component else { bail!("Invalid browser-link path"); };
-            let entries = self.filesystem_listing(&account_id, &id).await?;
-            id = entries.iter().find(|e| std::ffi::OsStr::new(e.mount_name().as_ref()) == name).context("Browser-link path is stale or blocked; refresh metadata")?.id.clone();
-            let verified = fs::symlink_metadata(path)?;
-            anyhow::ensure!(verified.dev() == metadata.dev() && verified.ino() == metadata.ino(), "Mounted browser link changed while opening; retry");
+            if name == std::ffi::OsStr::new(shortcuts::PORTAL_NAME) && id == root {
+                let Some(Component::Normal(source)) = components.next() else { bail!("Missing shortcut identity"); };
+                id = self.resolve_shortcut(&account_id, source.to_str().context("Invalid shortcut identity")?).await?.id;
+            } else {
+                let entries = self.filesystem_listing(&account_id, &id).await?;
+                let entry = entries.iter().find(|entry| std::ffi::OsStr::new(entry.mount_name().as_ref()) == name).context("Browser-link path is stale or blocked; refresh metadata")?;
+                id = if entry.is_shortcut() { self.resolve_shortcut(&account_id, &entry.id).await?.id } else { entry.id.clone() };
+            }
         }
+        let verified = fs::metadata(path)?;
+        anyhow::ensure!(verified.dev() == metadata.dev() && verified.ino() == metadata.ino(), "Mounted browser link changed while opening; retry");
         self.open_native_document(&account_id, &id).await
         })
     }

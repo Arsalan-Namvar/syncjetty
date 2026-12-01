@@ -13,7 +13,7 @@ struct Cloud { items: Mutex<HashMap<String, (RemoteFile, Vec<u8>)>>, offline: At
 impl Cloud {
     fn new() -> Self {
         let items = [("root", "Root", "", true), ("file", "file.bin", "root", false), ("folder", "folder", "root", true), ("destination", "destination", "root", true)].into_iter().map(|(id, name, parent, folder)| {
-            let entry = Entry { id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| "7".into()), version: Some("1".into()), content_revision: (!folder).then(|| "original-content".into()), access: None };
+            let entry = Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| "7".into()), version: Some("1".into()), content_revision: (!folder).then(|| "original-content".into()), access: None };
             (id.into(), (RemoteFile { entry, revision: "\"etag-1\"".into(), can_edit: true, can_add_children: true }, if folder { vec![] } else { b"payload".to_vec() }))
         }).collect();
         Self { items: Mutex::new(items), offline: AtomicBool::new(false), deny: AtomicBool::new(false), changed: AtomicBool::new(false), fail_download: AtomicBool::new(false) }

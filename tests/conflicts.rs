@@ -65,16 +65,14 @@ struct Cloud {
 }
 const DELETED: usize = 5;
 fn entry(id: &str, name: &str, folder: bool) -> Entry {
-    Entry {
-        id: id.into(), name: name.into(),
-        mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
-        parents: if folder { vec![] } else { vec!["root".into()] },
-        modified_time: None,
-        size: (!folder).then(|| ORIGINAL.len().to_string()),
-        version: Some("initial".into()),
-        content_revision: (!folder).then(|| "initial-content".into()),
-        access: None,
-    }
+    Entry { shortcut: None, id: id.into(), name: name.into(),
+    mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
+    parents: if folder { vec![] } else { vec!["root".into()] },
+    modified_time: None,
+    size: (!folder).then(|| ORIGINAL.len().to_string()),
+    version: Some("initial".into()),
+    content_revision: (!folder).then(|| "initial-content".into()),
+    access: None, }
 }
 impl Cloud {
     fn new(storage: Option<PathBuf>, crash_marker: Option<PathBuf>) -> Arc<Self> {

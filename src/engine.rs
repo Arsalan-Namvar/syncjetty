@@ -13,6 +13,8 @@ mod discovery;
 mod shared_drives;
 #[path = "conflicts.rs"]
 mod conflicts;
+#[path = "namespace.rs"]
+mod namespace;
 use discovery::{apply_observations, reconcile_observed_entry};
 
 #[derive(Clone)]
@@ -185,6 +187,22 @@ impl Engine {
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::Snapshot => {},
+            Command::RenameLocal { account_id, entry_id, parent_id, name, replace } => {
+                drop(state);
+                self.filesystem_rename(&account_id, &entry_id, &parent_id, &name, replace).await.map_err(std::io::Error::from_raw_os_error)?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::DeleteLocal { account_id, entry_id } => {
+                drop(state);
+                self.filesystem_delete(&account_id, &entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::ResolveNamespace { account_id, entry_id, remote, keep_local } => {
+                drop(state);
+                let engine = self.clone();
+                tokio::spawn(async move { engine.resolve_namespace(&account_id, &entry_id, remote, keep_local).await }).await??;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::ReviewConflict { account_id, entry_id } => {
                 drop(state); self.conflict_owned(account_id, entry_id, None).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
@@ -509,7 +527,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new() });
             }
             Ok(())
         })();
@@ -636,6 +654,9 @@ impl Engine {
             let mut state = self.0.state.lock().await;
             let mut incoming = page.entries;
             reconcile_upload_inventory(&mut state.snapshot, account_id, &mut incoming);
+            if let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id) {
+                incoming.retain(|entry| !namespace::hidden(account, &entry.id) && (folder_id == SHARED_FOLDER_ID || entry.parents.iter().any(|parent| parent == folder_id)));
+            }
             for entry in &incoming {
                 let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
                 let id = mount_entry_id(account, &entry.id).to_owned();
@@ -878,6 +899,7 @@ mod request_policy_tests {
                 mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false,
                 listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
                 remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
+                namespace_changes: vec![],
                 shared_drives: vec![], shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(),
             });
             state.persist().unwrap();

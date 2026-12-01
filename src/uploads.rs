@@ -18,6 +18,7 @@ impl Engine {
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
                 for id in ids {
                     engine.poll_discovery(&id).await;
+                    engine.sync_namespace(&id).await;
                     engine.sync_uploads(&id).await;
                 }
             }
@@ -28,6 +29,7 @@ impl Engine {
         let engine = self.clone();
         tokio::spawn(async move {
             engine.poll_discovery(&account).await;
+            engine.sync_namespace(&account).await;
             engine.sync_uploads(&account).await;
         });
     }
@@ -51,7 +53,9 @@ impl Engine {
         let state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account).ok_or(libc::ENOENT)?;
         if entry == SHARED_DRIVES_ROOT { return Ok(shared_drives::folder_entry(entry, &shared_drives::shared_drives_basename(account), &account.identity.root_id)); }
+        if namespace::hidden(account, entry) { return Err(libc::ENOENT); }
         if entry == SHARED_FOLDER_ID { return Ok(discovery::shared_section(&account.identity.root_id)); }
+        if let Some(entry) = account.namespace_changes.iter().find(|change| change.entry_id == entry).and_then(|change| change.desired.clone()) { return Ok(entry); }
         account.uploads.iter().find(|u| u.entry_id == entry && !matches!(u.state, UploadState::Uploaded)).map(|u| u.entry.clone())
             .or_else(|| account.listings.iter().flat_map(|l| &l.entries).find(|e| e.id == entry).cloned()).ok_or(libc::ENOENT)
     }
@@ -185,6 +189,7 @@ impl Engine {
         let _guard = lock.lock().await;
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
+        if namespace::hidden(account, entry) { return Err(libc::ENOENT); }
         if account.listings.iter().flat_map(|listing| &listing.entries).find(|known| known.id == entry)
             .and_then(|known| known.access.as_ref()).is_some_and(|access| !access.can_edit) { return Err(libc::EACCES); }
         if account.conflicts.iter().any(|c| c.entry_id == entry) { return Err(libc::EBUSY); }
@@ -227,7 +232,7 @@ impl Engine {
         let ids = {
             let state = self.0.state.lock().await;
             let Some(account) = state.snapshot.accounts.iter().find(|a| a.identity.id == account && !a.needs_reconnect && !a.work_offline) else { return; };
-            account.uploads.iter().filter(|u| !matches!(u.state, UploadState::Uploaded) && !account.conflicts.iter().any(|c| c.entry_id == u.entry_id) && !discovery::scope_held(account, &u.entry_id)).map(|u| u.entry_id.clone()).collect::<Vec<_>>()
+            account.uploads.iter().filter(|u| !matches!(u.state, UploadState::Uploaded) && !account.conflicts.iter().any(|c| c.entry_id == u.entry_id) && !account.namespace_changes.iter().any(|change| change.entry_id == u.entry_id) && !discovery::scope_held(account, &u.entry_id)).map(|u| u.entry_id.clone()).collect::<Vec<_>>()
         };
         for id in ids {
             if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
@@ -425,7 +430,7 @@ fn provider_errno(error: ProviderError) -> i32 {
     match error { ProviderError::PermissionDenied(_) => libc::EACCES, ProviderError::NotFound => libc::ENOENT, ProviderError::Conflict => libc::EBUSY, ProviderError::Unavailable => libc::ENETDOWN, _ => libc::EIO }
 }
 
-fn files_equal(left: &Path, right: &Path) -> Result<bool> {
+pub(super) fn files_equal(left: &Path, right: &Path) -> Result<bool> {
     use std::io::Read;
     let mut left = fs::File::open(left)?;
     let mut right = fs::File::open(right)?;

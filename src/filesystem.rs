@@ -125,6 +125,17 @@ impl StreamedFs {
         self.namespace.lock().unwrap().entries.insert((parent, entry.mount_name().into_owned()), (parent_id, entry.id.clone()));
         Ok(self.add(parent, entry))
     }
+    fn remove_entry(&mut self, parent: u64, name: &OsStr, folder: bool) -> Result<(), i32> {
+        let (_, entry) = self.children(parent)?.into_iter().find(|(_, entry)| OsStr::new(entry.mount_name().as_ref()) == name).ok_or(libc::ENOENT)?;
+        if entry.is_folder() != folder { return Err(if folder { libc::ENOTDIR } else { libc::EISDIR }); }
+        let engine = self.engine.upgrade().ok_or(libc::EIO)?;
+        self.runtime.block_on(engine.filesystem_delete(&self.account, &entry.id))?;
+        // Keep nodes and handles: an unlinked open file retains its inode.
+        let mut namespace = self.namespace.lock().unwrap();
+        namespace.epoch += 1;
+        namespace.entries.remove(&(parent, name.to_string_lossy().into_owned()));
+        Ok(())
+    }
 }
 impl Filesystem for StreamedFs {
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
@@ -204,6 +215,32 @@ impl Filesystem for StreamedFs {
     }
     fn mkdir(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, _: u32, _: u32, reply: ReplyEntry) {
         match self.create_entry(parent, name, true).and_then(|ino| self.attr(ino, None)) { Ok(attr) => reply.entry(&Duration::ZERO, &attr, 0), Err(error) => reply.error(error) }
+    }
+    fn rename(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, newparent: u64, newname: &OsStr, flags: u32, reply: ReplyEmpty) {
+        let result = (|| {
+            if flags & !(libc::RENAME_NOREPLACE as u32) != 0 { return Err(libc::EINVAL); }
+            let destination = self.entry(newparent)?;
+            if !destination.is_folder() { return Err(libc::ENOTDIR); }
+            let (_, entry) = self.children(parent)?.into_iter().find(|(_, entry)| OsStr::new(entry.mount_name().as_ref()) == name).ok_or(libc::ENOENT)?;
+            let newname = newname.to_str().ok_or(libc::EINVAL)?;
+            let engine = self.engine.upgrade().ok_or(libc::EIO)?;
+            let entry = self.runtime.block_on(engine.filesystem_rename(&self.account, &entry.id, &destination.id, newname, flags == 0))?;
+            {
+                let mut namespace = self.namespace.lock().unwrap();
+                namespace.epoch += 1;
+                namespace.entries.remove(&(parent, name.to_string_lossy().into_owned()));
+                namespace.entries.insert((newparent, entry.mount_name().into_owned()), (destination.id, entry.id.clone()));
+            }
+            self.add(newparent, entry);
+            Ok(())
+        })();
+        match result { Ok(()) => reply.ok(), Err(error) => reply.error(error) }
+    }
+    fn unlink(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        match self.remove_entry(parent, name, false) { Ok(()) => reply.ok(), Err(error) => reply.error(error) }
+    }
+    fn rmdir(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        match self.remove_entry(parent, name, true) { Ok(()) => reply.ok(), Err(error) => reply.error(error) }
     }
     fn write(&mut self, _: &Request<'_>, ino: u64, fh: u64, offset: i64, data: &[u8], _: u32, _: i32, _: Option<u64>, reply: ReplyWrite) {
         if offset < 0 { reply.error(libc::EINVAL); return; }

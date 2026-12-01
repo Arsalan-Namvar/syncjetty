@@ -83,9 +83,10 @@ impl Engine {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
             let section = discovery::shared_section(&account.identity.root_id);
+            let drives = shared_drives::folder_entry(SHARED_DRIVES_ROOT, &shared_drives::shared_drives_basename(account), &account.identity.root_id);
             let invalidations = namespace.lock().unwrap().take_invalidations(account.listings.iter().filter(|listing| listing.namespace_available())
-                .flat_map(|listing| listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none()).map(|entry| (listing.folder_id.as_str(), entry)))
-                .chain(std::iter::once((account.identity.root_id.as_str(), &section))));
+                .flat_map(|listing| listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).map(|entry| (listing.folder_id.as_str(), entry)))
+                .chain([(&*account.identity.root_id, &section), (&*account.identity.root_id, &drives)].into_iter()));
             invalidations
         };
         if invalidations.is_empty() { return Ok(()); }
@@ -119,7 +120,7 @@ impl Engine {
             if !listing.is_some_and(Listing::namespace_available) && account.needs_reconnect { return Err(ProviderError::Unauthorized.into()); }
             let more = match listing {
                 Some(listing) if listing.namespace_available() => {
-                    let mut entries = listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none()).cloned().collect::<Vec<_>>();
+                    let mut entries = listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).cloned().collect::<Vec<_>>();
                     if folder_id == account.identity.root_id {
                         entries.push(discovery::shared_section(folder_id));
                         entries.push(shared_drives::folder_entry(SHARED_DRIVES_ROOT, &shared_drives::shared_drives_basename(account), folder_id));
@@ -185,8 +186,11 @@ impl Engine {
         {
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            let completed_entry = account.downloads.iter().find(|download| download.entry_id == entry_id).and_then(|download| download.completed_entry.clone().or_else(|| {
+                matches!(download.state, ContentState::Cached { .. }).then(|| account.cached_entries.iter().find(|cached| cached.id == entry_id && cached.version == download.version).cloned()).flatten()
+            }));
             account.downloads.retain(|d| d.entry_id != entry_id);
-            account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Downloading });
+            account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Downloading, completed_entry });
             if !account.cached_entries.iter().any(|cached| cached.id == entry.id && cached.content_revision.as_ref().or(cached.version.as_ref()) == entry.content_revision.as_ref().or(entry.version.as_ref())) {
                 account.cached_entries.push(entry.clone());
             }
@@ -205,8 +209,11 @@ impl Engine {
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Account unavailable")?;
             anyhow::ensure!(account.listings.iter().flat_map(|l| &l.entries).any(|known| known == &entry), "Metadata changed during download; retry");
+            // unlink cannot identify which reader copied a file outside the mount.
+            // A later reader must not authorize deletion of an earlier copy's counterpart.
+            let completed_entry = account.downloads.iter().find(|download| download.entry_id == entry_id).and_then(|download| download.completed_entry.clone()).unwrap_or_else(|| entry.clone());
             account.downloads.retain(|d| d.entry_id != entry_id);
-            account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Cached { bytes } });
+            account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Cached { bytes }, completed_entry: Some(completed_entry) });
             state.persist()?;
             drop(state);
             // Only bind an inspection to the exact downloaded metadata version and

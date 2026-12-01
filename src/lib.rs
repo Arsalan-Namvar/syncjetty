@@ -30,7 +30,7 @@ pub struct SharedDrivesPage {
     pub next_page: Option<String>,
 }
 pub const SHARED_FOLDER_ID: &str = "syncjetty:shared-with-you";
-pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic. Syncjetty keeps no recovery copy. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. Confirmed remote deletions remove nonconflicting streamed entries permanently; filesystem deletion is not yet supported.";
+pub const DELETION_WARNING: &str = "Confirmed nonconflicting deletions will be permanent and automatic, including large batches, without another approval threshold. Syncjetty keeps no recovery copy and does not use Drive Trash. Shared-content deletion can affect others. Cache eviction is never deletion. Saves are durable locally before upload; local disk failure can still lose pending work. Uncertain disappearance, lost roots/access, concurrent edits, and missing permanent-delete permission hold pending work instead of deleting content.";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -225,6 +225,8 @@ pub struct Download {
     pub entry_id: String,
     pub version: Option<String>,
     pub state: ContentState,
+    #[serde(default)]
+    pub completed_entry: Option<Entry>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -309,6 +311,19 @@ pub struct PendingConflict {
     pub journal: Option<ConflictJournal>,
 }
 
+/// Acknowledged local namespace intent, distinct from cache eviction.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PendingNamespace {
+    pub entry_id: String,
+    pub original: Entry,
+    pub baseline: Option<RemoteFile>,
+    pub desired: Option<Entry>,
+    pub error: Option<String>,
+    pub attempted: bool,
+    #[serde(default)]
+    pub observed: Option<RemoteFile>,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Account {
     pub identity: Identity,
@@ -346,6 +361,8 @@ pub struct Account {
     /// Folder identity to change-log scope; an empty scope denotes the user log.
     #[serde(default)]
     pub change_scopes: HashMap<String, String>,
+    #[serde(default)]
+    pub namespace_changes: Vec<PendingNamespace>,
 }
 
 impl Account {
@@ -378,6 +395,9 @@ pub enum Command {
     SyncNow { account_id: String },
     ReviewConflict { account_id: String, entry_id: String },
     ResolveConflict { account_id: String, entry_id: String, review: ConflictReview, choice: ConflictChoice },
+    RenameLocal { account_id: String, entry_id: String, parent_id: String, name: String, replace: bool },
+    DeleteLocal { account_id: String, entry_id: String },
+    ResolveNamespace { account_id: String, entry_id: String, remote: RemoteFile, keep_local: bool },
     SetOffline { account_id: String, offline: bool },
     OpenNativePath { path: PathBuf },
     Snapshot,
@@ -470,6 +490,12 @@ pub trait Drive: Send + Sync {
     }
     async fn upload(&self, _credentials: &Credentials, _request: &UploadRequest, _source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
         Err(ProviderError::Configuration("Provider uploads unavailable".into()))
+    }
+    /// Conditional identity-preserving rename/move, or permanent deletion when desired is None.
+    /// Folder deletion additionally requires atomic rejection of nonempty folders;
+    /// a preflight listing is insufficient. Providers without that guarantee must hold it.
+    async fn mutate_namespace(&self, _: &Credentials, _: &RemoteFile, _: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        Err(ProviderError::Configuration("Provider namespace mutations unavailable".into()))
     }
 }
 

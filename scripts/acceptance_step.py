@@ -153,7 +153,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes"))
+               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -199,9 +199,11 @@ def public_snapshot(raw):
             for value in identity:
                 natural(value)
         for download in sequence(account.get("downloads", [])):
-            fields(download, ("entry_id", "version", "state"))
+            fields(download, ("entry_id", "version", "state"), ("completed_entry",))
             text(download["entry_id"])
             text(download["version"], nullable=True)
+            if download.get("completed_entry") is not None:
+                entry(download["completed_entry"])
             content = download["state"]
             if isinstance(content, dict) and "Cached" in content:
                 fields(content, ("Cached",))
@@ -219,6 +221,18 @@ def public_snapshot(raw):
                 conflict_review(conflict["review"])
             if conflict.get("journal") is not None:
                 conflict_journal(conflict["journal"])
+        for change in sequence(account.get("namespace_changes", [])):
+            fields(change, ("entry_id", "original", "baseline", "desired", "error", "attempted"), ("observed",))
+            text(change["entry_id"])
+            entry(change["original"])
+            if change["baseline"] is not None:
+                remote_file(change["baseline"])
+            if change["desired"] is not None:
+                entry(change["desired"])
+            text(change["error"], nullable=True)
+            boolean(change["attempted"])
+            if change.get("observed") is not None:
+                remote_file(change["observed"])
         for upload in sequence(account.get("uploads", [])):
             fields(upload, ("entry_id", "remote_id", "parent_id", "generation", "state", "baseline",
                             "entry", "committed_generation"), ("attempt_generation", "write_denied"))

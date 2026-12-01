@@ -79,6 +79,10 @@ impl Drive for DriveFixture {
             return Ok(RemoteFile { entry, revision: "shared-v1".into(), can_edit: writable, can_add_children: writable });
         }
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        if entry_id == "delete-me" {
+            if root.join("deleted-remotely").exists() { return Err(ProviderError::NotFound); }
+            return Ok(RemoteFile { entry: Entry { id: entry_id.into(), name: "delete-me.txt".into(), mime_type: "text/plain".into(), parents: vec!["folder".into()], size: Some("24".into()), modified_time: None, version: Some("delete-v1".into()), content_revision: None, access: None }, revision: "delete-v1".into(), can_edit: true, can_add_children: false });
+        }
         let deep_name = "long-breadcrumb-".repeat(40);
         let (name, parent, mime) = match entry_id {
             "my-root" => ("My Drive", "", "application/vnd.google-apps.folder"),
@@ -95,6 +99,7 @@ impl Drive for DriveFixture {
     }
     async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
         let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        if root.join("write-denied").exists() { return Err(ProviderError::PermissionDenied("Owner removed write permission; accepted bytes remain local".into())); }
         if !root.join("allow-upload").exists() { return Err(ProviderError::Unavailable); }
         let current = self.inspect(credentials, &request.entry.id).await?;
         if request.expected_revision.as_deref() != Some(current.revision.as_str()) { return Err(ProviderError::Conflict); }
@@ -102,6 +107,16 @@ impl Drive for DriveFixture {
         tokio::fs::write(root.join("remote-bytes"), bytes).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
         tokio::fs::write(root.join("remote-version"), "fixture-v2").await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
         self.inspect(credentials, &request.entry.id).await
+    }
+    async fn mutate_namespace(&self, credentials: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        if root.join("delete-denied").exists() { return Err(ProviderError::PermissionDenied("Owner removed permanent-delete permission; not trashed or unshared".into())); }
+        let current = self.inspect(credentials, &expected.entry.id).await?;
+        if current.revision != expected.revision { return Err(ProviderError::Conflict); }
+        if desired.is_some() || expected.entry.id != "delete-me" { return Err(ProviderError::Configuration("Fixture only permits delete-me permanent deletion".into())); }
+        std::fs::write(root.join("deleted-remotely"), b"permanent deletion confirmed").map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        std::fs::remove_file(root.join("remote-delete-bytes")).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        Ok(None)
     }
     async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
         Ok(Page { entries: vec![shared_entry("shared-edit", "Shared writable", "outside-root", true, true),
@@ -127,6 +142,8 @@ impl Drive for DriveFixture {
         }
         if folder == "folder" {
             entries.push(Entry { id: "deep".into(), name: "long-breadcrumb-".repeat(40), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
+            let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+            if root.join("recovery-fixture").exists() && !root.join("deleted-remotely").exists() { entries.push(self.inspect(credentials, "delete-me").await?.entry); }
         } else if folder == "deep" {
             entries.push(Entry { id: "deep-second".into(), name: "viewport-second.txt".into(), mime_type: "text/plain".into(), parents: vec![folder.into()], size: None, modified_time: None, version: Some("fixture-v1".into()), content_revision: None, access: None });
         }
@@ -381,5 +398,124 @@ finally:
     os.close(master)
 "#;
     let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path()).env("SYNCJETTY_NAMESPACE_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+#[tokio::test]
+async fn permission_blocked_pending_work_recovers_after_restart_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_RECOVERY_TUI_CHILD").is_some() {
+        let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap());
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(DriveFixture(AtomicUsize::new(2), AtomicUsize::new(1))), credentials: Arc::new(Keyring::default()) }).unwrap();
+        if engine.command(Command::Snapshot).await.unwrap().accounts.is_empty() {
+            engine.command(Command::Connect { reconnect: None }).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while engine.command(Command::Snapshot).await.unwrap().accounts.is_empty() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            }).await.unwrap();
+            engine.command(Command::Activate { account_id: "alice".into(), mount_path: root.join("mount"), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+            for folder in ["my-root", "folder"] {
+                engine.command(Command::Browse { account_id: "alice".into(), folder_id: folder.into(), more: false }).await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while !engine.command(Command::Snapshot).await.unwrap().accounts[0].listings.iter().any(|listing| listing.folder_id == folder && !matches!(listing.state, Discovery::Loading | Discovery::NotStarted)) { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+                }).await.unwrap();
+            }
+        } else {
+            let snapshot = engine.command(Command::Snapshot).await.unwrap();
+            assert!(snapshot.accounts[0].uploads.iter().any(|upload| upload.entry_id == "nested" && matches!(upload.state, UploadState::Failed(_))));
+            assert!(snapshot.accounts[0].namespace_changes.iter().any(|change| change.entry_id == "delete-me" && change.desired.is_none() && change.error.is_some()));
+        }
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        if root.join("recovered").exists() {
+            assert!(snapshot.accounts[0].namespace_changes.is_empty());
+            assert!(snapshot.accounts[0].uploads.iter().all(|upload| matches!(upload.state, UploadState::Uploaded) && upload.committed_generation == upload.generation));
+            assert!(snapshot.accounts[0].conflicts.is_empty());
+        } else {
+            assert!(snapshot.accounts[0].uploads.iter().any(|upload| upload.write_denied));
+            assert!(snapshot.accounts[0].namespace_changes.iter().any(|change| change.entry_id == "delete-me" && change.desired.is_none()));
+            assert!(!snapshot.accounts[0].listings.iter().flat_map(|listing| &listing.entries).any(|entry| entry.id == "delete-me"));
+        }
+        assert!(engine.shutdown().await);
+        serve.abort();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"
+import errno, fcntl, os, pathlib, pty, select, signal, struct, subprocess, sys, termios, time
+root = pathlib.Path(sys.argv[2]); runtime = root / 'runtime'; runtime.mkdir(mode=0o700)
+for marker in ['recovery-fixture', 'write-denied', 'delete-denied', 'allow-upload']: (root / marker).touch()
+original = b'remote original bytes\n'; local = b'accepted pending bytes\x00preserved across restart\n'; deleted = b'keep until authorized\n'
+(root / 'remote-bytes').write_bytes(original); (root / 'remote-delete-bytes').write_bytes(deleted)
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / 'state'), SYNCJETTY_OPENER_ROOT=str(root))
+def launch():
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 150, 0, 0))
+    process = subprocess.Popen([sys.argv[1], '--exact', 'permission_blocked_pending_work_recovers_after_restart_on_real_terminal', '--nocapture'], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+    os.close(slave); return master, process
+master, process = launch(); buffer = b''
+def expect(text):
+    global buffer
+    needle = text.encode(); deadline = time.monotonic() + 8
+    while needle not in buffer:
+        if time.monotonic() > deadline: raise AssertionError('Missing ' + repr(text) + '\n' + buffer.decode(errors='replace'))
+        if select.select([master], [], [], .05)[0]:
+            try: part = os.read(master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO: part = b''
+                else: raise
+            if not part: raise AssertionError('Child exited: ' + buffer.decode(errors='replace'))
+            buffer += part
+    buffer = buffer[buffer.index(needle) + len(needle):]
+def key(data):
+    global buffer
+    while select.select([master], [], [], 0)[0]: os.read(master, 65536)
+    buffer = b''; os.write(master, data)
+def close():
+    key(b'q'); assert process.wait(timeout=5) == 0; os.close(master)
+def resize(rows, columns):
+    global buffer
+    buffer = b''; fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0)); os.killpg(process.pid, signal.SIGWINCH)
+try:
+    expect('Mounted - U safely unmounts'); expect('Documents')
+    path = root / 'mount' / 'Documents' / 'nested.txt'
+    assert path.read_bytes() == original
+    with path.open('wb') as saved:
+        saved.write(local); saved.flush(); os.fsync(saved.fileno())
+    (root / 'mount' / 'Documents' / 'delete-me.txt').unlink()
+    key(b'P'); expect('PENDING WORK'); expect('alice@example.test'); expect('stable account ID: alice')
+    expect('Item: nested.txt | stable item ID: nested'); expect('Requested action: WRITE contents')
+    expect('Owner removed write permission'); expect('Remote completion is NOT confirmed')
+    expect('s revalidates current access and remote state'); expect('r reconnect is only for expired/revoked account authorization')
+    key(b'r'); expect('Reconnect is only for authorization')
+    key(b'\x1b[B'); expect('Item: delete-me.txt | stable item ID: delete-me')
+    expect('Requested action: PERMANENT DELETE; locally hidden, NOT confirmed deleted remotely')
+    expect('Owner removed permanent-delete permission')
+    assert not (root / 'mount' / 'Documents' / 'delete-me.txt').exists()
+    assert (root / 'remote-delete-bytes').read_bytes() == deleted
+    assert (root / 'remote-bytes').read_bytes() == original
+    assert path.read_bytes() == local
+    key(b's'); expect('Owner removed permanent-delete permission')
+    close(); master, process = launch(); buffer = b''
+    expect('alice@example.test'); key(b'M'); expect('Mounted - U safely unmounts')
+    assert path.read_bytes() == local
+    key(b'P'); expect('Item: nested.txt | stable item ID: nested'); expect('Owner removed write permission')
+    resize(8, 60); expect('PENDING WORK')
+    key(b'\x1b[F'); expect('r reconnect is only for expired/revoked account')
+    key(b'\x1b[H'); expect('alice@example.test')
+    key(b'\x1b[B'); expect('delete-me.txt'); key(b'\x1b[6~'); expect('not trashed or unshared')
+    resize(40, 150); key(b'\x1b[H'); expect('Item: delete-me.txt | stable item ID: delete-me')
+    expect('Owner removed permanent-delete permission')
+    (root / 'write-denied').unlink(); (root / 'delete-denied').unlink()
+    key(b's'); expect('No pending work')
+    assert (root / 'remote-bytes').read_bytes() == local
+    assert (root / 'deleted-remotely').read_bytes() == b'permanent deletion confirmed'
+    assert not (root / 'remote-delete-bytes').exists()
+    assert path.read_bytes() == local
+    (root / 'recovered').touch(); close()
+finally:
+    if process.poll() is None: os.killpg(process.pid, signal.SIGKILL); process.wait()
+"#;
+    let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path()).env("SYNCJETTY_RECOVERY_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }

@@ -73,7 +73,7 @@ impl Engine {
             if upload.is_some_and(|u| u.write_denied) { return Err(libc::EACCES); }
             let remote_id = remote_entry_id(account, entry_id).unwrap_or(entry_id);
             let remote = account.remote_files.iter().find(|r| r.entry.id == remote_id);
-            if remote.is_some_and(|r| if folder { !r.can_add_children } else { !r.can_edit }) { return Err(libc::EACCES); }
+            if (account.work_offline || account.needs_reconnect) && remote.is_some_and(|r| if folder { !r.can_add_children } else { !r.can_edit }) { return Err(libc::EACCES); }
             if let Some(upload) = upload.filter(|u| !matches!(u.state, UploadState::Uploaded)) {
                 if account.conflicts.iter().any(|c| c.entry_id == entry_id) { return Err(libc::EBUSY); }
                 return Ok(upload.baseline.clone());
@@ -240,7 +240,9 @@ impl Engine {
             if let Err(error) = self.upload_one(account, &id).await {
                 let mut state = self.0.state.lock().await;
                 if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account) {
-                    let conflict = error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Conflict | ProviderError::NotFound));
+                    // Missing visibility is not a confirmed deletion or a
+                    // reviewed conflicting version; retain recoverable work.
+                    let conflict = error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Conflict));
                     if conflict && !account.conflicts.iter().any(|c| c.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.clone(), reason: error.to_string(), review: None, journal: None, deletion_review: None, deletion_journal: None }); }
                     if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Unauthorized)) { account.needs_reconnect = true; }
                     if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::PermissionDenied(_))) {
@@ -262,7 +264,13 @@ impl Engine {
                             }
                         }
                     }
-                    if let Some(upload) = account.uploads.iter_mut().find(|u| u.entry_id == id) { upload.state = UploadState::Failed(error.to_string()); }
+                    if let Some(upload) = account.uploads.iter_mut().find(|u| u.entry_id == id) {
+                        upload.state = UploadState::Failed(match error.downcast_ref::<ProviderError>() {
+                            Some(ProviderError::PermissionDenied(_)) => format!("{error}. Ask the owner to restore write/add permission, then sync to revalidate and retry. Accepted local contents are retained, not uploaded."),
+                            Some(ProviderError::NotFound) => "Drive identity is missing or no longer visible. Restore access, then sync to revalidate; absence does not confirm deletion. Accepted local contents are retained.".into(),
+                            _ => error.to_string(),
+                        });
+                    }
                 }
                 state.snapshot.notice = Some(format!("Upload retained locally: {error:#}"));
                 let _ = state.persist();

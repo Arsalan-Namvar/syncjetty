@@ -61,6 +61,9 @@ struct View {
     error: Option<String>,
     review_visible: bool,
     conflicts_panel: bool,
+    pending_panel: bool,
+    pending_selected: usize,
+    pending_scroll: usize,
     conflict_selected: usize,
     conflict_scroll: usize,
     conflict_confirmation: Option<ConflictConfirmation>,
@@ -118,6 +121,55 @@ impl View {
     }
     fn key(&mut self, key: KeyEvent, sender: &mpsc::Sender<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
+        if self.pending_panel {
+            match key.code {
+                KeyCode::Char('q') => return false,
+                KeyCode::Esc | KeyCode::Char('P') => self.pending_panel = false,
+                KeyCode::Char('C') => {
+                    self.pending_panel = false;
+                    self.conflicts_panel = true;
+                    self.conflict_selected = 0;
+                    self.conflict_scroll = 0;
+                    self.review_conflict(sender);
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    let count = self.account().map_or(0, pending_count);
+                    self.pending_selected = if key.code == KeyCode::Up { self.pending_selected.saturating_sub(1) }
+                        else { (self.pending_selected + 1).min(count.saturating_sub(1)) };
+                    self.pending_scroll = 0;
+                }
+                KeyCode::PageUp => self.pending_scroll = self.pending_scroll.saturating_sub(5),
+                KeyCode::PageDown => self.pending_scroll = self.pending_scroll.saturating_add(5),
+                KeyCode::Home => self.pending_scroll = 0,
+                KeyCode::End => self.pending_scroll = usize::MAX,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let count = self.snapshot.accounts.len();
+                    if count > 0 {
+                        self.account = if key.code == KeyCode::BackTab { (self.account + count - 1) % count } else { (self.account + 1) % count };
+                        self.pending_selected = 0;
+                        self.pending_scroll = 0;
+                        self.review = None;
+                    }
+                }
+                KeyCode::Char('s') => {
+                    if let Some(account) = self.account().filter(|account| account.activated) {
+                        self.send(sender, Command::SyncNow { account_id: account.identity.id.clone() });
+                    }
+                }
+                KeyCode::Char('o') => {
+                    if let Some(account) = self.account().filter(|account| account.activated) {
+                        self.send(sender, Command::SetOffline { account_id: account.identity.id.clone(), offline: !account.work_offline });
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(account) = self.account().filter(|account| account.needs_reconnect) {
+                        self.send(sender, Command::Connect { reconnect: Some(account.identity.id.clone()) });
+                    } else { self.error = Some("Reconnect is only for authorization; ask the owner to restore item permissions, then s revalidates and retries.".into()); }
+                }
+                _ => {},
+            }
+            return true;
+        }
         if self.conflicts_panel {
             if key.code == KeyCode::Char('q') { return false; }
             if let Some(confirmation) = self.deletion_confirmation.as_ref() {
@@ -243,6 +295,11 @@ impl View {
             return true;
         }
         match key.code {
+            KeyCode::Char('P') => {
+                self.pending_panel = true;
+                self.pending_selected = 0;
+                self.pending_scroll = 0;
+            }
             KeyCode::Char('C') => {
                 self.conflicts_panel = true;
                 self.conflict_selected = 0;
@@ -486,6 +543,69 @@ fn capabilities(account: &Account, entry: &crate::Entry) -> String {
     }
 }
 
+fn pending_upload(upload: &crate::PendingUpload) -> bool {
+    !matches!(upload.state, UploadState::Uploaded) || upload.committed_generation != upload.generation
+}
+
+fn pending_count(account: &Account) -> usize {
+    account.uploads.iter().filter(|upload| pending_upload(upload)).count() + account.namespace_changes.len()
+}
+
+fn pending_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
+    let mut details = Vec::new();
+    let mut count = 0;
+    if let Some(account) = view.account() {
+        count = pending_count(account);
+        let index = view.pending_selected.min(count.saturating_sub(1));
+        wrap(&mut details, &format!("Account: {} ({}) | stable account ID: {}", account.identity.email, account.identity.name, account.identity.id), width);
+        wrap(&mut details, connection_status(account), width);
+        if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut details, &format!("Status: {message}"), width); }
+        let mut uploads = account.uploads.iter().filter(|upload| pending_upload(upload));
+        let upload_count = uploads.clone().count();
+        let entry_id = if let Some(upload) = uploads.nth(index) {
+            wrap(&mut details, &format!("Item: {} | stable item ID: {} | remote ID: {}", upload.entry.name, upload.entry_id, upload.remote_id.as_deref().unwrap_or("not yet assigned")), width);
+            wrap(&mut details, &format!("Requested action: {} | parent ID: {}", if upload.baseline.is_none() { "CREATE and upload contents" } else { "WRITE contents" }, upload.parent_id), width);
+            wrap(&mut details, &upload_status(upload), width);
+            if upload.write_denied { wrap(&mut details, "Write permission blocked. Accepted local bytes are retained; remote completion is NOT confirmed.", width); }
+            Some(upload.entry_id.as_str())
+        } else if let Some(change) = account.namespace_changes.get(index.saturating_sub(upload_count)) {
+            wrap(&mut details, &format!("Item: {} | stable item ID: {}", change.original.name, change.entry_id), width);
+            if let Some(desired) = &change.desired {
+                let action = match (desired.name != change.original.name, desired.parents != change.original.parents) {
+                    (true, true) => "RENAME and MOVE",
+                    (true, false) => "RENAME",
+                    (false, true) => "MOVE",
+                    (false, false) => "CREATE",
+                };
+                wrap(&mut details, &format!("Requested action: {action} | from: {} in {} | to: {} in {}", change.original.name, change.original.parents.join(", "), desired.name, desired.parents.join(", ")), width);
+            } else {
+                wrap(&mut details, "Requested action: PERMANENT DELETE; locally hidden, NOT confirmed deleted remotely. No Trash or access-removal substitute.", width);
+                if change.original.is_folder() { wrap(&mut details, "Remote folder deletion is held in this release; retry cannot bypass the safe-deletion hold.", width); }
+            }
+            wrap(&mut details, &format!("Pending namespace change: {}", change.error.as_deref().unwrap_or("Intent durable locally; awaiting Drive confirmation")), width);
+            Some(change.entry_id.as_str())
+        } else {
+            wrap(&mut details, "No pending work. Completed uploads are not pending operations.", width);
+            None
+        };
+        if let Some(conflict) = entry_id.and_then(|id| account.conflicts.iter().find(|conflict| conflict.entry_id == id)) {
+            wrap(&mut details, &format!("Conflict: {} | C opens conflict review; retry does not choose a version.", conflict.reason), width);
+        }
+        if count > 0 {
+            wrap(&mut details, "Remote completion is NOT confirmed. Accepted local bytes and requested intent remain pending until Drive confirms success.", width);
+            wrap(&mut details, "Recovery: ask the owner to restore the requested item/parent permissions, then s revalidates current access and remote state before retrying this account's pending work. Changed remote content goes to C conflicts, not an overwrite.", width);
+            wrap(&mut details, "r reconnect is only for expired/revoked account authorization, not item permissions. C reviews conflicts. o toggles offline/online; paused/offline accounts must be resumed/online before synchronization.", width);
+        }
+    } else { wrap(&mut details, "No connected accounts.", width); }
+    let available = height.saturating_sub(2).max(1);
+    let offset = view.pending_scroll.min(details.len().saturating_sub(available));
+    view.pending_scroll = offset;
+    let mut lines = vec![format!("PENDING WORK {}/{} | Up/Down select | Tab account | P/Esc close", if count == 0 { 0 } else { view.pending_selected.min(count - 1) + 1 }, count)];
+    lines.extend(details.iter().skip(offset).take(available).cloned());
+    lines.push(format!("PgUp/PgDn details {}/{} | s retry | r auth | C conflicts | q close", offset + 1, details.len()));
+    lines
+}
+
 fn shared_status(view: &View, account: &Account, folder: &str, selected: Option<&crate::Entry>) -> Vec<String> {
     let stack = view.folders.get(&account.identity.id);
     let drive = selected.and_then(|entry| account.shared_drives.iter().find(|drive| drive.id == entry.id))
@@ -691,7 +811,7 @@ fn draw(view: &mut View) -> Result<()> {
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
         "c connect | Esc cancel | r reconnect | o offline/online | Tab account | h My Drive/Shared with you | q close interface",
-        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | C conflicts | M mount/retry | U safe unmount | m reapprove location"] {
+        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
     view.review_visible = false;
@@ -793,7 +913,7 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "r browser reconnect | o offline/online | h My Drive/Shared with you | C conflicts | Tab account | q close".into(),
+                            "P pending work | C conflicts | r reconnect | o offline/online | h storage | Tab account | q close".into(),
                             connection_status(account).into(),
                             format!("Mount: {mount} | g Shared Drives | Enter open | s sync | M mount | U unmount"),
                         ];
@@ -846,6 +966,9 @@ fn draw(view: &mut View) -> Result<()> {
     } else {
         wrap(&mut lines, "No connected accounts. Press c to connect Google Drive (requires a provisioned Google OAuth client and desktop Secret Service).", width);
     }
+    if view.pending_panel {
+        lines = pending_lines(view, width, height);
+    }
     if view.conflicts_panel {
         lines = conflict_lines(view, width, height);
     }
@@ -883,7 +1006,7 @@ pub async fn run(client: Client) -> Result<()> {
             if replies.send(Reply { activation, conflict, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
+    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
@@ -897,6 +1020,7 @@ pub async fn run(client: Client) -> Result<()> {
                         view.snapshot = snapshot;
                         view.account = view.account.min(view.snapshot.accounts.len().saturating_sub(1));
                         view.conflict_selected = view.conflict_selected.min(view.account().map_or(0, |account| account.conflicts.len().saturating_sub(1)));
+                        view.pending_selected = view.pending_selected.min(view.account().map_or(0, |account| pending_count(account).saturating_sub(1)));
                     }
                     Err(error) => view.error = Some(format!("{error:#}")),
                 }

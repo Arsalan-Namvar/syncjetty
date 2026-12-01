@@ -33,7 +33,7 @@ struct Review {
     editing: Option<Field>,
     submitting: bool,
 }
-struct Reply { activation: bool, conflict: bool, result: Result<Snapshot> }
+struct Reply { activation: Option<String>, conflict: bool, result: Result<Snapshot> }
 
 struct ConflictConfirmation {
     account_id: String,
@@ -52,6 +52,8 @@ struct DeletionConfirmation {
 struct View {
     snapshot: Snapshot,
     account: usize,
+    accounts_panel: bool,
+    accounts_scroll: usize,
     selected: usize,
     folders: HashMap<String, Vec<(String, String)>>,
     requested: HashSet<(String, String)>,
@@ -79,6 +81,27 @@ impl View {
         self.folders.get(&account.identity.id).and_then(|stack| stack.last())
             .map(|(id, name)| (id.as_str(), name.as_str()))
             .or(Some((account.identity.root_id.as_str(), "My Drive")))
+    }
+    fn select_account(&mut self, index: usize) {
+        if index >= self.snapshot.accounts.len() || index == self.account { return; }
+        self.account = index;
+        self.accounts_scroll = 0;
+        self.selected = 0;
+        self.pending_selected = 0;
+        self.pending_scroll = 0;
+        self.conflict_selected = 0;
+        self.conflict_scroll = 0;
+        self.review = None;
+        self.review_visible = false;
+        self.resolution_panel = false;
+        self.error = None;
+        self.review();
+    }
+    fn cycle_account(&mut self, backwards: bool) {
+        let count = self.snapshot.accounts.len();
+        if count > 0 {
+            self.select_account(if backwards { (self.account + count - 1) % count } else { (self.account + 1) % count });
+        }
     }
     fn review(&mut self) {
         let Some(account) = self.account() else { self.review = None; return; };
@@ -142,15 +165,7 @@ impl View {
                 KeyCode::PageDown => self.pending_scroll = self.pending_scroll.saturating_add(5),
                 KeyCode::Home => self.pending_scroll = 0,
                 KeyCode::End => self.pending_scroll = usize::MAX,
-                KeyCode::Tab | KeyCode::BackTab => {
-                    let count = self.snapshot.accounts.len();
-                    if count > 0 {
-                        self.account = if key.code == KeyCode::BackTab { (self.account + count - 1) % count } else { (self.account + 1) % count };
-                        self.pending_selected = 0;
-                        self.pending_scroll = 0;
-                        self.review = None;
-                    }
-                }
+                KeyCode::Tab | KeyCode::BackTab => self.cycle_account(key.code == KeyCode::BackTab),
                 KeyCode::Char('s') => {
                     if let Some(account) = self.account().filter(|account| account.activated) {
                         self.send(sender, Command::SyncNow { account_id: account.identity.id.clone() });
@@ -294,7 +309,21 @@ impl View {
             }
             return true;
         }
+        if self.accounts_panel && !matches!(key.code,
+            KeyCode::Char('A' | 'c' | 'q' | 's' | 'o' | 'r' | 'M' | 'U' | 'P' | 'C' | '1'..='4')
+            | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Esc
+            | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
+            return true;
+        }
         match key.code {
+            KeyCode::Char('A') => { self.accounts_panel = !self.accounts_panel; self.accounts_scroll = 0; }
+            KeyCode::Char(number @ '1'..='4') if self.accounts_panel => self.select_account(number as usize - '1' as usize),
+            KeyCode::Enter if self.accounts_panel => self.accounts_panel = false,
+            KeyCode::Esc if self.accounts_panel => self.accounts_panel = false,
+            KeyCode::PageUp if self.accounts_panel => self.accounts_scroll = self.accounts_scroll.saturating_sub(5),
+            KeyCode::PageDown if self.accounts_panel => self.accounts_scroll = self.accounts_scroll.saturating_add(5),
+            KeyCode::Home if self.accounts_panel => self.accounts_scroll = 0,
+            KeyCode::End if self.accounts_panel => self.accounts_scroll = usize::MAX,
             KeyCode::Char('P') => {
                 self.pending_panel = true;
                 self.pending_selected = 0;
@@ -334,13 +363,7 @@ impl View {
                     self.send(sender, Command::SetOffline { account_id: account.identity.id.clone(), offline: !account.work_offline });
                 }
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                let count = self.snapshot.accounts.len();
-                if count > 0 {
-                    self.account = if key.code == KeyCode::BackTab { (self.account + count - 1) % count } else { (self.account + 1) % count };
-                    self.selected = 0; self.review = None; self.review();
-                }
-            }
+            KeyCode::Tab | KeyCode::BackTab => self.cycle_account(key.code == KeyCode::BackTab),
             KeyCode::Char('h') => {
                 if let Some(account) = self.account() {
                     let shared = self.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID);
@@ -534,6 +557,69 @@ fn sync_status(account: &Account) -> Option<String> {
 
 fn checked(time: Option<u64>) -> String {
     time.map_or_else(|| "never".into(), |time| time.to_string())
+}
+
+fn account_progress(account: &Account) -> String {
+    let loading = account.listings.iter().filter(|listing| matches!(listing.state, Discovery::Loading)).count();
+    let complete = account.listings.iter().filter(|listing| matches!(listing.state, Discovery::Complete)).count();
+    let failed = account.listings.iter().filter(|listing| matches!(listing.state, Discovery::Failed(_))).count();
+    let partial = account.listings.iter().filter(|listing| matches!(listing.state, Discovery::Partial)).count();
+    let downloading = account.downloads.iter().filter(|download| matches!(download.state, ContentState::Downloading)).count();
+    let uploading = account.uploads.iter().filter(|upload| matches!(upload.state, UploadState::Uploading)).count();
+    format!("Progress: discovery {complete}/{} complete, {loading} loading, {partial} partial, {failed} failed | {downloading} downloads, {uploading} uploads active | {} pending, {} conflicts", account.listings.len(), pending_count(account), account.conflicts.len())
+}
+
+fn account_checked(account: &Account) -> Option<u64> {
+    account.listings.iter().filter_map(|listing| listing.last_success).chain(account.shared_drive_check).max()
+}
+
+fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    wrap(&mut lines, "ACCOUNTS OVERVIEW | 1-4 select | Tab/Shift-Tab account | A/Enter close | PgUp/PgDn/Home/End scroll | q quit", width);
+    if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
+    if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Daemon notice: {notice}"), width); }
+    wrap(&mut lines, "Controls target selected account: s sync/retry | o offline/online | r browser reconnect | M mount | U safe unmount | c add account", width);
+    if let Some(account) = view.account() {
+        wrap(&mut lines, &format!("Selected account {}/{}: {} | stable ID: {}", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.id), width);
+    }
+    if view.snapshot.authorizing { wrap(&mut lines, "Authorizing: finish sign-in in your browser. Close overview, then Esc to cancel.", width); }
+    let header = lines.len();
+    let mut blocks = Vec::new();
+    for (index, account) in view.snapshot.accounts.iter().enumerate() {
+        let mut block = Vec::new();
+        wrap(&mut block, &format!("{} {}. {} ({}) | ID: {}", if index == view.account { ">" } else { " " }, index + 1, account.identity.email, account.identity.name, account.identity.id), width);
+        wrap(&mut block, connection_status(account), width);
+        wrap(&mut block, &format!("Mount: {} | {}", if account.activated { mount_status(account) } else { "Pending activation review - Enter opens review".into() }, account.mount_path.display()), width);
+        wrap(&mut block, &account_progress(account), width);
+        wrap(&mut block, &format!("Last successful check (Unix seconds): {}", checked(account_checked(account))), width);
+        if let Some(status) = sync_status(account) { wrap(&mut block, &status, width); }
+        if let Some(error) = &account.shared_drive_error { wrap(&mut block, &format!("Shared Drives: {error}"), width); }
+        for (identity, reason) in &account.discovery_holds { wrap(&mut block, &format!("Discovery paused | ID: {identity} | {reason}"), width); }
+        for listing in &account.listings {
+            if let Discovery::Failed(error) = &listing.state { wrap(&mut block, &format!("Discovery failed | ID: {} | {error}", listing.folder_id), width); }
+        }
+        blocks.push(block);
+    }
+    let all_fit = header + blocks.iter().map(Vec::len).sum::<usize>() <= height;
+    if !all_fit {
+        // Keep the selected account's state and controls visible on small terminals.
+        // The full four-account overview returns when there is room for every block.
+        if let Some(block) = blocks.get(view.account) { lines.extend(block.iter().cloned()); }
+        wrap(&mut lines, "Other accounts: 1-4 or Tab/Shift-Tab; enlarge terminal for all accounts.", width);
+    } else {
+        for block in blocks { lines.extend(block); }
+    }
+    if view.snapshot.accounts.is_empty() { wrap(&mut lines, "No connected accounts. Press c to connect Google Drive.", width); }
+    let visible = height.saturating_sub(1);
+    view.accounts_scroll = view.accounts_scroll.min(lines.len().saturating_sub(visible));
+    if lines.len() > height {
+        let start = view.accounts_scroll;
+        let end = (start + visible).min(lines.len());
+        lines.drain(end..);
+        lines.drain(..start);
+        lines.insert(0, "ACCOUNTS OVERVIEW | PgUp/PgDn/Home/End scroll; 1-4 select; A closes".into());
+    }
+    lines
 }
 
 fn capabilities(account: &Account, entry: &crate::Entry) -> String {
@@ -810,7 +896,7 @@ fn draw(view: &mut View) -> Result<()> {
     let height = usize::from(height);
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
-        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | h My Drive/Shared with you | q close interface",
+        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
         "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location"] {
         wrap(&mut lines, heading, width);
     }
@@ -825,6 +911,8 @@ fn draw(view: &mut View) -> Result<()> {
         wrap(&mut lines, &format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name), width);
         wrap(&mut lines, &format!("Stable account ID: {}", account.identity.id), width);
         wrap(&mut lines, connection_status(account), width);
+        wrap(&mut lines, &account_progress(account), width);
+        wrap(&mut lines, &format!("Account last successful check (Unix seconds): {}", checked(account_checked(account))), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
             wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders and Workspace Shared Drives streamed filesystem. My Drive paths are preserved. Reads download on demand; ordinary-file saves require actual capabilities, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for explicit review. Permissions use inspected capabilities, not guessed membership roles.", width);
@@ -966,6 +1054,10 @@ fn draw(view: &mut View) -> Result<()> {
     } else {
         wrap(&mut lines, "No connected accounts. Press c to connect Google Drive (requires a provisioned Google OAuth client and desktop Secret Service).", width);
     }
+    if view.accounts_panel {
+        lines = accounts_lines(view, width, height);
+        view.review_visible = false;
+    }
     if view.pending_panel {
         lines = pending_lines(view, width, height);
     }
@@ -1000,25 +1092,28 @@ pub async fn run(client: Client) -> Result<()> {
                 command = requests.recv() => match command { Some(command) => command, None => break },
                 _ = poll.tick() => Command::Snapshot,
             };
-            let activation = matches!(command, Command::Activate { .. });
+            let activation = match &command { Command::Activate { account_id, .. } => Some(account_id.clone()), _ => None };
             let conflict = matches!(command, Command::ResolveConflict { .. } | Command::ResolveDeletionConflict { .. });
             let result = client.request(command).await;
             if replies.send(Reply { activation, conflict, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
+    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
             while let Ok(reply) = responses.try_recv() {
                 if reply.conflict { view.conflict_confirmation = None; view.deletion_confirmation = None; }
-                if reply.activation {
-                    if let Some(review) = view.review.as_mut() { review.submitting = false; }
+                if let Some(account_id) = &reply.activation {
+                    if let Some(review) = view.review.as_mut().filter(|review| &review.account_id == account_id) { review.submitting = false; }
                 }
                 match reply.result {
                     Ok(snapshot) => {
+                        let selected_id = view.account().map(|account| account.identity.id.clone());
+                        let selected_account = selected_id.as_ref().and_then(|id| snapshot.accounts.iter().position(|account| &account.identity.id == id));
                         view.snapshot = snapshot;
-                        view.account = view.account.min(view.snapshot.accounts.len().saturating_sub(1));
+                        let index = selected_account.unwrap_or(0);
+                        view.select_account(index);
                         view.conflict_selected = view.conflict_selected.min(view.account().map_or(0, |account| account.conflicts.len().saturating_sub(1)));
                         view.pending_selected = view.pending_selected.min(view.account().map_or(0, |account| pending_count(account).saturating_sub(1)));
                     }

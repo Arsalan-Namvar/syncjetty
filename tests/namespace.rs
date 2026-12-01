@@ -83,12 +83,13 @@ async fn deletes_hold_remote_edits_and_explicit_current_review_can_preserve_driv
     offline(&e, true).await; delete(&e, "existing").await.unwrap(); cloud.cloud.edit("existing", REMOTE); offline(&e, false).await;
     let held = wait_for(&e, |s| s.accounts[0].namespace_changes.iter().any(|change| change.observed.is_some())).await;
     assert_eq!(cloud.cloud.item("existing").bytes, REMOTE); assert!(held.accounts[0].conflicts.iter().any(|conflict| conflict.entry_id == "existing"));
-    let observed = held.accounts[0].namespace_changes[0].observed.clone().unwrap();
+    let reviewed = e.command(Command::ReviewDeletionConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.unwrap();
+    let token = reviewed.accounts[0].conflicts[0].deletion_review.clone().unwrap();
     cloud.cloud.edit("existing", b"newer remote bytes");
-    assert!(e.command(Command::ResolveNamespace { account_id: "alice".into(), entry_id: "existing".into(), remote: observed, keep_local: true }).await.is_err());
+    assert!(e.command(Command::ResolveDeletionConflict { account_id: "alice".into(), entry_id: "existing".into(), review: token, choice: DeletionChoice::DeleteBoth }).await.is_err());
     assert_eq!(cloud.cloud.item("existing").bytes, b"newer remote bytes");
-    let refreshed = e.command(Command::Snapshot).await.unwrap().accounts[0].namespace_changes[0].observed.clone().unwrap();
-    e.command(Command::ResolveNamespace { account_id: "alice".into(), entry_id: "existing".into(), remote: refreshed, keep_local: false }).await.unwrap();
+    let reviewed = e.command(Command::ReviewDeletionConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.unwrap();
+    e.command(Command::ResolveDeletionConflict { account_id: "alice".into(), entry_id: "existing".into(), review: reviewed.accounts[0].conflicts[0].deletion_review.clone().unwrap(), choice: DeletionChoice::KeepEdited }).await.unwrap();
     let restored = e.command(Command::Snapshot).await.unwrap();
     assert!(restored.accounts[0].namespace_changes.is_empty()); assert!(restored.accounts[0].conflicts.is_empty());
     assert!(listing(&restored, "root").entries.iter().any(|entry| entry.id == "existing"));
@@ -176,8 +177,9 @@ async fn acknowledged_namespace_intents_survive_sigkill_and_reconcile_after_reop
 async fn explicitly_confirmed_delete_uses_current_review_and_preserves_unrelated_content() {
     let temp = tempfile::tempdir().unwrap(); let cloud = NamespaceCloud::new(); let e = engine(&temp.path().join("state.sqlite"), &cloud); setup(&e, &temp.path().join("drive")).await;
     offline(&e, true).await; delete(&e, "existing").await.unwrap(); cloud.cloud.edit("existing", REMOTE); offline(&e, false).await;
-    let held = wait_for(&e, |s| s.accounts[0].namespace_changes.iter().any(|change| change.observed.is_some())).await;
-    e.command(Command::ResolveNamespace { account_id: "alice".into(), entry_id: "existing".into(), remote: held.accounts[0].namespace_changes[0].observed.clone().unwrap(), keep_local: true }).await.unwrap();
+    wait_for(&e, |s| s.accounts[0].namespace_changes.iter().any(|change| change.observed.is_some())).await;
+    let reviewed = e.command(Command::ReviewDeletionConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.unwrap();
+    e.command(Command::ResolveDeletionConflict { account_id: "alice".into(), entry_id: "existing".into(), review: reviewed.accounts[0].conflicts[0].deletion_review.clone().unwrap(), choice: DeletionChoice::DeleteBoth }).await.unwrap();
     sync(&e).await; wait_for(&e, |s| s.accounts[0].namespace_changes.is_empty()).await;
     assert!(!cloud.cloud.0.lock().unwrap().items.contains_key("existing")); assert_eq!(cloud.cloud.item("safe").bytes, ORIGINAL); assert!(e.shutdown().await);
 }

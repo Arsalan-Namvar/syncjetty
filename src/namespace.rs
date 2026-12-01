@@ -229,7 +229,7 @@ impl Engine {
             let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
             let pending = account.namespace_changes.iter_mut().find(|change| change.entry_id == id).context("Missing intent")?;
             pending.observed = Some(current);
-            if !account.conflicts.iter().any(|conflict| conflict.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.into(), reason: "Local namespace change versus Drive edit or placement change; choose the current Drive state or explicitly confirm local intent".into(), review: None, journal: None }); }
+            if !account.conflicts.iter().any(|conflict| conflict.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.into(), reason: if change.desired.is_none() { "Local deletion versus Drive edit or concurrent move; explicitly choose Delete both or Keep edited file on both" } else { "Local namespace change versus Drive edit or placement change; choose the current Drive state or explicitly confirm local intent" }.into(), review: None, journal: None, deletion_review: None, deletion_journal: None }); }
             state.persist()?;
             anyhow::bail!("Drive changed since the local operation; pending conflict preserves remote content");
         }
@@ -280,6 +280,7 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
         let index = account.namespace_changes.iter().position(|change| change.entry_id == id).context("No pending namespace intent")?;
+        anyhow::ensure!(account.namespace_changes[index].desired.is_some(), "Deletion-versus-edit requires a current deletion review and explicit Delete both or Keep edited choice");
         anyhow::ensure!(account.namespace_changes[index].observed.as_ref() == Some(&remote), "Review the current namespace conflict first");
         if keep_local {
             let pending = &mut account.namespace_changes[index];
@@ -299,7 +300,7 @@ impl Engine {
     }
 }
 
-fn finish_delete(account: &mut Account, id: &str) {
+pub(super) fn finish_delete(account: &mut Account, id: &str) {
     if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == id) {
         if !account.pending_deletions.contains(&change.original) { account.pending_deletions.push(change.original.clone()); }
     }

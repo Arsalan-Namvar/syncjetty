@@ -20,11 +20,22 @@ pub(super) fn same_content(left: &Entry, right: &Entry) -> bool {
 
 fn hold_conflict(account: &mut Account, id: &str, reason: &str) {
     if !account.conflicts.iter().any(|conflict| conflict.entry_id == id) {
-        account.conflicts.push(PendingConflict { entry_id: id.into(), reason: reason.into(), review: None, journal: None });
+        account.conflicts.push(PendingConflict { entry_id: id.into(), reason: reason.into(), review: None, journal: None, deletion_review: None, deletion_journal: None });
+    }
+    if reason.contains("deletion versus") || reason.contains("move outside") {
+        if let Some(conflict) = account.conflicts.iter_mut().find(|conflict| conflict.entry_id == id) { conflict.reason = reason.into(); conflict.review = None; }
     }
 }
 
 pub(super) fn reconcile_observed_entry(account: &mut Account, entry: &mut Entry) {
+    // A reserved restoration belongs to its existing mounted identity until
+    // resolution completes. Discovery must not expose a writable second alias.
+    if let Some(conflict) = account.conflicts.iter().find(|conflict| conflict.deletion_journal.as_ref().is_some_and(|journal| journal.destination.id == entry.id && journal.destination.id != journal.original.remote.file.entry.id)) {
+        if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == conflict.entry_id) {
+            *entry = upload.entry.clone();
+            return;
+        }
+    }
     let local_id = mount_entry_id(account, &entry.id).to_owned();
     if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == local_id) {
         *entry = change.desired.as_ref().unwrap_or(&change.original).clone();
@@ -86,6 +97,10 @@ pub(super) fn scope_held(account: &Account, id: &str) -> bool {
 }
 
 fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
+    if account.namespace_changes.iter().any(|change| change.entry_id == id && change.desired.is_none()) {
+        hold_conflict(account, id, reason);
+        return;
+    }
     if account.namespace_changes.iter().any(|change| affected_entries(account, id).contains(&change.entry_id)) {
         account.discovery_holds.insert(id.into(), "Remote disappearance overlaps pending local namespace work; current access/state must be confirmed".into());
         return;

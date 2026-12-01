@@ -66,6 +66,7 @@ fn account_snapshot() -> Snapshot {
             }],
             conflicts: vec![PendingConflict {
                 entry_id: "entry-b".into(), reason: "Remote edit".into(),
+                deletion_review: None, deletion_journal: None,
                 review: Some(ConflictReview { local: remote.entry.clone(), local_generation: 2, local_digest: "local-digest".into(), remote: remote.clone() }),
                 journal: Some(ConflictJournal {
                     choice: ConflictChoice::KeepBoth,

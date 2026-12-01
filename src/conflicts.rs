@@ -175,6 +175,7 @@ impl Engine {
             anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before reviewing conflicts");
             anyhow::ensure!(!discovery::scope_held(account, entry_id), "Discovery or access uncertainty holds this scope; restore access and refresh discovery first");
             anyhow::ensure!(account.conflicts.iter().any(|c| c.entry_id == entry_id), "Conflict no longer pending");
+            anyhow::ensure!(!account.namespace_changes.iter().any(|c| c.entry_id == entry_id && c.desired.is_none()) && !account.conflicts.iter().any(|c| c.entry_id == entry_id && (c.deletion_review.is_some() || c.deletion_journal.is_some() || c.reason.to_lowercase().contains("deletion versus") || c.reason.contains("move outside"))), "Deletion-versus-edit requires Delete both or Keep edited file on both");
             account.uploads.iter().find(|u| u.entry_id == entry_id).cloned().context("Only two surviving edited file versions can be resolved here; deletion or uncertain state remains held")?
         };
         let remote_id = upload.remote_id.as_deref().context("Both surviving versions require an existing Drive identity")?;
@@ -200,7 +201,7 @@ impl Engine {
         Ok(ConflictReview { local, local_generation: upload.generation, local_digest: digest_file(&path)?, remote })
     }
 
-    async fn verify_conflict_ancestry(&self, account_id: &str, credentials: &Credentials, parent: &str) -> Result<()> {
+    pub(super) async fn verify_conflict_ancestry(&self, account_id: &str, credentials: &Credentials, parent: &str) -> Result<()> {
         let (root, shared_roots) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -266,11 +267,11 @@ impl Engine {
         state.persist()
     }
 
-    fn conflict_source(&self, account: &str, entry: &str, purpose: &str) -> String {
+    pub(super) fn conflict_source(&self, account: &str, entry: &str, purpose: &str) -> String {
         format!("conflict-{:x}", Sha256::digest(serde_json::to_vec(&(account, entry, purpose)).expect("string identities serialize")))
     }
 
-    async fn capture_conflict_remote(&self, account: &str, entry: &str, credentials: &Credentials, remote: &RemoteFile) -> Result<(String, String)> {
+    pub(super) async fn capture_conflict_remote(&self, account: &str, entry: &str, credentials: &Credentials, remote: &RemoteFile) -> Result<(String, String)> {
         let source = self.conflict_source(account, entry, &format!("drive-{}-{}", remote.entry.id, remote.revision));
         let path = self.0.cache.join(&source);
         if !path.exists() {
@@ -287,7 +288,7 @@ impl Engine {
         Ok((source, digest_file(&path)?))
     }
 
-    async fn remote_matches_source(&self, account: &str, entry: &str, credentials: &Credentials, remote: &RemoteFile, digest: &str) -> Result<bool> {
+    pub(super) async fn remote_matches_source(&self, account: &str, entry: &str, credentials: &Credentials, remote: &RemoteFile, digest: &str) -> Result<bool> {
         let (_, actual) = self.capture_conflict_remote(account, entry, credentials, remote).await?;
         Ok(actual == digest)
     }
@@ -345,7 +346,7 @@ impl Engine {
         self.save_conflict_journal(account, entry, journal, "Drive conflict copy saved and verified before replacing original").await
     }
 
-    async fn conflict_name_occupied(&self, account_id: &str, entry: &Entry, credentials: &Credentials) -> Result<bool> {
+    pub(super) async fn conflict_name_occupied(&self, account_id: &str, entry: &Entry, credentials: &Credentials) -> Result<bool> {
         let mut page = None;
         let mut cursors = HashSet::new();
         loop {
@@ -455,7 +456,7 @@ fn same_destination(left: &Entry, right: &Entry) -> bool {
     left.id == right.id && left.name == right.name && left.parents == right.parents && left.mime_type == right.mime_type
 }
 
-fn digest_file(path: &Path) -> Result<String> {
+pub(super) fn digest_file(path: &Path) -> Result<String> {
     let mut file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
     anyhow::ensure!(file.metadata()?.is_file(), "Protected source is not an ordinary file");
     let mut digest = Sha256::new();
@@ -468,7 +469,7 @@ fn digest_file(path: &Path) -> Result<String> {
     Ok(format!("{digest:x}", digest = digest.finalize()))
 }
 
-fn durable_copy(source: &Path, destination: &Path) -> Result<()> {
+pub(super) fn durable_copy(source: &Path, destination: &Path) -> Result<()> {
     if destination.exists() {
         anyhow::ensure!(digest_file(source)? == digest_file(destination)?, "Immutable protected source differs; no overwrite permitted");
         return Ok(());
@@ -485,7 +486,7 @@ fn durable_copy(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_install(source: &Path, destination: &Path) -> Result<()> {
+pub(super) fn atomic_install(source: &Path, destination: &Path) -> Result<()> {
     let temporary = destination.with_extension("conflict-install");
     match fs::remove_file(&temporary) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into()) }
     durable_copy(source, &temporary)?;
@@ -494,7 +495,7 @@ fn atomic_install(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish_resolved(account: &mut Account, entry_id: &str, generation: u64, remote: RemoteFile) {
+pub(super) fn publish_resolved(account: &mut Account, entry_id: &str, generation: u64, remote: RemoteFile) {
     let mut local = remote.entry.clone();
     if local.access.is_none() {
         local.access = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id).and_then(|entry| entry.access.clone());

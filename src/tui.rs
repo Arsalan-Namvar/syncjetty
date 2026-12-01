@@ -1,4 +1,4 @@
-use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, Discovery, MountState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Discovery, MountState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -42,6 +42,13 @@ struct ConflictConfirmation {
     choice: ConflictChoice,
     submitting: bool,
 }
+struct DeletionConfirmation {
+    account_id: String,
+    entry_id: String,
+    review: DeletionReview,
+    choice: DeletionChoice,
+    submitting: bool,
+}
 struct View {
     snapshot: Snapshot,
     account: usize,
@@ -57,6 +64,7 @@ struct View {
     conflict_selected: usize,
     conflict_scroll: usize,
     conflict_confirmation: Option<ConflictConfirmation>,
+    deletion_confirmation: Option<DeletionConfirmation>,
     namespace_confirmation: Option<(String, String, crate::RemoteFile, bool)>,
     conflict_visible: bool,
 }
@@ -98,8 +106,13 @@ impl View {
     fn review_conflict(&mut self, sender: &mpsc::Sender<Command>) {
         if let Some(account) = self.account() {
             if let Some(conflict) = account.conflicts.get(self.conflict_selected) {
-                if account.namespace_changes.iter().any(|change| change.entry_id == conflict.entry_id) { return; }
-                self.send(sender, Command::ReviewConflict { account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone() });
+                let command = if is_deletion_conflict(account, conflict) {
+                    Command::ReviewDeletionConflict { account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone() }
+                } else {
+                    if account.namespace_changes.iter().any(|change| change.entry_id == conflict.entry_id) { return; }
+                    Command::ReviewConflict { account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone() }
+                };
+                self.send(sender, command);
             }
         }
     }
@@ -107,6 +120,21 @@ impl View {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
         if self.conflicts_panel {
             if key.code == KeyCode::Char('q') { return false; }
+            if let Some(confirmation) = self.deletion_confirmation.as_ref() {
+                match key.code {
+                    KeyCode::Esc if !confirmation.submitting => self.deletion_confirmation = None,
+                    KeyCode::Char('y') if !confirmation.submitting => {
+                        if !self.conflict_visible {
+                            self.error = Some("Enlarge terminal to read the complete deletion confirmation; nothing applied".into());
+                        } else {
+                            let command = Command::ResolveDeletionConflict { account_id: confirmation.account_id.clone(), entry_id: confirmation.entry_id.clone(), review: confirmation.review.clone(), choice: confirmation.choice };
+                            if self.send(sender, command) { self.deletion_confirmation.as_mut().unwrap().submitting = true; }
+                        }
+                    }
+                    _ => {},
+                }
+                return true;
+            }
             if let Some((account_id, entry_id, remote, keep_local)) = self.namespace_confirmation.clone() {
                 match key.code {
                     KeyCode::Esc => self.namespace_confirmation = None,
@@ -144,9 +172,26 @@ impl View {
                 KeyCode::PageUp => self.conflict_scroll = self.conflict_scroll.saturating_sub(5),
                 KeyCode::PageDown => self.conflict_scroll = self.conflict_scroll.saturating_add(5),
                 KeyCode::Char('f') => self.review_conflict(sender),
+                KeyCode::Char('x' | 'k') => {
+                    if let Some(account) = self.account() {
+                        if let Some(conflict) = account.conflicts.get(self.conflict_selected).filter(|conflict| is_deletion_conflict(account, conflict)) {
+                            if let Some(review) = &conflict.deletion_review {
+                                self.deletion_confirmation = Some(DeletionConfirmation {
+                                    account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone(), review: review.clone(),
+                                    choice: if key.code == KeyCode::Char('x') { DeletionChoice::DeleteBoth } else { DeletionChoice::KeepEdited }, submitting: false,
+                                });
+                                self.conflict_visible = false;
+                            } else { self.error = Some("Press f to review current deletion and surviving edited file before choosing".into()); }
+                        }
+                    }
+                }
                 KeyCode::Char('l' | 'd' | 'b') => {
                     if let Some(account) = self.account() {
                         if let Some(conflict) = account.conflicts.get(self.conflict_selected) {
+                            if is_deletion_conflict(account, conflict) {
+                                self.error = Some("Deletion versus edit requires x Delete both or k Keep edited file on both; neither choice applies before separate y confirmation".into());
+                                return true;
+                            }
                             if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == conflict.entry_id) {
                                 if matches!(key.code, KeyCode::Char('l' | 'd')) {
                                     if let Some(remote) = &change.observed {
@@ -491,8 +536,84 @@ fn conflict_choice(choice: ConflictChoice) -> &'static str {
     }
 }
 
+fn is_deletion_conflict(account: &Account, conflict: &crate::PendingConflict) -> bool {
+    conflict.deletion_review.is_some()
+        || account.namespace_changes.iter().any(|change| change.entry_id == conflict.entry_id && change.desired.is_none())
+        || ["deletion versus", "move outside"].iter().any(|needle| conflict.reason.as_bytes().windows(needle.len()).any(|part| part.eq_ignore_ascii_case(needle.as_bytes())))
+}
+
+fn deletion_conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(account) = view.account() else { return lines; };
+    let confirming = view.deletion_confirmation.as_ref();
+    let conflict = if let Some(confirmation) = confirming {
+        account.conflicts.iter().find(|conflict| conflict.entry_id == confirmation.entry_id)
+    } else { account.conflicts.get(view.conflict_selected) };
+    wrap(&mut lines, "DELETION VERSUS EDIT | Up/Down select | f review | C/Esc close | q close TUI", width);
+    wrap(&mut lines, &format!("Account: {} ({}) | stable ID: {}", account.identity.email, account.identity.name, account.identity.id), width);
+    wrap(&mut lines, &format!("Local mount: {}", account.mount_path.display()), width);
+    if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut lines, message, width); }
+    let entry_id = confirming.map(|confirmation| confirmation.entry_id.as_str()).or_else(|| conflict.map(|conflict| conflict.entry_id.as_str())).unwrap_or("unknown");
+    wrap(&mut lines, &format!("Selected item ID: {entry_id} | x Delete both / k Keep edited file on both"), width);
+    let mut details = Vec::new();
+    if let Some(conflict) = conflict { wrap(&mut details, &format!("Pending: {}", conflict.reason), width); }
+    let review = confirming.map(|confirmation| &confirmation.review).or_else(|| conflict.and_then(|conflict| conflict.deletion_review.as_ref()));
+    if let Some(review) = review {
+        wrap(&mut details, if review.local_deleted { "Direction: LOCAL deletion versus edited DRIVE file." }
+            else if review.remote.trashed { "Direction: DRIVE deletion (trashed) versus edited LOCAL file." }
+            else { "Direction: DRIVE move outside exposed storage versus edited LOCAL file." }, width);
+        wrap(&mut details, &format!("LOCAL | name: {} | ID: {} | parents: {} | generation: {} | bytes: {} | state: {}",
+            review.local.name, review.local.id, review.local.parents.join(", "), review.local_generation, review.local.size.as_deref().unwrap_or("unknown"),
+            if review.local_deleted { "deleted" } else { "surviving edited file" }), width);
+        if let Some(digest) = &review.local_digest { wrap(&mut details, &format!("LOCAL surviving SHA-256: {digest}"), width); }
+        let remote = &review.remote.file;
+        wrap(&mut details, &format!("DRIVE | name: {} | ID: {} | current parents: {} | version: {} | bytes: {} | modified: {} | validator: {} | trashed: {}",
+            remote.entry.name, remote.entry.id, remote.entry.parents.join(", "), remote.entry.version.as_deref().unwrap_or("unknown"),
+            remote.entry.size.as_deref().unwrap_or("unknown"), remote.entry.modified_time.as_deref().unwrap_or("unknown"), remote.revision, review.remote.trashed), width);
+        if let Some(restored) = &review.restored {
+            wrap(&mut details, &format!("INTERRUPTED RESTORATION | name: {} | ID: {} | parents: {} | version: {} | validator: {}", restored.entry.name, restored.entry.id, restored.entry.parents.join(", "), restored.entry.version.as_deref().unwrap_or("unknown"), restored.revision), width);
+            wrap(&mut details, "Keep edited reapplies the reviewed LOCAL survivor to this restored identity conditionally, replacing its reviewed contents; newer restored edits reject this confirmation.", width);
+        }
+        wrap(&mut details, &format!("Keep edited destination on BOTH sides (original synchronized placement): name: {} | parents: {} | local mount: {}",
+            review.local.name, review.local.parents.join(", "), account.mount_path.display()), width);
+        if review.remote.trashed && review.restored.is_none() {
+            wrap(&mut details, "Keep edited creates a fresh Drive identity at that destination; the local mounted identity is preserved.", width);
+        }
+        wrap(&mut details, &format!("Delete both targets: local item {} and reviewed Drive item {}; PERMANENT deletion, no Trash or recovery copy.", review.local.id, remote.entry.id), width);
+        if let Some(confirmation) = confirming {
+            wrap(&mut details, match confirmation.choice {
+                DeletionChoice::DeleteBoth => "DELETE BOTH: permanently remove the surviving edited file on both sides; no recovery copy.",
+                DeletionChoice::KeepEdited => "KEEP EDITED FILE ON BOTH: cancel the deletion and restore the surviving edited file to the destination above.",
+            }, width);
+            wrap(&mut details, if confirmation.submitting { "Applying confirmed choice; conflict stays pending until all work is durable." }
+                else { "y explicitly confirms THESE states | Esc cancels without applying. Newer edits reject this choice." }, width);
+        } else {
+            wrap(&mut details, "x Delete both | k Keep edited file on both | choice opens a separate confirmation; l/d/b are not deletion choices", width);
+        }
+    } else {
+        wrap(&mut details, "Current deletion review unavailable. f retries review of BOTH sides, including local deletions; no choice can be applied.", width);
+    }
+    if confirming.is_some() {
+        lines.extend(details);
+        view.conflict_visible = width > 0 && lines.len() <= height && lines.iter().all(|line| UnicodeWidthStr::width(line.as_str()) <= width);
+        if !view.conflict_visible {
+            lines.truncate(height.saturating_sub(1));
+            lines.push("Enlarge terminal to read complete deletion confirmation; approval disabled.".into());
+        }
+    } else {
+        let available = height.saturating_sub(lines.len() + 1);
+        let offset = view.conflict_scroll.min(details.len().saturating_sub(available));
+        lines.extend(details.into_iter().skip(offset).take(available));
+        lines.push("PgUp/PgDn details; choices require full confirmation".into());
+    }
+    lines
+}
+
 fn conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     view.conflict_visible = false;
+    if view.deletion_confirmation.is_some() || view.account().is_some_and(|account| account.conflicts.get(view.conflict_selected).is_some_and(|conflict| is_deletion_conflict(account, conflict))) {
+        return deletion_conflict_lines(view, width, height);
+    }
     let mut lines = Vec::new();
     wrap(&mut lines, "CONFLICT RESOLUTION | C/Esc close | Up/Down conflicts | f refresh | PgUp/PgDn details | q close TUI", width);
     let Some(account) = view.account() else { return lines; };
@@ -757,17 +878,17 @@ pub async fn run(client: Client) -> Result<()> {
                 _ = poll.tick() => Command::Snapshot,
             };
             let activation = matches!(command, Command::Activate { .. });
-            let conflict = matches!(command, Command::ResolveConflict { .. });
+            let conflict = matches!(command, Command::ResolveConflict { .. } | Command::ResolveDeletionConflict { .. });
             let result = client.request(command).await;
             if replies.send(Reply { activation, conflict, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, namespace_confirmation: None, conflict_visible: false };
+    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
             while let Ok(reply) = responses.try_recv() {
-                if reply.conflict { view.conflict_confirmation = None; }
+                if reply.conflict { view.conflict_confirmation = None; view.deletion_confirmation = None; }
                 if reply.activation {
                     if let Some(review) = view.review.as_mut() { review.submitting = false; }
                 }

@@ -241,7 +241,7 @@ impl Engine {
                 let mut state = self.0.state.lock().await;
                 if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account) {
                     let conflict = error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Conflict | ProviderError::NotFound));
-                    if conflict && !account.conflicts.iter().any(|c| c.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.clone(), reason: error.to_string(), review: None, journal: None }); }
+                    if conflict && !account.conflicts.iter().any(|c| c.entry_id == id) { account.conflicts.push(PendingConflict { entry_id: id.clone(), reason: error.to_string(), review: None, journal: None, deletion_review: None, deletion_journal: None }); }
                     if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::Unauthorized)) { account.needs_reconnect = true; }
                     if error.downcast_ref::<ProviderError>().is_some_and(|e| matches!(e, ProviderError::PermissionDenied(_))) {
                         let denied_parent = account.uploads.iter().find(|u| u.entry_id == id && u.baseline.is_none()).map(|u| u.parent_id.clone());
@@ -344,6 +344,14 @@ impl Engine {
                 let baseline = upload.baseline.as_ref().ok_or(ProviderError::Conflict)?;
                 if !same_upload_baseline(&remote, baseline) {
                     if baseline.entry.content_revision.is_none() || !discovery::same_content(&remote.entry, &baseline.entry) {
+                        return Err(ProviderError::Conflict.into());
+                    }
+                    let (_, outside) = self.resolve_change_ancestry(account_id, &credentials, vec![MetadataChange { id: remote_id.clone(), entry: Some(remote.entry.clone()), removed: false }]).await?;
+                    if outside.contains(&remote_id) {
+                        let mut state = self.0.state.lock().await;
+                        let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;
+                        if !account.conflicts.iter().any(|c| c.entry_id == entry_id) { account.conflicts.push(PendingConflict { entry_id: entry_id.into(), reason: "Drive move outside streamed scope versus local edit; explicitly choose Delete both or Keep edited file on both".into(), review: None, journal: None, deletion_review: None, deletion_journal: None }); }
+                        state.persist()?;
                         return Err(ProviderError::Conflict.into());
                     }
                     // Only bytes are pending: merge an independent Drive rename/move and use its fresh validator.

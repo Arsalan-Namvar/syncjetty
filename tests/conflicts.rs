@@ -34,6 +34,8 @@ fn credentials(id: &str) -> Credentials {
 #[derive(Clone, Serialize, Deserialize)]
 struct Item { metadata: RemoteFile, bytes: Vec<u8> }
 #[derive(Clone, Serialize, Deserialize)]
+struct Trashed { metadata: RemoteFile, bytes: Vec<u8> }
+#[derive(Clone, Serialize, Deserialize)]
 struct Event { id: String, removed: bool }
 #[derive(Serialize, Deserialize)]
 struct RemoteState {
@@ -41,6 +43,8 @@ struct RemoteState {
     events: BTreeMap<String, Vec<Event>>,
     reserved: HashSet<String>,
     serial: u64,
+    #[serde(default)]
+    trash: BTreeMap<String, BTreeMap<String, Trashed>>,
 }
 
 // This is the external provider boundary. Its optional durable JSON file is the
@@ -59,6 +63,7 @@ struct Cloud {
     release: tokio::sync::Notify,
     crash_marker: Option<PathBuf>,
 }
+const DELETED: usize = 5;
 fn entry(id: &str, name: &str, folder: bool) -> Entry {
     Entry {
         id: id.into(), name: name.into(),
@@ -87,7 +92,7 @@ impl Cloud {
                 }
                 accounts.insert(account.into(), items);
             }
-            RemoteState { accounts, events: BTreeMap::from([("alice".into(), vec![]), ("bob".into(), vec![])]), reserved: HashSet::new(), serial: 0 }
+            RemoteState { accounts, events: BTreeMap::from([("alice".into(), vec![]), ("bob".into(), vec![])]), reserved: HashSet::new(), serial: 0, trash: BTreeMap::new() }
         };
         let cloud = Arc::new(Self {
             state: Mutex::new(state), storage, authorizations: AtomicUsize::new(0),
@@ -162,6 +167,22 @@ impl Cloud {
         state.events.get_mut(account).unwrap().push(Event { id: id.into(), removed: true });
         self.persist(&state);
     }
+    fn trash(&self, account: &str, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let item = state.accounts.get_mut(account).unwrap().remove(id).unwrap();
+        state.trash.entry(account.into()).or_default().insert(id.into(), Trashed { metadata: item.metadata, bytes: item.bytes });
+        state.events.get_mut(account).unwrap().push(Event { id: id.into(), removed: true });
+        self.persist(&state);
+    }
+    fn move_out(&self, account: &str, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let outside = RemoteFile { entry: entry("outside", "Outside", true), revision: "outside-etag".into(), can_edit: true, can_add_children: true };
+        state.accounts.get_mut(account).unwrap().insert("outside".into(), Item { metadata: outside, bytes: vec![] });
+        let item = state.accounts.get_mut(account).unwrap().get_mut(id).unwrap();
+        item.metadata.entry.parents = vec!["outside".into()]; item.metadata.revision = "moved-out".into(); item.metadata.entry.version = Some("moved-out".into());
+        state.events.get_mut(account).unwrap().push(Event { id: id.into(), removed: false });
+        self.persist(&state);
+    }
     async fn pause(&self, stage: usize) {
         if self.gate.compare_exchange(stage, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() { return; }
         if let Some(marker) = &self.crash_marker {
@@ -208,13 +229,41 @@ impl Drive for Cloud {
         let events = events.get(offset..).ok_or(ProviderError::InvalidResponse)?;
         let changes = events.iter().map(|e| MetadataChange {
             id: e.id.clone(), removed: e.removed,
-            entry: state.accounts[&c.access_token].get(&e.id).map(|i| i.metadata.entry.clone()),
+            entry: state.accounts[&c.access_token].get(&e.id).map(|i| i.metadata.entry.clone()).or_else(|| state.trash.get(&c.access_token).and_then(|items| items.get(&e.id)).map(|i| i.metadata.entry.clone())),
         }).collect();
         Ok(ChangesPage { changes, next_page: None, new_start: Some(state.events[&c.access_token].len().to_string()) })
     }
     async fn inspect(&self, c: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         self.access(id)?;
         self.state.lock().unwrap().accounts[&c.access_token].get(id).map(|i| i.metadata.clone()).ok_or(ProviderError::NotFound)
+    }
+    async fn inspect_deletion(&self, c: &Credentials, id: &str) -> Result<DeletionRemote, ProviderError> {
+        self.access(id)?;
+        let state = self.state.lock().unwrap();
+        if let Some(item) = state.trash.get(&c.access_token).and_then(|items| items.get(id)) { return Ok(DeletionRemote { file: item.metadata.clone(), trashed: true }); }
+        Ok(DeletionRemote { file: state.accounts[&c.access_token].get(id).ok_or(ProviderError::NotFound)?.metadata.clone(), trashed: false })
+    }
+    async fn delete_conflict_file(&self, c: &Credentials, expected: &DeletionRemote) -> Result<(), ProviderError> {
+        if self.denied.load(Ordering::SeqCst) { return Err(ProviderError::PermissionDenied("Permanent delete denied".into())); }
+        if self.inspect_deletion(c, &expected.file.entry.id).await? != *expected { return Err(ProviderError::Conflict); }
+        {
+            let mut state = self.state.lock().unwrap();
+            if expected.trashed { state.trash.get_mut(&c.access_token).unwrap().remove(&expected.file.entry.id).unwrap(); }
+            else { state.accounts.get_mut(&c.access_token).unwrap().remove(&expected.file.entry.id).unwrap(); }
+            self.persist(&state);
+        }
+        self.pause(DELETED).await;
+        if self.ambiguous_upload.swap(false, Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
+        Ok(())
+    }
+    async fn mutate_namespace(&self, c: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        if desired.is_none() { self.delete_conflict_file(c, &DeletionRemote { file: expected.clone(), trashed: false }).await?; return Ok(None); }
+        self.access(&expected.entry.id)?;
+        let mut state = self.state.lock().unwrap();
+        let item = state.accounts.get_mut(&c.access_token).unwrap().get_mut(&expected.entry.id).ok_or(ProviderError::NotFound)?;
+        if item.metadata != *expected { return Err(ProviderError::Conflict); }
+        let desired = desired.unwrap(); item.metadata.entry.name = desired.name.clone(); item.metadata.entry.parents = desired.parents.clone(); item.metadata.revision.push_str("-moved");
+        let result = item.metadata.clone(); self.persist(&state); Ok(Some(result))
     }
     async fn reserve_id(&self, c: &Credentials) -> Result<String, ProviderError> {
         let mut state = self.state.lock().unwrap();
@@ -1125,6 +1174,184 @@ async fn reviewed_remote_edit_and_in_scope_move_supports_all_three_choices() {
                 assert_eq!(copies[0].metadata.entry.parents, ["folder"]);
                 assert_eq!(read(mount.join("Folder").join(&copies[0].metadata.entry.name)).await, DRIVE);
             }
+        }
+        assert!(engine.shutdown().await);
+    }
+}
+
+async fn deletion_review(engine: &Engine) -> DeletionReview {
+    let snapshot = engine.command(Command::ReviewDeletionConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.unwrap();
+    account(&snapshot, "alice").conflicts.iter().find(|c| c.entry_id == "existing").unwrap().deletion_review.clone().unwrap()
+}
+async fn deletion_choose(engine: &Engine, review: DeletionReview, choice: DeletionChoice) -> anyhow::Result<Snapshot> {
+    engine.command(Command::ResolveDeletionConflict { account_id: "alice".into(), entry_id: "existing".into(), review, choice }).await
+}
+async fn deletion_fixture(engine: &Engine, cloud: &Cloud, mount: &Path, direction: usize) {
+    assert_eq!(read(mount.join("existing.bin")).await, ORIGINAL);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    if direction == 0 {
+        let from = mount.join("existing.bin"); let outside = mount.parent().unwrap().join("moved-out.bin");
+        tokio::task::spawn_blocking({ let outside = outside.clone(); move || { std::fs::copy(&from, &outside).unwrap(); std::fs::remove_file(from).unwrap(); } }).await.unwrap();
+        assert_eq!(std::fs::read(outside).unwrap(), ORIGINAL);
+        cloud.edit("alice", "existing", DRIVE, None);
+        cloud.move_out("alice", "existing");
+    } else {
+        save(mount.join("existing.bin"), LOCAL).await;
+        if direction == 1 { cloud.trash("alice", "existing"); } else { cloud.move_out("alice", "existing"); }
+    }
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
+    sync(engine, "alice").await; pending(engine, "alice").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletion_choices_cover_offline_move_out_both_directions_and_repeated_restart() {
+    if !fuse_enabled() { return; }
+    for direction in 0..3 { for choice in [DeletionChoice::DeleteBoth, DeletionChoice::KeepEdited] {
+        let temp = tempfile::tempdir().unwrap(); let cloud = Cloud::new(None, None); let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
+        let mut engine = open(&database, &cloud); connect(&engine, "alice", &mount).await;
+        deletion_fixture(&engine, &cloud, &mount, direction).await;
+        for _ in 0..2 {
+            assert!(engine.shutdown().await); drop(engine); engine = open(&database, &cloud);
+            engine.resume_mounts().await.unwrap(); mounted(&engine, "alice").await; pending(&engine, "alice").await;
+        }
+        if direction != 0 { assert_eq!(read(mount.join("existing.bin")).await, LOCAL); }
+        save(mount.join("safe.bin"), SAFE).await; sync(&engine, "alice").await;
+        wait_for(&engine, |_| cloud.item("alice", "safe").bytes == SAFE).await;
+        let token = deletion_review(&engine).await; assert_eq!(token.local_deleted, direction == 0);
+        assert!(engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.is_err(), "two-version path cannot resolve deletion states");
+        deletion_choose(&engine, token, choice).await.unwrap(); resolved(&engine, "alice").await;
+        let state = engine.command(Command::Snapshot).await.unwrap(); assert!(account(&state, "alice").namespace_changes.is_empty());
+        if choice == DeletionChoice::KeepEdited {
+            let bytes = if direction == 0 { DRIVE } else { LOCAL };
+            assert_eq!(read(mount.join("existing.bin")).await, bytes);
+            let files = cloud.named("alice", "existing.bin"); assert_eq!(files.len(), 1); assert_eq!(files[0].bytes, bytes); assert_eq!(files[0].metadata.entry.parents, ["root"]);
+        } else {
+            let path = mount.join("existing.bin"); assert!(tokio::task::spawn_blocking(move || !path.exists()).await.unwrap());
+            assert!(cloud.named("alice", "existing.bin").is_empty());
+            assert!(!cloud.state.lock().unwrap().trash.get("alice").is_some_and(|items| items.contains_key("existing")));
+        }
+        assert_eq!(cloud.item("bob", "existing").bytes, ORIGINAL); assert_eq!(cloud.item("alice", "safe").bytes, SAFE);
+        assert!(engine.shutdown().await);
+    }}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletion_stale_permissions_and_uncertain_delete_never_discard_survivors_or_claim_completion() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap(); let cloud = Cloud::new(None, None); let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
+    let engine = open(&database, &cloud); connect(&engine, "alice", &mount).await; deletion_fixture(&engine, &cloud, &mount, 0).await;
+    let token = deletion_review(&engine).await; cloud.edit("alice", "existing", NEWER, None);
+    assert!(deletion_choose(&engine, token, DeletionChoice::DeleteBoth).await.is_err()); assert_eq!(cloud.item("alice", "existing").bytes, NEWER);
+    let token = deletion_review(&engine).await; cloud.denied.store(true, Ordering::SeqCst);
+    assert!(deletion_choose(&engine, token, DeletionChoice::DeleteBoth).await.is_err()); cloud.denied.store(false, Ordering::SeqCst);
+    assert_eq!(cloud.item("alice", "existing").bytes, NEWER); pending(&engine, "alice").await;
+    let token = deletion_review(&engine).await; cloud.ambiguous_upload.store(true, Ordering::SeqCst);
+    assert!(deletion_choose(&engine, token, DeletionChoice::DeleteBoth).await.is_err()); pending(&engine, "alice").await;
+    assert!(engine.shutdown().await); drop(engine);
+    let engine = open(&database, &cloud); pending(&engine, "alice").await;
+    assert!(engine.command(Command::ReviewDeletionConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.is_err(), "404 cannot prove permanent deletion completion");
+    let state = engine.command(Command::Snapshot).await.unwrap(); let journal = account(&state, "alice").conflicts[0].deletion_journal.as_ref().unwrap();
+    assert_eq!(std::fs::read(temp.path().join("state.cache").join(&journal.source)).unwrap(), NEWER); assert!(!journal.deleted);
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletion_partial_restore_reuses_reserved_identity_after_restart() {
+    if !fuse_enabled() { return; }
+    for (direction, remove_original) in [(1, false), (2, false), (1, true)] {
+        let temp = tempfile::tempdir().unwrap(); let cloud = Cloud::new(None, None); let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
+        let engine = open(&database, &cloud); connect(&engine, "alice", &mount).await; deletion_fixture(&engine, &cloud, &mount, direction).await;
+        let token = deletion_review(&engine).await; cloud.ambiguous_upload.store(true, Ordering::SeqCst);
+        assert!(deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.is_err()); pending(&engine, "alice").await;
+        assert!(engine.shutdown().await); drop(engine); cloud.hide_files.store(false, Ordering::SeqCst);
+        let engine = open(&database, &cloud); engine.resume_mounts().await.unwrap(); mounted(&engine, "alice").await;
+        sync(&engine, "alice").await;
+        let held = pending(&engine, "alice").await;
+        assert!(account(&held, "alice").listings.iter().flat_map(|l| &l.entries).filter(|e| e.name == "existing.bin").all(|e| e.id == "existing"), "discovery must not expose a second writable restoration alias");
+        let token = deletion_review(&engine).await;
+        if direction == 1 {
+            let restored_id = token.restored.as_ref().expect("replacement must be part of the review").entry.id.clone();
+            cloud.edit("alice", &restored_id, NEWER, None);
+            if remove_original { cloud.state.lock().unwrap().trash.get_mut("alice").unwrap().remove("existing"); }
+            assert!(deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.is_err(), "newer restored edit rejects stale approval");
+            assert_eq!(cloud.item("alice", &restored_id).bytes, NEWER);
+            let refreshed = deletion_review(&engine).await;
+            assert_eq!(refreshed.restored.as_ref().unwrap(), &cloud.item("alice", &restored_id).metadata);
+            deletion_choose(&engine, refreshed, DeletionChoice::KeepEdited).await.unwrap();
+        } else {
+            deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.unwrap();
+        }
+        assert_eq!(read(mount.join("existing.bin")).await, LOCAL); let files = cloud.named("alice", "existing.bin"); assert_eq!(files.len(), 1); assert_eq!(files[0].bytes, LOCAL);
+        assert!(engine.shutdown().await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actual_keyboard_tui_resolves_deletion_conflicts_with_separate_confirmation() {
+    if !fuse_enabled() { return; }
+    if let Some(directory) = std::env::var_os("SYNCJETTY_DELETION_TUI_CHILD") {
+        let directory = PathBuf::from(directory); let choice = std::env::var("SYNCJETTY_DELETION_TUI_CHOICE").unwrap();
+        let direction: usize = std::env::var("SYNCJETTY_DELETION_TUI_DIRECTION").unwrap().parse().unwrap();
+        let cloud = Cloud::new(None, None); let daemon = ipc::Daemon::acquire().unwrap(); let engine = open(daemon.state_path(), &cloud); let mount = directory.join("drive");
+        connect(&engine, "alice", &mount).await; deletion_fixture(&engine, &cloud, &mount, direction).await;
+        let shutdown = engine.clone(); let serving = tokio::spawn(daemon.serve(engine));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        let snapshot = ipc::Client::new().unwrap().request(Command::Snapshot).await.unwrap();
+        assert!(account(&snapshot, "alice").conflicts.is_empty());
+        if choice == "k" {
+            let bytes = if direction == 0 { DRIVE } else { LOCAL };
+            assert_eq!(read(mount.join("existing.bin")).await, bytes);
+            let files = cloud.named("alice", "existing.bin"); assert_eq!(files.len(), 1); assert_eq!(files[0].bytes, bytes);
+        } else {
+            assert!(cloud.named("alice", "existing.bin").is_empty());
+            let path = mount.join("existing.bin"); assert!(tokio::task::spawn_blocking(move || !path.exists()).await.unwrap());
+        }
+        assert_eq!(cloud.item("bob", "existing").bytes, ORIGINAL); assert!(shutdown.shutdown().await); serving.abort(); let _ = serving.await; return;
+    }
+    for direction in [0, 1] { for choice in ["x", "k"] {
+        let temp = tempfile::tempdir().unwrap(); let executable = std::env::current_exe().unwrap(); let directory = temp.path().to_owned();
+        let output = tokio::task::spawn_blocking(move || std::process::Command::new("python3").arg("tests/support/deletion_conflicts.py").arg(executable).arg(directory).arg(choice).arg(direction.to_string()).output().unwrap()).await.unwrap();
+        assert!(output.status.success(), "deletion TUI {direction}/{choice}:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_deletion_resolution_child() {
+    let Some(directory) = std::env::var_os("SYNCJETTY_DELETION_CRASH_CHILD") else { return; };
+    let directory = PathBuf::from(directory); let stage: usize = std::env::var("SYNCJETTY_DELETION_CRASH_STAGE").unwrap().parse().unwrap();
+    let cloud = Cloud::new(Some(directory.join("provider.json")), Some(directory.join("provider-boundary")));
+    let engine = open(&directory.join("state.sqlite"), &cloud); let mount = directory.join("drive"); connect(&engine, "alice", &mount).await;
+    deletion_fixture(&engine, &cloud, &mount, if stage == DELETED { 0 } else { 1 }).await;
+    let token = deletion_review(&engine).await; cloud.gate.store(stage, Ordering::SeqCst);
+    deletion_choose(&engine, token, if stage == DELETED { DeletionChoice::DeleteBoth } else { DeletionChoice::KeepEdited }).await.unwrap();
+    panic!("resolution unexpectedly escaped crash boundary");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletion_process_death_preserves_pending_sources_and_recovers_verified_create() {
+    if !fuse_enabled() { return; }
+    for stage in [CREATED, DELETED] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "interrupted_deletion_resolution_child", "--nocapture"])
+            .env("SYNCJETTY_DELETION_CRASH_CHILD", temp.path()).env("SYNCJETTY_DELETION_CRASH_STAGE", stage.to_string()).spawn().unwrap();
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if temp.path().join("provider-boundary").exists() { return; }
+                if let Some(status) = child.try_wait().unwrap() { panic!("deletion child exited before boundary: {status}"); }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        child.kill().unwrap(); assert!(!child.wait().unwrap().success());
+        assert!(std::process::Command::new("fusermount3").args(["-u", "-z"]).arg(temp.path().join("drive")).status().unwrap().success()); reached.unwrap();
+        let cloud = Cloud::new(Some(temp.path().join("provider.json")), None); let engine = open(&temp.path().join("state.sqlite"), &cloud);
+        let snapshot = pending(&engine, "alice").await; let journal = account(&snapshot, "alice").conflicts[0].deletion_journal.clone().unwrap();
+        assert_eq!(std::fs::read(temp.path().join("state.cache").join(journal.source)).unwrap(), if stage == DELETED { DRIVE } else { LOCAL });
+        if stage == CREATED {
+            engine.resume_mounts().await.unwrap(); mounted(&engine, "alice").await;
+            let token = deletion_review(&engine).await; deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.unwrap();
+            assert_eq!(read(temp.path().join("drive/existing.bin")).await, LOCAL); assert_eq!(cloud.named("alice", "existing.bin").len(), 1);
+        } else {
+            assert!(engine.command(Command::ReviewDeletionConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.is_err()); pending(&engine, "alice").await;
         }
         assert!(engine.shutdown().await);
     }

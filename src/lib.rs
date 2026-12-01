@@ -273,6 +273,39 @@ pub struct ConflictReview {
     pub remote: RemoteFile,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct DeletionRemote {
+    pub file: RemoteFile,
+    pub trashed: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum DeletionChoice { DeleteBoth, KeepEdited }
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct DeletionReview {
+    pub account_id: String,
+    pub local: Entry,
+    pub local_generation: u64,
+    pub local_digest: Option<String>,
+    pub remote: DeletionRemote,
+    #[serde(default)]
+    pub restored: Option<RemoteFile>,
+    pub local_deleted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct DeletionJournal {
+    pub choice: DeletionChoice,
+    pub original: DeletionReview,
+    pub source: String,
+    pub digest: String,
+    pub destination: Entry,
+    pub attempted: bool,
+    pub result: Option<RemoteFile>,
+    pub deleted: bool,
+}
+
 /// Durable intent and immutable sources survive uncertain provider completion.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ConflictJournal {
@@ -309,6 +342,10 @@ pub struct PendingConflict {
     pub review: Option<ConflictReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<ConflictJournal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_review: Option<DeletionReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_journal: Option<DeletionJournal>,
 }
 
 /// Acknowledged local namespace intent, distinct from cache eviction.
@@ -395,6 +432,8 @@ pub enum Command {
     SyncNow { account_id: String },
     ReviewConflict { account_id: String, entry_id: String },
     ResolveConflict { account_id: String, entry_id: String, review: ConflictReview, choice: ConflictChoice },
+    ReviewDeletionConflict { account_id: String, entry_id: String },
+    ResolveDeletionConflict { account_id: String, entry_id: String, review: DeletionReview, choice: DeletionChoice },
     RenameLocal { account_id: String, entry_id: String, parent_id: String, name: String, replace: bool },
     DeleteLocal { account_id: String, entry_id: String },
     ResolveNamespace { account_id: String, entry_id: String, remote: RemoteFile, keep_local: bool },
@@ -484,6 +523,15 @@ pub trait Drive: Send + Sync {
     }
     async fn inspect(&self, _credentials: &Credentials, _entry_id: &str) -> Result<RemoteFile, ProviderError> {
         Err(ProviderError::Configuration("Provider write inspection unavailable".into()))
+    }
+    /// Inspect a present or positively trashed identity; 404 remains uncertainty.
+    async fn inspect_deletion(&self, credentials: &Credentials, id: &str) -> Result<DeletionRemote, ProviderError> {
+        Ok(DeletionRemote { file: self.inspect(credentials, id).await?, trashed: false })
+    }
+    async fn delete_conflict_file(&self, credentials: &Credentials, expected: &DeletionRemote) -> Result<(), ProviderError> {
+        if expected.trashed { return Err(ProviderError::Configuration("Trashed-file permanent deletion unavailable for this provider".into())); }
+        if self.mutate_namespace(credentials, &expected.file, None).await?.is_some() { return Err(ProviderError::InvalidResponse); }
+        Ok(())
     }
     async fn reserve_id(&self, _credentials: &Credentials) -> Result<String, ProviderError> {
         Err(ProviderError::Configuration("Provider identity reservation unavailable".into()))

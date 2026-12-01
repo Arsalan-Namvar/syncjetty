@@ -13,6 +13,8 @@ mod discovery;
 mod shared_drives;
 #[path = "conflicts.rs"]
 mod conflicts;
+#[path = "deletion_conflicts.rs"]
+mod deletion_conflicts;
 #[path = "namespace.rs"]
 mod namespace;
 use discovery::{apply_observations, reconcile_observed_entry};
@@ -209,6 +211,14 @@ impl Engine {
             },
             Command::ResolveConflict { account_id, entry_id, review, choice } => {
                 drop(state); self.conflict_owned(account_id, entry_id, Some((review, choice))).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::ReviewDeletionConflict { account_id, entry_id } => {
+                drop(state); self.deletion_conflict_owned(account_id, entry_id, None).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::ResolveDeletionConflict { account_id, entry_id, review, choice } => {
+                drop(state); self.deletion_conflict_owned(account_id, entry_id, Some((review, choice))).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::SetOffline { account_id, offline } => {

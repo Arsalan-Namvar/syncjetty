@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, UploadRequest};
+use crate::{ChangesPage, CredentialStore, Credentials, DeletionRemote, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, SharedDrive, SharedDrivesPage, UploadRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -262,6 +262,10 @@ impl Google {
     }
 
     async fn remote_metadata(&self, credentials: &Credentials, entry_id: &str) -> Result<InspectedFile, ProviderError> {
+        self.remote_metadata_with_trash(credentials, entry_id, false).await
+    }
+
+    async fn remote_metadata_with_trash(&self, credentials: &Credentials, entry_id: &str, allow_trashed: bool) -> Result<InspectedFile, ProviderError> {
         if credentials.access_token.is_empty() {
             return Err(ProviderError::Unauthorized);
         }
@@ -273,7 +277,7 @@ impl Google {
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .query(&[("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")])
             .policy_send().await?;
-        inspected_response(response, entry_id).await
+        inspected_response_with_trash(response, entry_id, allow_trashed).await
     }
 
     async fn completed_upload(&self, credentials: &Credentials, response: Response, request: &UploadRequest,
@@ -371,6 +375,41 @@ impl Drive for Google {
     async fn inspect(&self, credentials: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {
         Ok(self.remote_metadata(credentials, entry_id).await?.remote)
     }
+    async fn inspect_deletion(&self, credentials: &Credentials, entry_id: &str) -> Result<DeletionRemote, ProviderError> {
+        let current = self.remote_metadata_with_trash(credentials, entry_id, true).await?;
+        if !ordinary_file(&current.remote.entry.mime_type) {
+            return Err(ProviderError::Configuration("Deletion conflict resolution supports ordinary files only; folders, shortcuts and native Google documents remain held.".into()));
+        }
+        Ok(DeletionRemote { file: current.remote, trashed: current.trashed })
+    }
+
+    async fn delete_conflict_file(&self, credentials: &Credentials, expected: &DeletionRemote) -> Result<(), ProviderError> {
+        if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
+        if !valid_id(&expected.file.entry.id) { return Err(ProviderError::InvalidResponse); }
+        if !strong_revision(&expected.file.revision) { return Err(missing_revision()); }
+        if !ordinary_file(&expected.file.entry.mime_type) {
+            return Err(ProviderError::Configuration("Deletion conflict resolution supports ordinary files only; folders, shortcuts and native Google documents remain held.".into()));
+        }
+        // Revalidate the exact reviewed state, including Trash and namespace.
+        // Missing identity/access is never evidence that deletion succeeded.
+        let current = self.remote_metadata_with_trash(credentials, &expected.file.entry.id, true).await?;
+        if current.trashed != expected.trashed || current.remote.revision != expected.file.revision
+            || current.remote.entry != expected.file.entry
+        {
+            return Err(ProviderError::Conflict);
+        }
+        if !current.can_delete {
+            return Err(ProviderError::PermissionDenied("Google does not permit permanently deleting this item. Trashing or removing access is not a substitute.".into()));
+        }
+        let response = check_drive_response(self.client.delete(format!("{}/files/{}", self.metadata_url(), expected.file.entry.id))
+            .bearer_auth(&credentials.access_token)
+            .header(reqwest::header::IF_MATCH, &expected.file.revision)
+            .query(&[("supportsAllDrives", "true")])
+            .policy_send().await?).await?;
+        if response.status() != StatusCode::NO_CONTENT { return Err(ProviderError::InvalidResponse); }
+        Ok(())
+    }
+
 
     async fn mutate_namespace(&self, credentials: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
         if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
@@ -1160,6 +1199,10 @@ struct V2Labels { trashed: bool }
 
 impl V2Metadata {
     fn into_inspected(self, expected_id: &str) -> Result<InspectedFile, ProviderError> {
+        self.into_inspected_with_trash(expected_id, false)
+    }
+
+    fn into_inspected_with_trash(self, expected_id: &str, allow_trashed: bool) -> Result<InspectedFile, ProviderError> {
         if self.drive_id.as_deref().is_some_and(|id| !valid_id(id)) { return Err(ProviderError::InvalidResponse); }
         let revision = self.etag.filter(|etag| strong_revision(etag)).ok_or_else(missing_revision)?;
         InspectedMetadata {
@@ -1168,7 +1211,7 @@ impl V2Metadata {
                 modified_time: self.modified_date, size: self.file_size, version: self.version,
                 trashed: self.labels.trashed, sha256_checksum: self.sha256_checksum, md5_checksum: self.md5_checksum,
                 shared_with_me: None, shared_with_me_time: None, owners: vec![], capabilities: Some(self.capabilities) },
-        }.into_inspected(expected_id, revision).map(|mut inspected| {
+        }.into_inspected_with_trash(expected_id, revision, allow_trashed).map(|mut inspected| {
             inspected.remote.entry.access = None;
             inspected.drive_id = self.drive_id;
             inspected
@@ -1202,6 +1245,7 @@ struct WriteCapabilities {
 
 struct InspectedFile {
     remote: RemoteFile,
+    trashed: bool,
     drive_id: Option<String>,
     can_rename: bool,
     can_delete: bool,
@@ -1210,7 +1254,7 @@ struct InspectedFile {
 }
 
 impl InspectedMetadata {
-    fn into_inspected(self, expected_id: &str, revision: String) -> Result<InspectedFile, ProviderError> {
+    fn into_inspected_with_trash(self, expected_id: &str, revision: String, allow_trashed: bool) -> Result<InspectedFile, ProviderError> {
         if self.file.id != expected_id || !valid_id(&self.file.id) || self.file.mime_type.is_empty()
             || self.file.parents.iter().any(|parent| !valid_id(parent))
             || self.file.version.as_deref().is_none_or(|version| !decimal(version))
@@ -1219,7 +1263,7 @@ impl InspectedMetadata {
         {
             return Err(ProviderError::InvalidResponse);
         }
-        if self.file.trashed {
+        if self.file.trashed && !allow_trashed {
             return Err(ProviderError::NotFound);
         }
         let can_edit = self.file.capabilities.as_ref().is_some_and(|caps| {
@@ -1231,22 +1275,28 @@ impl InspectedMetadata {
         let can_delete = capabilities.is_some_and(|caps| caps.can_delete);
         let can_move_within_drive = capabilities.is_some_and(|caps| caps.can_move_item_within_drive);
         let can_move_out_of_drive = capabilities.is_some_and(|caps| caps.can_move_item_out_of_drive);
+        let trashed = self.file.trashed;
         let entry = self.file.into_entry();
         Ok(InspectedFile {
             remote: RemoteFile { entry, revision, can_edit, can_add_children },
+            trashed,
             drive_id: None, can_rename, can_delete, can_move_within_drive, can_move_out_of_drive,
         })
     }
 }
 
 async fn inspected_response(response: Response, expected_id: &str) -> Result<InspectedFile, ProviderError> {
+    inspected_response_with_trash(response, expected_id, false).await
+}
+
+async fn inspected_response_with_trash(response: Response, expected_id: &str, allow_trashed: bool) -> Result<InspectedFile, ProviderError> {
     let response = check_drive_response(response).await?;
     if response.status() != StatusCode::OK {
         return Err(ProviderError::InvalidResponse);
     }
     let body = bounded_body(response, MAX_METADATA_RESPONSE).await?;
     let metadata: V2Metadata = serde_json::from_slice(&body).map_err(|_| ProviderError::InvalidResponse)?;
-    metadata.into_inspected(expected_id)
+    metadata.into_inspected_with_trash(expected_id, allow_trashed)
 }
 
 fn strong_revision(revision: &str) -> bool {
@@ -2146,6 +2196,136 @@ mod upload_tests {
         delete.bytes = Some(vec![]);
         delete.status = status;
         delete
+    }
+
+    #[tokio::test]
+    async fn deletion_inspection_preserves_trash_and_ordinary_inspect_rejects_it() {
+        let mut metadata = namespace_metadata(false);
+        metadata["labels"]["trashed"] = json!(true);
+        let (google, server) = transport(vec![
+            step("GET", "/upload/drive/v3/files/reserved-id", metadata.clone()),
+            step("GET", "/upload/drive/v3/files/reserved-id", metadata),
+        ]).await;
+        let reviewed = google.inspect_deletion(&credentials(), "reserved-id").await.unwrap();
+        assert!(reviewed.trashed);
+        assert_eq!(reviewed.file.revision, "\"etag-7\"");
+        assert_eq!(reviewed.file.entry.name, "note.txt");
+        assert!(matches!(google.inspect(&credentials(), "reserved-id").await, Err(ProviderError::NotFound)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletion_conflict_permanently_deletes_reviewed_trashed_or_moved_edited_file() {
+        for trashed in [false, true] {
+            let mut metadata = namespace_metadata(false);
+            metadata["labels"]["trashed"] = json!(trashed);
+            metadata["title"] = json!("edited.txt");
+            metadata["parents"] = json!([{"id":"moved-parent"}]);
+            metadata["capabilities"]["canEdit"] = json!(false);
+            metadata["capabilities"]["canModifyContent"] = json!(false);
+            metadata["capabilities"]["canTrash"] = json!(false);
+            let (google, server) = transport(vec![
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata.clone()),
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata), namespace_delete(204),
+            ]).await;
+            let reviewed = google.inspect_deletion(&credentials(), "reserved-id").await.unwrap();
+            assert_eq!(reviewed.trashed, trashed);
+            assert_eq!(reviewed.file.entry.name, "edited.txt");
+            assert_eq!(reviewed.file.entry.parents, ["moved-parent"]);
+            google.delete_conflict_file(&credentials(), &reviewed).await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_conflict_rejects_stale_review_and_missing_or_weak_etags() {
+        for case in ["revision", "name", "parent", "content", "trash", "missing-etag", "weak-etag", "404"] {
+            let metadata = namespace_metadata(false);
+            let mut current = metadata.clone();
+            match case {
+                "revision" => current["etag"] = json!("\"changed\""),
+                "name" => current["title"] = json!("other.txt"),
+                "parent" => current["parents"] = json!([{"id":"other"}]),
+                "content" => current["sha256Checksum"] = json!("0".repeat(64)),
+                "trash" => current["labels"]["trashed"] = json!(true),
+                "missing-etag" => current["etag"] = Value::Null,
+                "weak-etag" => current["etag"] = json!("W/\"weak\""),
+                "404" => {},
+                _ => unreachable!(),
+            }
+            let mut revalidate = step("GET", "/upload/drive/v3/files/reserved-id", current);
+            if case == "404" { revalidate.status = 404; }
+            let (google, server) = transport(vec![
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata), revalidate,
+            ]).await;
+            let reviewed = google.inspect_deletion(&credentials(), "reserved-id").await.unwrap();
+            let result = google.delete_conflict_file(&credentials(), &reviewed).await;
+            assert!(match case {
+                "missing-etag" | "weak-etag" => matches!(result, Err(ProviderError::Configuration(_))),
+                "404" => matches!(result, Err(ProviderError::NotFound)),
+                _ => matches!(result, Err(ProviderError::Conflict)),
+            }, "{case}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_conflict_requires_delete_permission_without_trash_substitution() {
+        for trashed in [false, true] {
+            let mut metadata = namespace_metadata(false);
+            metadata["labels"]["trashed"] = json!(trashed);
+            metadata["capabilities"]["canDelete"] = json!(false);
+            metadata["capabilities"]["canTrash"] = json!(true);
+            metadata["capabilities"]["canRemoveMyDrive"] = json!(true);
+            let (google, server) = transport(vec![
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata.clone()),
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata),
+            ]).await;
+            let reviewed = google.inspect_deletion(&credentials(), "reserved-id").await.unwrap();
+            assert!(matches!(google.delete_conflict_file(&credentials(), &reviewed).await,
+                Err(ProviderError::PermissionDenied(_))));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_conflict_delete_errors_never_become_success() {
+        for status in [403, 404, 412, 500, 200] {
+            let mut metadata = namespace_metadata(false);
+            metadata["labels"]["trashed"] = json!(true);
+            let mut delete = namespace_delete(status);
+            delete.response = json!({"error":{"errors":[{"reason":"insufficientFilePermissions"}]}});
+            let (google, server) = transport(vec![
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata.clone()),
+                step("GET", "/upload/drive/v3/files/reserved-id", metadata), delete,
+            ]).await;
+            let reviewed = google.inspect_deletion(&credentials(), "reserved-id").await.unwrap();
+            let result = google.delete_conflict_file(&credentials(), &reviewed).await;
+            assert!(match status {
+                403 => matches!(result, Err(ProviderError::PermissionDenied(_))),
+                404 => matches!(result, Err(ProviderError::NotFound)),
+                412 => matches!(result, Err(ProviderError::Conflict)),
+                500 => matches!(result, Err(ProviderError::Unavailable)),
+                200 => matches!(result, Err(ProviderError::InvalidResponse)),
+                _ => unreachable!(),
+            }, "{status}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_conflict_never_inspects_or_deletes_folders_as_ordinary_files() {
+        for mime in ["application/vnd.google-apps.folder", "application/vnd.google-apps.shortcut", "application/vnd.google-apps.document"] {
+            let mut metadata = namespace_metadata(true);
+            metadata["mimeType"] = json!(mime);
+            let baseline = DeletionRemote { file: namespace_baseline(&metadata), trashed: false };
+            let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata)]).await;
+            assert!(matches!(google.inspect_deletion(&credentials(), "reserved-id").await,
+                Err(ProviderError::Configuration(_))));
+            assert!(matches!(google.delete_conflict_file(&credentials(), &baseline).await,
+                Err(ProviderError::Configuration(_))));
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

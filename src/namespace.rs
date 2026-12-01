@@ -25,6 +25,14 @@ fn same_review(left: &Entry, right: &Entry) -> bool {
     same_upload_metadata(left, right) && left.version == right.version && left.content_revision == right.content_revision
 }
 
+// Capabilities and resource versions may change without changing the state the
+// user asked to organize/remove. Only a content checksum (not a fresh ETag)
+// proves ordinary-file bytes unchanged; the mutation still uses the fresh tag.
+fn same_intent_state(left: &Entry, right: &Entry) -> bool {
+    same_upload_metadata(left, right)
+        && (left.is_folder() || (left.content_revision.is_some() && right.content_revision.is_some() && discovery::same_content(left, right)))
+}
+
 fn protected(account: &Account, id: &str) -> bool {
     id == account.identity.root_id || id == SHARED_FOLDER_ID || id == SHARED_DRIVES_ROOT
         || account.shared_drives.iter().any(|drive| drive.id == id)
@@ -132,7 +140,13 @@ impl Engine {
             if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
             if let Err(error) = self.namespace_one(account_id, &id).await {
                 let mut state = self.0.state.lock().await;
-                if let Some(change) = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).and_then(|account| account.namespace_changes.iter_mut().find(|change| change.entry_id == id)) { change.error = Some(format!("{error:#}")); }
+                if let Some(change) = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).and_then(|account| account.namespace_changes.iter_mut().find(|change| change.entry_id == id)) {
+                    change.error = Some(match error.downcast_ref::<ProviderError>() {
+                        Some(ProviderError::PermissionDenied(_)) => format!("{error}. Ask the owner to restore the requested permission, then sync to revalidate and retry. Accepted intent remains pending; no substitute action is authorized."),
+                        Some(ProviderError::NotFound) => "Drive identity or parent is missing or no longer visible. Restore access, then sync to revalidate; absence does not confirm deletion. Accepted intent remains pending.".into(),
+                        _ => format!("{error:#}"),
+                    });
+                }
                 state.snapshot.notice = Some(format!("Namespace work held: {error:#}"));
                 let _ = state.persist();
             }
@@ -221,8 +235,11 @@ impl Engine {
         self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &root)).await?;
         for parent in &parents { self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, parent)).await?; }
         let current = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &original.id)).await?;
-        // Read-only capability changes can advance Drive versions, never content authority.
-        let baseline_matches = change.baseline.as_ref().map_or_else(|| same_review(&current.entry, &original), |baseline| current.revision == baseline.revision && same_review(&current.entry, &baseline.entry));
+        // Permission-only changes are recoverable without an overwrite choice.
+        // Changed bytes/placement, or missing content evidence, still conflict.
+        let baseline = change.baseline.as_ref().map_or(&original, |baseline| &baseline.entry);
+        let baseline_matches = change.baseline.as_ref().map_or_else(|| same_review(&current.entry, &original), |baseline| current.revision == baseline.revision && same_review(&current.entry, &baseline.entry))
+            || same_intent_state(&current.entry, baseline);
         let completed = change.attempted && desired.as_ref().is_some_and(|desired| current.entry.id == desired.id && current.entry.name == desired.name && current.entry.parents == desired.parents && discovery::same_content(&current.entry, &original));
         if !baseline_matches && !completed {
             let mut state = self.0.state.lock().await;
@@ -233,11 +250,15 @@ impl Engine {
             state.persist()?;
             anyhow::bail!("Drive changed since the local operation; pending conflict preserves remote content");
         }
+        anyhow::ensure!(desired.is_some() || !current.entry.is_folder(), "Folder deletion held: Drive cannot atomically guarantee emptiness; restoring permissions does not authorize recursive deletion. Remote completion is unconfirmed.");
         let result = if completed { Some(current) } else {
             if let Some(desired) = &desired {
-                let parent = &desired.parents[0];
-                let target = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, parent)).await?;
-                anyhow::ensure!(target.entry.is_folder() && target.can_add_children, "Destination folder does not permit placement; pending work retained");
+                if desired.parents != current.entry.parents {
+                    let parent = &desired.parents[0];
+                    let target = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, parent)).await?;
+                    if !target.entry.is_folder() { return Err(ProviderError::Conflict.into()); }
+                    if !target.can_add_children { return Err(ProviderError::PermissionDenied("Destination folder no longer permits moves. Ask its owner to restore add permission, then sync to revalidate and retry; the requested move remains pending.".into()).into()); }
+                }
             }
             {
                 let mut state = self.0.state.lock().await;

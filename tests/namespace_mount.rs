@@ -81,8 +81,10 @@ async fn mounted_rename_move_delete_and_external_mv_preserve_identity_and_bytes(
         assert!(std::process::Command::new("mv").arg(mount.join("destination/moved.bin")).arg(&external).status().unwrap().success());
         assert_eq!(std::fs::read(&external).unwrap(), b"payload"); assert!(!mount.join("destination/moved.bin").exists());
         std::fs::remove_dir(mount.join("destination/renamed-folder")).unwrap();
-    }}).await.unwrap(); sync(&engine).await;
-    assert!(!cloud.items.lock().unwrap().contains_key("file")); assert!(!cloud.items.lock().unwrap().contains_key("folder")); assert!(engine.shutdown().await);
+    }}).await.unwrap(); engine.command(Command::SyncNow { account_id: "test".into() }).await.unwrap();
+    let held = wait(&engine, |s| s.accounts[0].namespace_changes.iter().any(|change| change.entry_id == "folder" && change.error.is_some())).await;
+    assert!(held.accounts[0].namespace_changes.iter().all(|change| change.entry_id == "folder"));
+    assert!(!cloud.items.lock().unwrap().contains_key("file")); assert!(cloud.items.lock().unwrap().contains_key("folder")); assert!(engine.shutdown().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -95,14 +97,14 @@ async fn offline_namespace_survives_restart_and_changed_or_denied_deletes_remain
     assert_eq!(engine.command(Command::Snapshot).await.unwrap().accounts[0].namespace_changes.len(), 2); assert!(engine.shutdown().await); drop(engine);
     let engine = open(&database, &cloud); assert_eq!(engine.command(Command::Snapshot).await.unwrap().accounts[0].namespace_changes.len(), 2); engine.resume_mounts().await.unwrap(); mounted(&engine).await;
     tokio::task::spawn_blocking({ let mount = mount.clone(); move || { assert!(mount.join("renamed-folder").is_dir()); assert!(!mount.join("file.bin").exists()); } }).await.unwrap();
-    { let mut items = cloud.items.lock().unwrap(); items.get_mut("file").unwrap().0.revision = "\"external-edit\"".into(); items.get_mut("file").unwrap().1 = b"remote edit".to_vec(); }
+    { let mut items = cloud.items.lock().unwrap(); let (remote, bytes) = items.get_mut("file").unwrap(); remote.revision = "\"external-edit\"".into(); remote.entry.content_revision = Some("edited-content".into()); remote.entry.size = Some("11".into()); *bytes = b"remote edit".to_vec(); }
     cloud.offline.store(false, Ordering::SeqCst); engine.command(Command::SyncNow { account_id: "test".into() }).await.unwrap();
     let held = wait(&engine, |s| s.accounts[0].namespace_changes.iter().any(|c| c.entry_id == "file" && c.error.is_some())).await;
     assert!(held.accounts[0].namespace_changes.iter().any(|c| c.entry_id == "file" && c.desired.is_none())); assert_eq!(cloud.items.lock().unwrap()["file"].1, b"remote edit");
     cloud.deny.store(true, Ordering::SeqCst);
     tokio::task::spawn_blocking({ let mount = mount.clone(); move || std::fs::remove_dir(mount.join("destination")).unwrap() }).await.unwrap();
     engine.command(Command::SyncNow { account_id: "test".into() }).await.unwrap();
-    wait(&engine, |s| s.accounts[0].namespace_changes.iter().any(|c| c.entry_id == "destination" && c.error.as_ref().is_some_and(|e| e.contains("forbidden") || e.contains("permission")))).await;
+    wait(&engine, |s| s.accounts[0].namespace_changes.iter().any(|c| c.entry_id == "destination" && c.error.as_ref().is_some_and(|e| e.contains("Folder deletion held")))) .await;
     assert!(cloud.items.lock().unwrap().contains_key("destination")); assert!(engine.shutdown().await);
 }
 

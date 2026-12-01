@@ -25,6 +25,11 @@ fn hold_conflict(account: &mut Account, id: &str, reason: &str) {
 }
 
 pub(super) fn reconcile_observed_entry(account: &mut Account, entry: &mut Entry) {
+    let local_id = mount_entry_id(account, &entry.id).to_owned();
+    if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == local_id) {
+        *entry = change.desired.as_ref().unwrap_or(&change.original).clone();
+        return;
+    }
     if let Some(index) = account.uploads.iter().position(|upload| upload.remote_id.as_deref() == Some(&entry.id)) {
         let upload = &account.uploads[index];
         if account.conflicts.iter().any(|conflict| conflict.entry_id == upload.entry_id) {
@@ -81,6 +86,10 @@ pub(super) fn scope_held(account: &Account, id: &str) -> bool {
 }
 
 fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
+    if account.namespace_changes.iter().any(|change| affected_entries(account, id).contains(&change.entry_id)) {
+        account.discovery_holds.insert(id.into(), "Remote disappearance overlaps pending local namespace work; current access/state must be confirmed".into());
+        return;
+    }
     let affected = affected_entries(account, id);
     let pending = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id)
         && !matches!(upload.state, UploadState::Uploaded)).map(|upload| upload.entry_id.clone()).collect::<Vec<_>>();
@@ -151,6 +160,9 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
         if let Some(previous) = &previous {
             if same_content(previous, &entry) {
                 for download in account.downloads.iter_mut().filter(|download| download.entry_id == id) {
+                    for cached in account.cached_entries.iter_mut().filter(|cached| cached.id == id && cached.version == download.version) {
+                        cached.version = entry.version.clone();
+                    }
                     download.version = entry.version.clone();
                 }
             }
@@ -183,6 +195,8 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
             }
         }
     }
+    let deleted = account.namespace_changes.iter().filter(|change| change.desired.is_none()).map(|change| change.entry_id.as_str()).collect::<HashSet<_>>();
+    for listing in &mut account.listings { listing.entries.retain(|entry| !deleted.contains(entry.id.as_str())); }
     for listing in &mut account.listings { listing.refresh_namespace(); }
 }
 

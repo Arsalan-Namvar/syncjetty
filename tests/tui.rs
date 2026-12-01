@@ -331,3 +331,55 @@ fn shared_folders_on_real_terminal() {
         .env("SYNCJETTY_TEST_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
+
+#[tokio::test]
+async fn pending_namespace_intent_is_visible_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_NAMESPACE_TUI_CHILD").is_some() {
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(DriveFixture(AtomicUsize::new(2), AtomicUsize::new(0))), credentials: Arc::new(Keyring::default()) }).unwrap();
+        engine.command(Command::Connect { reconnect: None }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while engine.command(Command::Snapshot).await.unwrap().accounts.is_empty() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        engine.command(Command::Activate { account_id: "alice".into(), mount_path: std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("mount"), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+        engine.command(Command::Browse { account_id: "alice".into(), folder_id: "my-root".into(), more: false }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !engine.command(Command::Snapshot).await.unwrap().accounts[0].listings.iter().any(|listing| listing.folder_id == "my-root" && listing.entries.iter().any(|entry| entry.id == "folder")) { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        engine.command(Command::Browse { account_id: "alice".into(), folder_id: "folder".into(), more: false }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !engine.command(Command::Snapshot).await.unwrap().accounts[0].listings.iter().any(|listing| listing.folder_id == "folder" && listing.state == Discovery::Complete) { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        engine.command(Command::RenameLocal { account_id: "alice".into(), entry_id: "nested".into(), parent_id: "folder".into(), name: "renamed-offline.txt".into(), replace: false }).await.unwrap();
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        assert!(engine.shutdown().await); serve.abort(); return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"
+import errno, fcntl, os, pathlib, pty, select, signal, struct, subprocess, sys, termios, time
+root = pathlib.Path(sys.argv[2]); runtime = root / 'runtime'; runtime.mkdir(mode=0o700)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 45, 180, 0, 0))
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / 'state'), SYNCJETTY_OPENER_ROOT=str(root))
+process = subprocess.Popen([sys.argv[1], '--exact', 'pending_namespace_intent_is_visible_on_real_terminal', '--nocapture'], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+os.close(slave); buffer = b''
+try:
+    deadline = time.monotonic() + 8
+    while b'Pending namespace changes' not in buffer or b'renamed-offline.txt' not in buffer:
+        if time.monotonic() > deadline: raise AssertionError(buffer.decode(errors='replace'))
+        if select.select([master], [], [], .05)[0]:
+            try: part = os.read(master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO: part = b''
+                else: raise
+            if not part: raise AssertionError(buffer.decode(errors='replace'))
+            buffer += part
+    os.write(master, b'q'); assert process.wait(timeout=5) == 0
+finally:
+    if process.poll() is None: os.killpg(process.pid, signal.SIGKILL); process.wait()
+    os.close(master)
+"#;
+    let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path()).env("SYNCJETTY_NAMESPACE_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}

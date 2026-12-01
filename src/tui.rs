@@ -57,6 +57,7 @@ struct View {
     conflict_selected: usize,
     conflict_scroll: usize,
     conflict_confirmation: Option<ConflictConfirmation>,
+    namespace_confirmation: Option<(String, String, crate::RemoteFile, bool)>,
     conflict_visible: bool,
 }
 
@@ -97,6 +98,7 @@ impl View {
     fn review_conflict(&mut self, sender: &mpsc::Sender<Command>) {
         if let Some(account) = self.account() {
             if let Some(conflict) = account.conflicts.get(self.conflict_selected) {
+                if account.namespace_changes.iter().any(|change| change.entry_id == conflict.entry_id) { return; }
                 self.send(sender, Command::ReviewConflict { account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone() });
             }
         }
@@ -105,6 +107,16 @@ impl View {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
         if self.conflicts_panel {
             if key.code == KeyCode::Char('q') { return false; }
+            if let Some((account_id, entry_id, remote, keep_local)) = self.namespace_confirmation.clone() {
+                match key.code {
+                    KeyCode::Esc => self.namespace_confirmation = None,
+                    KeyCode::Char('y') if self.conflict_visible => {
+                        if self.send(sender, Command::ResolveNamespace { account_id, entry_id, remote, keep_local }) { self.namespace_confirmation = None; }
+                    }
+                    _ => {},
+                }
+                return true;
+            }
             if let Some(confirmation) = self.conflict_confirmation.as_ref() {
                 match key.code {
                     KeyCode::Esc if !confirmation.submitting => self.conflict_confirmation = None,
@@ -135,6 +147,15 @@ impl View {
                 KeyCode::Char('l' | 'd' | 'b') => {
                     if let Some(account) = self.account() {
                         if let Some(conflict) = account.conflicts.get(self.conflict_selected) {
+                            if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == conflict.entry_id) {
+                                if matches!(key.code, KeyCode::Char('l' | 'd')) {
+                                    if let Some(remote) = &change.observed {
+                                        self.namespace_confirmation = Some((account.identity.id.clone(), conflict.entry_id.clone(), remote.clone(), key.code == KeyCode::Char('l')));
+                                        self.conflict_visible = false;
+                                    } else { self.error = Some("Current Drive state is uncertain; namespace change remains held".into()); }
+                                }
+                                return true;
+                            }
                             if let Some(review) = &conflict.review {
                                 self.conflict_confirmation = Some(ConflictConfirmation {
                                     account_id: account.identity.id.clone(), entry_id: conflict.entry_id.clone(), review: review.clone(),
@@ -394,6 +415,11 @@ fn upload_status(upload: &crate::PendingUpload) -> String {
 }
 
 fn sync_status(account: &Account) -> Option<String> {
+    if let Some(change) = account.namespace_changes.first() {
+        return Some(format!("Pending namespace changes ({}): {} | {} | {}", account.namespace_changes.len(), change.entry_id,
+            change.desired.as_ref().map(|entry| format!("rename/move to {} in {}", entry.name, entry.parents.join(", "))).unwrap_or_else(|| "PERMANENT deletion".into()),
+            change.error.as_deref().unwrap_or("durable locally; awaiting Drive confirmation")));
+    }
     if let Some(conflict) = account.conflicts.first() {
         let name = account.uploads.iter().find(|upload| upload.entry_id == conflict.entry_id)
             .map_or(conflict.entry_id.as_str(), |upload| upload.entry.name.as_str());
@@ -478,6 +504,23 @@ fn conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
         wrap(&mut lines, "No pending conflicts. Unrelated synchronization continues.", width);
         return lines;
     };
+    if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == conflict.entry_id) {
+        wrap(&mut lines, &format!("Namespace conflict | ID: {} | {}", change.entry_id, conflict.reason), width);
+        wrap(&mut lines, &change.desired.as_ref().map(|entry| format!("LOCAL: rename/move to {} | parents: {}", entry.name, entry.parents.join(", "))).unwrap_or_else(|| "LOCAL: PERMANENT deletion; no Trash or recovery copy".into()), width);
+        if let Some(remote) = view.namespace_confirmation.as_ref().map(|(_, _, remote, _)| remote).or(change.observed.as_ref()) {
+            wrap(&mut lines, &format!("DRIVE: {} | parents: {} | validator: {}", remote.entry.name, remote.entry.parents.join(", "), remote.revision), width);
+        }
+        if let Some(error) = &change.error { wrap(&mut lines, error, width); }
+        if let Some((_, _, _, keep_local)) = &view.namespace_confirmation {
+            wrap(&mut lines, if *keep_local { "CONFIRM keep local: apply the rename/move or PERMANENT deletion against these exact Drive states." } else { "CONFIRM keep Drive: discard the local namespace intent and restore the current Drive entry." }, width);
+            wrap(&mut lines, "y explicitly confirms | Esc cancels; newer Drive changes reject the choice", width);
+            view.conflict_visible = width > 0 && lines.len() <= height;
+            if !view.conflict_visible { lines.truncate(height.saturating_sub(1)); lines.push("Enlarge terminal; approval disabled.".into()); }
+        } else {
+            wrap(&mut lines, "l keep local | d keep Drive | choice requires confirmation; no keep-both for namespace changes", width);
+        }
+        return lines;
+    }
     wrap(&mut lines, &format!("Conflict {}/{} | local entry ID: {}", index + 1, account.conflicts.len(), conflict.entry_id), width);
     let mut details = Vec::new();
     wrap(&mut details, &format!("Pending: {}", conflict.reason), width);
@@ -719,7 +762,7 @@ pub async fn run(client: Client) -> Result<()> {
             if replies.send(Reply { activation, conflict, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, conflict_visible: false };
+    let mut view = View { snapshot, account: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, namespace_confirmation: None, conflict_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {

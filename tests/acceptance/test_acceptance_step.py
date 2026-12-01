@@ -76,6 +76,11 @@ class PublicSnapshotContractTests(unittest.TestCase):
         self.assertEqual(conflict["journal"]["choice"], "KeepBoth")
         self.assertIsNone(conflict["journal"]["copies"][0]["completed"])
         self.assertTrue(conflict["journal"]["copies"][0]["attempted"])
+        change = account["namespace_changes"][0]
+        self.assertEqual(change["entry_id"], "entry-b")
+        self.assertEqual(change["baseline"], failed["baseline"])
+        self.assertIsNone(change["desired"])
+        self.assertEqual(change["error"], "Remote edit requires review")
 
     def test_invalid_mutations_of_rust_snapshot_are_strictly_rejected(self):
         account = ("accounts", 0)
@@ -88,6 +93,7 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*account, "cache_bytes"), True),
             ((*account, "mount_identity"), [42, -1]),
             ((*account, "downloads", 0, "state"), {"Cached": {"bytes": True}}),
+            ((*account, "downloads", 0, "completed_entry", "secret"), "not-public"),
             ((*listing, "represented_collisions"), [{"secret": "not-public"}]),
             ((*listing, "verified_names"), {"entry-b": False}),
             ((*listing, "entries", 2, "mime_type"), 42),
@@ -113,6 +119,11 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*account, "conflicts", 0, "review", "secret"), "not-public"),
             ((*account, "conflicts", 0, "journal", "choice"), "Unrecognized"),
             ((*account, "conflicts", 0, "journal", "copies", 0, "attempted"), 1),
+            ((*account, "namespace_changes", 0, "secret"), "not-public"),
+            ((*account, "namespace_changes", 0, "attempted"), 1),
+            ((*account, "namespace_changes", 0, "desired"), {"secret": "not-public"}),
+            ((*account, "namespace_changes", 0, "observed", "revision"), None),
+            ((*account, "namespace_changes", 0, "error"), False),
         ):
             with self.subTest(path=path):
                 snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))

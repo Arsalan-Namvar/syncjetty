@@ -48,7 +48,7 @@ const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,trashed,sha256Checksum,md5Checksum,sharedWithMeTime,owners(displayName,emailAddress),capabilities(canEdit,canModifyContent,canAddChildren)";
 const REMOTE_FIELDS: &str = FILE_FIELDS;
-const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,capabilities(canEdit,canModifyContent,canAddChildren)";
+const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,driveId,capabilities(canEdit,canModifyContent,canAddChildren,canRename,canDelete,canMoveItemWithinDrive,canMoveItemOutOfDrive)";
 
 trait PolicySend {
     async fn policy_send(self) -> Result<Response, ProviderError>;
@@ -370,6 +370,92 @@ impl Drive for Google {
 
     async fn inspect(&self, credentials: &Credentials, entry_id: &str) -> Result<RemoteFile, ProviderError> {
         Ok(self.remote_metadata(credentials, entry_id).await?.remote)
+    }
+
+    async fn mutate_namespace(&self, credentials: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        if credentials.access_token.is_empty() { return Err(ProviderError::Unauthorized); }
+        if !valid_id(&expected.entry.id) { return Err(ProviderError::InvalidResponse); }
+        if !strong_revision(&expected.revision) { return Err(missing_revision()); }
+        if let Some(desired) = desired {
+            if desired.id != expected.entry.id || desired.mime_type != expected.entry.mime_type
+                || desired.name.is_empty() || matches!(desired.name.as_str(), "." | "..")
+                || desired.mount_name().len() > 255 || desired.name.contains(['/', '\0'])
+                || desired.parents.len() != 1 || !valid_id(&desired.parents[0]) || desired.parents[0] == desired.id
+            {
+                return Err(ProviderError::InvalidResponse);
+            }
+        }
+        // A 404 is missing access or missing identity, never proof that a prior
+        // permanent deletion succeeded. Leave it as an error for reconciliation.
+        let current = self.remote_metadata(credentials, &expected.entry.id).await?;
+        if current.remote.revision != expected.revision || current.remote.entry != expected.entry {
+            return Err(ProviderError::Conflict);
+        }
+        let url = format!("{}/files/{}", self.metadata_url(), expected.entry.id);
+        if let Some(desired) = desired {
+            if desired.name != expected.entry.name && !current.can_rename {
+                return Err(ProviderError::PermissionDenied("Google does not permit renaming this item. Check sharing and content restrictions.".into()));
+            }
+            let moving = desired.parents != expected.entry.parents;
+            if moving {
+                let parent = self.remote_metadata(credentials, &desired.parents[0]).await?;
+                if !parent.remote.entry.is_folder() { return Err(ProviderError::Conflict); }
+                if !parent.remote.can_add_children {
+                    return Err(ProviderError::PermissionDenied("Google does not permit adding items to the destination folder.".into()));
+                }
+                let can_move = if current.drive_id == parent.drive_id {
+                    current.can_move_within_drive
+                } else {
+                    current.can_move_out_of_drive
+                };
+                if !can_move {
+                    return Err(ProviderError::PermissionDenied("Google does not permit moving this item to the destination drive.".into()));
+                }
+            }
+            let mut request = self.client.patch(url)
+                .bearer_auth(&credentials.access_token)
+                .header(reqwest::header::IF_MATCH, &expected.revision)
+                .query(&[("fields", REMOTE_V2_FIELDS), ("supportsAllDrives", "true")]);
+            if moving {
+                let mut removed = String::new();
+                for parent in &expected.entry.parents {
+                    if !desired.parents.contains(parent) {
+                        if !removed.is_empty() { removed.push(','); }
+                        removed.push_str(parent);
+                    }
+                }
+                if !expected.entry.parents.contains(&desired.parents[0]) {
+                    request = request.query(&[("addParents", desired.parents[0].as_str())]);
+                }
+                if !removed.is_empty() { request = request.query(&[("removeParents", removed.as_str())]); }
+            }
+            let response = request.json(&serde_json::json!({"title": &desired.name})).policy_send().await?;
+            let updated = inspected_response(response, &expected.entry.id).await?.remote;
+            if updated.entry.name != desired.name || updated.entry.parents != desired.parents
+                || updated.entry.mime_type != expected.entry.mime_type || updated.entry.size != expected.entry.size
+                || updated.entry.content_revision != expected.entry.content_revision
+            {
+                return Err(ProviderError::Conflict);
+            }
+            Ok(Some(updated))
+        } else {
+            if !current.can_delete {
+                return Err(ProviderError::PermissionDenied("Google does not permit permanently deleting this item. Trashing or removing access is not a substitute.".into()));
+            }
+            if current.remote.entry.is_folder() {
+                // A folder ETag does not atomically condition the child set.
+                // Even a fresh empty listing cannot prevent concurrent child
+                // creation before Drive recursively deletes the folder.
+                return Err(ProviderError::Configuration("Folder deletion held: Drive cannot atomically guarantee emptiness; concurrent children must not be recursively deleted.".into()));
+            }
+            let response = check_drive_response(self.client.delete(url)
+                .bearer_auth(&credentials.access_token)
+                .header(reqwest::header::IF_MATCH, &expected.revision)
+                .query(&[("supportsAllDrives", "true")])
+                .policy_send().await?).await?;
+            if response.status() != StatusCode::NO_CONTENT { return Err(ProviderError::InvalidResponse); }
+            Ok(None)
+        }
     }
 
     async fn reserve_id(&self, credentials: &Credentials) -> Result<String, ProviderError> {
@@ -1061,6 +1147,7 @@ struct V2Metadata {
     etag: Option<String>,
     sha256_checksum: Option<String>,
     md5_checksum: Option<String>,
+    drive_id: Option<String>,
     #[serde(default)]
     capabilities: WriteCapabilities,
 }
@@ -1073,6 +1160,7 @@ struct V2Labels { trashed: bool }
 
 impl V2Metadata {
     fn into_inspected(self, expected_id: &str) -> Result<InspectedFile, ProviderError> {
+        if self.drive_id.as_deref().is_some_and(|id| !valid_id(id)) { return Err(ProviderError::InvalidResponse); }
         let revision = self.etag.filter(|etag| strong_revision(etag)).ok_or_else(missing_revision)?;
         InspectedMetadata {
             file: DriveFile { id: self.id, name: self.title, mime_type: self.mime_type,
@@ -1082,6 +1170,7 @@ impl V2Metadata {
                 shared_with_me: None, shared_with_me_time: None, owners: vec![], capabilities: Some(self.capabilities) },
         }.into_inspected(expected_id, revision).map(|mut inspected| {
             inspected.remote.entry.access = None;
+            inspected.drive_id = self.drive_id;
             inspected
         })
     }
@@ -1101,9 +1190,24 @@ struct WriteCapabilities {
     #[serde(default)]
     can_add_children: bool,
     can_modify_content: Option<bool>,
+    #[serde(default)]
+    can_rename: bool,
+    #[serde(default)]
+    can_delete: bool,
+    #[serde(default)]
+    can_move_item_within_drive: bool,
+    #[serde(default)]
+    can_move_item_out_of_drive: bool,
 }
 
-struct InspectedFile { remote: RemoteFile }
+struct InspectedFile {
+    remote: RemoteFile,
+    drive_id: Option<String>,
+    can_rename: bool,
+    can_delete: bool,
+    can_move_within_drive: bool,
+    can_move_out_of_drive: bool,
+}
 
 impl InspectedMetadata {
     fn into_inspected(self, expected_id: &str, revision: String) -> Result<InspectedFile, ProviderError> {
@@ -1122,9 +1226,15 @@ impl InspectedMetadata {
             caps.can_edit && (self.file.mime_type == "application/vnd.google-apps.folder" || caps.can_modify_content == Some(true))
         });
         let can_add_children = self.file.capabilities.as_ref().is_some_and(|caps| caps.can_add_children);
+        let capabilities = self.file.capabilities.as_ref();
+        let can_rename = capabilities.is_some_and(|caps| caps.can_rename);
+        let can_delete = capabilities.is_some_and(|caps| caps.can_delete);
+        let can_move_within_drive = capabilities.is_some_and(|caps| caps.can_move_item_within_drive);
+        let can_move_out_of_drive = capabilities.is_some_and(|caps| caps.can_move_item_out_of_drive);
         let entry = self.file.into_entry();
         Ok(InspectedFile {
             remote: RemoteFile { entry, revision, can_edit, can_add_children },
+            drive_id: None, can_rename, can_delete, can_move_within_drive, can_move_out_of_drive,
         })
     }
 }
@@ -1146,7 +1256,7 @@ fn strong_revision(revision: &str) -> bool {
 
 
 fn missing_revision() -> ProviderError {
-    ProviderError::Configuration("Google did not return a strong file ETag. Upload is held rather than risk an unconditional overwrite.".into())
+    ProviderError::Configuration("Google did not return a strong file ETag. Mutation is held rather than risk an unconditional overwrite or deletion.".into())
 }
 
 fn upload_session(response: &Response, upload_base: &str) -> Result<Url, ProviderError> {
@@ -1353,6 +1463,7 @@ struct FileList {
     next_page_token: Option<String>,
     incomplete_search: bool,
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartPageToken { start_page_token: String }
@@ -1550,6 +1661,7 @@ mod upload_tests {
         condition: Option<&'static str>,
         body: Option<Value>,
         bytes: Option<Vec<u8>>,
+        query: Vec<(&'static str, &'static str)>,
         status: u16,
         headers: Vec<(&'static str, String)>,
         response: Value,
@@ -1557,7 +1669,7 @@ mod upload_tests {
     }
 
     fn step(method: &'static str, path: &'static str, response: Value) -> Step {
-        Step { method, path, condition: None, body: None, bytes: None, status: 200, headers: vec![], response, response_delay: Duration::ZERO }
+        Step { method, path, condition: None, body: None, bytes: None, query: vec![], status: 200, headers: vec![], response, response_delay: Duration::ZERO }
     }
 
     async fn transport(mut steps: Vec<Step>) -> (Google, tokio::task::JoinHandle<()>) {
@@ -1593,10 +1705,11 @@ mod upload_tests {
                 assert_eq!(headers.get("if-match").map(String::as_str), step.condition);
                 let url = Url::parse(&format!("http://controlled{target}")).unwrap();
                 let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                for (key, value) in step.query { assert_eq!(query.get(key).map(String::as_str), Some(value), "query {key}"); }
                 if !step.path.ends_with("generateIds") && !(step.method == "PUT" && step.condition.is_none()) {
                     assert_eq!(query.get("supportsAllDrives").map(String::as_str), Some("true"));
                 }
-                if step.method == "GET" && !step.path.ends_with("generateIds") {
+                if step.method == "GET" && !step.path.ends_with("generateIds") && !step.path.ends_with("/files") {
                     assert_eq!(query.get("fields").map(String::as_str), Some(REMOTE_V2_FIELDS));
                 }
                 if step.method == "PUT" && step.condition.is_some() {
@@ -1615,7 +1728,7 @@ mod upload_tests {
                 if let Some(expected) = step.body { assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), expected); }
                 if let Some(expected) = step.bytes { assert_eq!(body, expected); }
                 tokio::time::sleep(step.response_delay).await;
-                let body = serde_json::to_vec(&step.response).unwrap();
+                let body = if step.status == 204 { Vec::new() } else { serde_json::to_vec(&step.response).unwrap() };
                 let mut response = format!("HTTP/1.1 {} Controlled\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", step.status, body.len());
                 for (name, value) in step.headers { response.push_str(&format!("{name}: {value}\r\n")); }
                 response.push_str("\r\n");
@@ -2012,6 +2125,282 @@ mod upload_tests {
             });
             server.await.unwrap();
         }
+    }
+
+    fn namespace_metadata(folder: bool) -> Value {
+        let mut metadata = v2_metadata("reserved-id", "7", folder);
+        for capability in ["canRename", "canDelete", "canMoveItemWithinDrive"] {
+            metadata["capabilities"][capability] = json!(true);
+        }
+        metadata["capabilities"]["canMoveItemOutOfDrive"] = json!(false);
+        metadata
+    }
+
+    fn namespace_baseline(metadata: &Value) -> RemoteFile {
+        serde_json::from_value::<V2Metadata>(metadata.clone()).unwrap().into_inspected("reserved-id").unwrap().remote
+    }
+
+    fn namespace_delete(status: u16) -> Step {
+        let mut delete = step("DELETE", "/upload/drive/v3/files/reserved-id", Value::Null);
+        delete.condition = Some("\"etag-7\"");
+        delete.bytes = Some(vec![]);
+        delete.status = status;
+        delete
+    }
+
+    #[tokio::test]
+    async fn namespace_rename_and_move_preserve_identity_contents_and_condition() {
+        for moving in [false, true] {
+            let mut metadata = namespace_metadata(false);
+            metadata["capabilities"]["canEdit"] = json!(false);
+            metadata["capabilities"]["canModifyContent"] = json!(false);
+            let baseline = namespace_baseline(&metadata);
+            let mut desired = baseline.entry.clone();
+            desired.name = "renamed.txt".into();
+            let mut steps = vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata.clone())];
+            if moving {
+                desired.parents = vec!["destination".into()];
+                steps.push(step("GET", "/upload/drive/v3/files/destination", v2_metadata("destination", "2", true)));
+                metadata["parents"] = json!([{"id":"destination"}]);
+            }
+            metadata["title"] = json!("renamed.txt");
+            metadata["etag"] = json!("\"etag-8\"");
+            metadata["version"] = json!("8");
+            let mut patch = step("PATCH", "/upload/drive/v3/files/reserved-id", metadata);
+            patch.condition = Some("\"etag-7\"");
+            patch.body = Some(json!({"title":"renamed.txt"}));
+            patch.query.push(("fields", REMOTE_V2_FIELDS));
+            if moving { patch.query.extend([("addParents", "destination"), ("removeParents", "parent")]); }
+            steps.push(patch);
+            let (google, server) = transport(steps).await;
+            let updated = google.mutate_namespace(&credentials(), &baseline, Some(&desired)).await.unwrap().unwrap();
+            assert_eq!(updated.entry.id, "reserved-id");
+            assert_eq!(updated.entry.name, "renamed.txt");
+            assert_eq!(updated.entry.parents, desired.parents);
+            assert_eq!(updated.entry.content_revision, baseline.entry.content_revision);
+            assert_eq!(updated.entry.size.as_deref(), Some("3"));
+            assert_eq!(updated.revision, "\"etag-8\"");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_permissions_are_specific_to_rename_move_and_permanent_delete() {
+        for capability in ["canRename", "canMoveItemWithinDrive", "canAddChildren", "canDelete"] {
+            let mut metadata = namespace_metadata(false);
+            let mut parent = v2_metadata("destination", "2", true);
+            if capability == "canAddChildren" { parent["capabilities"][capability] = json!(false); }
+            else { metadata["capabilities"][capability] = json!(false); }
+            metadata["capabilities"]["canTrash"] = json!(true);
+            metadata["capabilities"]["canRemoveMyDrive"] = json!(true);
+            let baseline = namespace_baseline(&metadata);
+            let mut desired = baseline.entry.clone();
+            desired.name = "renamed.txt".into();
+            let mut steps = vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata)];
+            if matches!(capability, "canMoveItemWithinDrive" | "canAddChildren") {
+                desired.parents = vec!["destination".into()];
+                steps.push(step("GET", "/upload/drive/v3/files/destination", parent));
+            }
+            let (google, server) = transport(steps).await;
+            let desired = if capability == "canDelete" { None } else { Some(&desired) };
+            assert!(matches!(google.mutate_namespace(&credentials(), &baseline, desired).await, Err(ProviderError::PermissionDenied(_))), "{capability}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_cross_drive_move_requires_source_move_out_permission() {
+        let mut metadata = namespace_metadata(false);
+        metadata["driveId"] = json!("source-drive");
+        let baseline = namespace_baseline(&metadata);
+        let mut desired = baseline.entry.clone();
+        desired.parents = vec!["destination".into()];
+        let mut parent = v2_metadata("destination", "2", true);
+        parent["driveId"] = json!("other-drive");
+        let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata),
+            step("GET", "/upload/drive/v3/files/destination", parent)]).await;
+        assert!(matches!(google.mutate_namespace(&credentials(), &baseline, Some(&desired)).await, Err(ProviderError::PermissionDenied(_))));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn namespace_permanent_delete_does_not_require_edit_or_trash_permission() {
+        let mut metadata = namespace_metadata(false);
+        metadata["capabilities"]["canEdit"] = json!(false);
+        metadata["capabilities"]["canModifyContent"] = json!(false);
+        metadata["capabilities"]["canTrash"] = json!(false);
+        let baseline = namespace_baseline(&metadata);
+        let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata), namespace_delete(204)]).await;
+        assert_eq!(google.mutate_namespace(&credentials(), &baseline, None).await.unwrap(), None);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn namespace_stale_preconditions_and_uncertain_disappearance_never_succeed() {
+        for deleting in [false, true] {
+            for status in [403, 404, 412, 500] {
+                let metadata = namespace_metadata(false);
+                let baseline = namespace_baseline(&metadata);
+                let mut desired = baseline.entry.clone();
+                desired.name = "renamed.txt".into();
+                let mut mutation = if deleting { namespace_delete(status) } else {
+                    let mut patch = step("PATCH", "/upload/drive/v3/files/reserved-id", json!({}));
+                    patch.condition = Some("\"etag-7\"");
+                    patch.body = Some(json!({"title":"renamed.txt"}));
+                    patch.status = status;
+                    patch
+                };
+                mutation.response = json!({"error":{"errors":[{"reason":"insufficientFilePermissions"}]}});
+                let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata), mutation]).await;
+                let result = google.mutate_namespace(&credentials(), &baseline, if deleting { None } else { Some(&desired) }).await;
+                assert!(match status {
+                    403 => matches!(result, Err(ProviderError::PermissionDenied(_))),
+                    404 => matches!(result, Err(ProviderError::NotFound)),
+                    412 => matches!(result, Err(ProviderError::Conflict)),
+                    500 => matches!(result, Err(ProviderError::Unavailable)),
+                    _ => unreachable!(),
+                });
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_revalidation_holds_changed_missing_or_unvalidated_baselines() {
+        for case in ["revision", "name", "parent", "content", "missing-etag", "weak-etag", "404"] {
+            let mut metadata = namespace_metadata(false);
+            let baseline = namespace_baseline(&metadata);
+            match case {
+                "revision" => metadata["etag"] = json!("\"changed\""),
+                "name" => metadata["title"] = json!("other.txt"),
+                "parent" => metadata["parents"] = json!([{"id":"other"}]),
+                "content" => metadata["sha256Checksum"] = json!("0".repeat(64)),
+                "missing-etag" => metadata["etag"] = Value::Null,
+                "weak-etag" => metadata["etag"] = json!("W/\"weak\""),
+                "404" => {},
+                _ => unreachable!(),
+            }
+            let mut current = step("GET", "/upload/drive/v3/files/reserved-id", metadata);
+            if case == "404" { current.status = 404; }
+            let (google, server) = transport(vec![current]).await;
+            let result = google.mutate_namespace(&credentials(), &baseline, None).await;
+            assert!(match case {
+                "missing-etag" | "weak-etag" => matches!(result, Err(ProviderError::Configuration(_))),
+                "404" => matches!(result, Err(ProviderError::NotFound)),
+                _ => matches!(result, Err(ProviderError::Conflict)),
+            }, "{case}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_invalid_desired_identity_type_name_and_parents_never_issue_requests() {
+        let baseline = namespace_baseline(&namespace_metadata(false));
+        for case in ["identity", "type", "empty", "dot", "slash", "nul", "long", "parents", "parent-id", "self-parent"] {
+            let mut desired = baseline.entry.clone();
+            match case {
+                "identity" => desired.id = "another".into(),
+                "type" => desired.mime_type = "application/vnd.google-apps.folder".into(),
+                "empty" => desired.name.clear(),
+                "dot" => desired.name = "..".into(),
+                "slash" => desired.name = "a/b".into(),
+                "nul" => desired.name = "a\0b".into(),
+                "long" => desired.name = "a".repeat(256),
+                "parents" => desired.parents.push("another".into()),
+                "parent-id" => desired.parents = vec!["bad/id".into()],
+                "self-parent" => desired.parents = vec![desired.id.clone()],
+                _ => unreachable!(),
+            }
+            let (google, server) = transport(vec![]).await;
+            assert!(matches!(google.mutate_namespace(&credentials(), &baseline, Some(&desired)).await, Err(ProviderError::InvalidResponse)), "{case}");
+            server.await.unwrap();
+        }
+        for revision in ["", "*", "W/\"weak\""] {
+            let mut baseline = baseline.clone();
+            baseline.revision = revision.into();
+            let (google, server) = transport(vec![]).await;
+            assert!(matches!(google.mutate_namespace(&credentials(), &baseline, None).await, Err(ProviderError::Configuration(_))));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_empty_and_nonempty_folders_are_held_without_permanent_delete() {
+        for empty in [true, false] {
+            let mut metadata = namespace_metadata(true);
+            metadata["driveId"] = json!("shared-drive");
+            let baseline = namespace_baseline(&metadata);
+            let mut child = file_metadata("child", "2", false);
+            child["parents"] = json!(["reserved-id"]);
+            let files = if empty { json!([]) } else { json!([child]) };
+            let listing = step("GET", "/upload/drive/v3/files", json!({"files":files,"incompleteSearch":false}));
+            let (google, server) = transport(vec![listing, step("GET", "/upload/drive/v3/files/reserved-id", metadata)]).await;
+            let page = google.list(&credentials(), "reserved-id", None).await.unwrap();
+            assert_eq!(page.entries.is_empty(), empty);
+            let result = google.mutate_namespace(&credentials(), &baseline, None).await;
+            match result {
+                Err(ProviderError::Configuration(message)) => {
+                    assert!(message.contains("Drive cannot atomically guarantee emptiness"));
+                    assert!(message.contains("concurrent children must not be recursively deleted"));
+                }
+                other => panic!("folder deletion must remain pending, got {other:?}"),
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_folder_rename_does_not_create_or_modify_contents() {
+        let metadata = namespace_metadata(true);
+        let baseline = namespace_baseline(&metadata);
+        let mut desired = baseline.entry.clone();
+        desired.name = "renamed-folder".into();
+        let mut updated = metadata.clone();
+        updated["title"] = json!("renamed-folder");
+        updated["etag"] = json!("\"etag-8\"");
+        updated["version"] = json!("8");
+        let mut patch = step("PATCH", "/upload/drive/v3/files/reserved-id", updated);
+        patch.condition = Some("\"etag-7\"");
+        patch.body = Some(json!({"title":"renamed-folder"}));
+        let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata), patch]).await;
+        let updated = google.mutate_namespace(&credentials(), &baseline, Some(&desired)).await.unwrap().unwrap();
+        assert!(updated.entry.is_folder());
+        assert_eq!(updated.entry.name, "renamed-folder");
+        assert_eq!(updated.entry.id, "reserved-id");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn namespace_mutation_completion_must_preserve_identity_type_and_contents() {
+        for field in ["id", "title", "parents", "mimeType", "fileSize", "sha256Checksum", "etag"] {
+            let metadata = namespace_metadata(false);
+            let baseline = namespace_baseline(&metadata);
+            let mut desired = baseline.entry.clone();
+            desired.name = "renamed.txt".into();
+            let mut updated = metadata.clone();
+            updated["title"] = json!("renamed.txt");
+            match field {
+                "id" => updated[field] = json!("other-id"),
+                "title" => updated[field] = json!("other.txt"),
+                "parents" => updated[field] = json!([{"id":"other-parent"}]),
+                "mimeType" => updated[field] = json!("application/vnd.google-apps.folder"),
+                "fileSize" => updated[field] = json!("4"),
+                "sha256Checksum" => updated[field] = json!("0".repeat(64)),
+                "etag" => updated[field] = Value::Null,
+                _ => unreachable!(),
+            }
+            let mut patch = step("PATCH", "/upload/drive/v3/files/reserved-id", updated);
+            patch.condition = Some("\"etag-7\"");
+            patch.body = Some(json!({"title":"renamed.txt"}));
+            let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata), patch]).await;
+            assert!(google.mutate_namespace(&credentials(), &baseline, Some(&desired)).await.is_err(), "{field}");
+            server.await.unwrap();
+        }
+        let metadata = namespace_metadata(false);
+        let baseline = namespace_baseline(&metadata);
+        let (google, server) = transport(vec![step("GET", "/upload/drive/v3/files/reserved-id", metadata), namespace_delete(200)]).await;
+        assert!(matches!(google.mutate_namespace(&credentials(), &baseline, None).await, Err(ProviderError::InvalidResponse)));
+        server.await.unwrap();
     }
 }
 

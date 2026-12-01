@@ -51,7 +51,7 @@ pub(crate) async fn provider_request_allowed() -> Result<(), ProviderError> {
 struct AccountLocks {
     credentials: Mutex<()>,
     sync: Mutex<()>,
-    cycle: Mutex<()>,
+    cycle: Mutex<Option<tokio::time::Instant>>,
 }
 
 struct Shared {

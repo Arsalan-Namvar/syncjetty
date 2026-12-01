@@ -16,19 +16,27 @@ impl Engine {
                 let Some(engine) = weak.upgrade() else { break; };
                 if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { break; }
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
-                for id in ids { engine.enqueue_sync(id); }
+                for id in ids { engine.enqueue_sync_cycle(id, true); }
             }
         });
     }
 
     pub(super) fn enqueue_sync(&self, account: String) {
+        self.enqueue_sync_cycle(account, false);
+    }
+
+    fn enqueue_sync_cycle(&self, account: String, automatic: bool) {
         let engine = self.clone();
         tokio::spawn(async move {
             let locks = engine.account_locks(&account);
-            let Ok(_cycle) = locks.cycle.try_lock() else { return; };
+            let Ok(mut cycle) = locks.cycle.try_lock() else { return; };
+            // Expensive cycles must not turn a periodic check into continuous
+            // discovery that starves controls and never exposes settled state.
+            if automatic && cycle.is_some_and(|finished| finished.elapsed() < std::time::Duration::from_secs(2)) { return; }
             engine.poll_discovery(&account).await;
             engine.sync_namespace(&account).await;
             engine.sync_uploads(&account).await;
+            *cycle = Some(tokio::time::Instant::now());
         });
     }
 

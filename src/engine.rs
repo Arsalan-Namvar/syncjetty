@@ -47,17 +47,24 @@ pub(crate) async fn provider_request_allowed() -> Result<(), ProviderError> {
         None => Ok(()), // Standalone adapters and new-account authorization have no account scope.
     }
 }
+#[derive(Default)]
+struct AccountLocks {
+    credentials: Mutex<()>,
+    sync: Mutex<()>,
+    cycle: Mutex<()>,
+}
+
 struct Shared {
     state: Mutex<State>,
     publication: Mutex<()>,
     dependencies: Dependencies,
+    account_locks: StdMutex<HashMap<String, Arc<AccountLocks>>>,
     mounts: StdMutex<HashMap<String, MountedSession>>,
     lifecycle: Mutex<()>,
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     transfers: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
     cache: PathBuf,
-    sync: Mutex<()>,
     sync_worker_started: std::sync::atomic::AtomicBool,
 }
 struct MountedSession {
@@ -97,6 +104,10 @@ impl State {
 }
 
 impl Engine {
+    fn account_locks(&self, account: &str) -> Arc<AccountLocks> {
+        self.0.account_locks.lock().unwrap().entry(account.to_owned()).or_default().clone()
+    }
+
     /// A request already started may finish after switching offline. Every next
     /// provider phase checks the durable account policy before it starts.
     async fn provider_call<T>(&self, account_id: &str, request: impl Future<Output = Result<T, ProviderError>>) -> Result<T, ProviderError> {
@@ -165,7 +176,7 @@ impl Engine {
         let metadata = fs::symlink_metadata(&cache)?;
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, sync: Mutex::new(()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) })))
+        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, sync_worker_started: std::sync::atomic::AtomicBool::new(false) })))
     }
 
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
@@ -173,6 +184,14 @@ impl Engine {
         let _publication = if matches!(command, Command::Cancel | Command::Connect { .. }) {
             Some(self.0.publication.lock().await)
         } else { None };
+        let reconnect_locks = match &command {
+            Command::Connect { reconnect: Some(account) } => Some(self.account_locks(account)),
+            _ => None,
+        };
+        let _credentials = match &reconnect_locks {
+            Some(locks) => Some(locks.credentials.lock().await),
+            None => None,
+        };
         let mut state = self.0.state.lock().await;
         match command {
             Command::OpenNativePath { path } => {
@@ -291,7 +310,6 @@ impl Engine {
                 state.persist()?;
             },
             Command::Connect { reconnect } => {
-                anyhow::ensure!(!state.snapshot.accounts.iter().flat_map(|a| &a.listings).any(|l| l.state == Discovery::Loading), "Wait for metadata discovery to finish before connecting");
                 anyhow::ensure!(!state.snapshot.authorizing, "Authorization already in progress; Esc cancels");
                 if let Some(id) = &reconnect {
                     anyhow::ensure!(state.snapshot.accounts.iter().any(|a| &a.identity.id == id), "Unknown account");
@@ -330,7 +348,6 @@ impl Engine {
                 self.start_sync_worker();
             },
             Command::Browse { account_id, folder_id, more } => {
-                anyhow::ensure!(!state.snapshot.authorizing, "Finish or cancel authorization before browsing");
                 let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
                 anyhow::ensure!(account.activated, "Review and activate the account first");
                 if account.work_offline {
@@ -513,6 +530,8 @@ impl Engine {
         let result = async {
             let (identity, credentials) = authorized?;
             anyhow::ensure!(!identity.id.is_empty() && !identity.root_id.is_empty() && !identity.email.is_empty(), "Google returned incomplete account identity");
+            let locks = self.account_locks(&identity.id);
+            let _credentials = locks.credentials.lock().await;
             if let Some(id) = &reconnect {
                 anyhow::ensure!(id == &identity.id, "Reconnection returned a different Google account; existing account is unchanged");
             }

@@ -57,7 +57,8 @@ impl Engine {
     pub(crate) async fn filesystem_rename(&self, account_id: &str, entry_id: &str, parent_id: &str, name: &str, replace: bool) -> Result<Entry, i32> {
         if name.is_empty() || name == "." || name == ".." || name.len() > 255 || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
         // Serialize intent with uploads and conflict resolutions, including uncertain requests.
-        let _sync = self.0.sync.lock().await;
+        let locks = self.account_locks(account_id);
+        let _sync = locks.sync.lock().await;
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id && account.activated).ok_or(libc::ENOENT)?;
         if protected(account, entry_id) || parent_id == SHARED_FOLDER_ID || parent_id == SHARED_DRIVES_ROOT { return Err(libc::EACCES); }
@@ -106,7 +107,8 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_delete(&self, account_id: &str, entry_id: &str) -> Result<(), i32> {
-        let _sync = self.0.sync.lock().await;
+        let locks = self.account_locks(account_id);
+        let _sync = locks.sync.lock().await;
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id && account.activated).ok_or(libc::ENOENT)?;
         if protected(account, entry_id) { return Err(libc::EACCES); }
@@ -130,7 +132,8 @@ impl Engine {
     }
 
     pub(super) async fn sync_namespace(&self, account_id: &str) {
-        let Ok(_sync) = self.0.sync.try_lock() else { return; };
+        let locks = self.account_locks(account_id);
+        let Ok(_sync) = locks.sync.try_lock() else { return; };
         let ids = {
             let state = self.0.state.lock().await;
             let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && !account.work_offline && !account.needs_reconnect) else { return; };
@@ -289,7 +292,8 @@ impl Engine {
     }
 
     pub(super) async fn resolve_namespace(&self, account_id: &str, id: &str, remote: RemoteFile, keep_local: bool) -> Result<()> {
-        let _sync = self.0.sync.lock().await;
+        let locks = self.account_locks(account_id);
+        let _sync = locks.sync.lock().await;
         let credentials = self.write_credentials(account_id).await?;
         let current = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote.entry.id)).await?;
         if current != remote {

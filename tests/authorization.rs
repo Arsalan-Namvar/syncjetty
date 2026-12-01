@@ -146,3 +146,71 @@ async fn cancellation_does_not_acknowledge_while_credential_publication_is_in_fl
     assert_eq!(settled(&engine).await.accounts[0].listings[0].entries[0].id, "file-alice");
     assert!(engine.shutdown().await);
 }
+
+struct IndependentGoogle {
+    google: Google,
+    blocked: Mutex<Option<String>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Drive for IndependentGoogle {
+    async fn authorize(&self, cancel: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+        self.google.authorize(cancel).await
+    }
+    async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> {
+        let blocked = self.blocked.lock().unwrap().as_deref() == Some(credentials.access_token.as_str());
+        if blocked {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.google.refresh(credentials).await
+    }
+    async fn verify_scope(&self, c: &Credentials, folder: &str) -> Result<(), ProviderError> { self.google.verify_scope(c, folder).await }
+    async fn list(&self, c: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> { self.google.list(c, folder, page).await }
+    async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.google.start_changes(c).await }
+    async fn changes(&self, c: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> { self.google.changes(c, cursor).await }
+}
+
+#[tokio::test]
+async fn stalled_account_refresh_and_browser_consent_do_not_block_other_accounts() {
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let provider = Arc::new(IndependentGoogle {
+        google: Google { identity: Mutex::new("alice".into()), wait_for_cancel: AtomicBool::new(false), revoked: AtomicBool::new(false) },
+        blocked: Mutex::new(None), entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(),
+    });
+    let engine = Engine::open(&temp.path().join("state"), Dependencies { drive: provider.clone(), credentials: Arc::new(Secrets::default()) }).unwrap();
+    for id in ["alice", "bob"] {
+        *provider.google.identity.lock().unwrap() = id.into();
+        engine.command(Command::Connect { reconnect: None }).await.unwrap();
+        settled(&engine).await;
+        engine.command(Command::Activate { account_id: id.into(), mount_path: temp.path().join(id), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    }
+    *provider.blocked.lock().unwrap() = Some("alice".into());
+    engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root-alice".into(), more: false }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), provider.entered.notified()).await.unwrap();
+    // New browser consent is independent of Alice's stalled discovery. Bob's
+    // files must stay available during both, without borrowing Alice's token.
+    provider.google.wait_for_cancel.store(true, Ordering::SeqCst);
+    let connecting = engine.command(Command::Connect { reconnect: None }).await;
+    assert!(connecting.is_ok(), "Other-account discovery must not block browser consent: {connecting:?}");
+    engine.command(Command::Browse { account_id: "bob".into(), folder_id: "root-bob".into(), more: false }).await.unwrap();
+    let bob = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.command(Command::Snapshot).await.unwrap();
+            if snapshot.accounts[1].listings.first().is_some_and(|listing| listing.state == Discovery::Complete) { break snapshot; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await;
+    *provider.blocked.lock().unwrap() = None;
+    provider.release.notify_waiters();
+    engine.command(Command::Cancel).await.unwrap();
+    let snapshot = bob.expect("Bob's discovery waited for Alice's stalled refresh");
+    assert_eq!(snapshot.accounts[1].listings[0].entries[0].id, "file-bob");
+    assert!(snapshot.authorizing);
+    assert_eq!(snapshot.accounts[0].listings[0].state, Discovery::Loading);
+    settled(&engine).await;
+    assert!(engine.shutdown().await);
+}

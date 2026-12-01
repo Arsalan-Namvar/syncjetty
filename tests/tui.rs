@@ -519,3 +519,74 @@ finally:
     let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path()).env("SYNCJETTY_RECOVERY_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
+
+struct AccountKeyring;
+impl CredentialStore for AccountKeyring {
+    fn load(&self, account: &str) -> anyhow::Result<Credentials> {
+        let token = std::fs::read_to_string(AccountsDrive::root().join(format!("credentials-{account}")))?;
+        Ok(Credentials { access_token: token.clone(), refresh_token: token })
+    }
+    fn save(&self, account: &str, value: &Credentials) -> anyhow::Result<()> {
+        Ok(std::fs::write(AccountsDrive::root().join(format!("credentials-{account}")), &value.refresh_token)?)
+    }
+}
+
+struct AccountsDrive;
+impl AccountsDrive {
+    fn root() -> std::path::PathBuf { std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap().into() }
+    fn entry(id: &str) -> Entry {
+        Entry { id: id.into(), name: match id { "same-root" => "My Drive", "same-folder" => "Same folder", _ => "same.txt" }.into(),
+            mime_type: if id == "same-file" { "text/plain" } else { "application/vnd.google-apps.folder" }.into(),
+            parents: match id { "same-root" => vec![], "same-folder" => vec!["same-root".into()], _ => vec!["same-folder".into()] },
+            size: Some("16".into()), modified_time: None, version: Some("same-version".into()), content_revision: None, access: None }
+    }
+}
+#[async_trait]
+impl Drive for AccountsDrive {
+    async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+        let account = std::fs::read_to_string(Self::root().join("browser-account")).unwrap();
+        let _ = std::fs::remove_file(Self::root().join(format!("revoked-{account}")));
+        Ok((Identity { id: account.clone(), email: format!("{account}@example.test"), name: if account == "account-4" { "Long account name ".repeat(90) } else { "Same account name".into() }, root_id: "same-root".into() },
+            Credentials { access_token: account.clone(), refresh_token: account }))
+    }
+    async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> {
+        if Self::root().join(format!("revoked-{}", credentials.access_token)).exists() { Err(ProviderError::Unauthorized) }
+        else { Ok(credentials.clone()) }
+    }
+    async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if matches!(folder, "same-root" | "same-folder") { Ok(()) } else { Err(ProviderError::NotFound) }
+    }
+    async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("same-cursor".into()) }
+    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("same-cursor".into()) })
+    }
+    async fn list(&self, _: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+        Ok(Page { entries: vec![Self::entry(if folder == "same-root" { "same-folder" } else { "same-file" })], next_page: None, incomplete: false })
+    }
+    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
+        Ok(Page { entries: vec![], next_page: None, incomplete: false })
+    }
+    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        Ok(RemoteFile { entry: Self::entry(id), revision: "same-version".into(), can_edit: true, can_add_children: true })
+    }
+    async fn download(&self, credentials: &Credentials, _: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
+        tokio::fs::write(destination, format!("{} bytes\n", credentials.access_token)).await.map_err(|error| ProviderError::Configuration(error.to_string()))
+    }
+}
+
+#[tokio::test]
+async fn four_accounts_are_independent_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_TEST_ACCOUNTS_TUI_CHILD").is_some() {
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(AccountsDrive), credentials: Arc::new(AccountKeyring) }).unwrap();
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        assert!(engine.shutdown().await);
+        serve.abort();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = Process::new("python").arg("tests/support/accounts.py").arg(std::env::current_exe().unwrap()).arg(temp.path())
+        .env("SYNCJETTY_TEST_ACCOUNTS_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}

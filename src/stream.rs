@@ -257,17 +257,47 @@ impl Engine {
         }
         result
     }
+    async fn desktop_access(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        let state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && matches!(account.mount, MountState::Mounted)).context("Mount this account before opening")?;
+        anyhow::ensure!(!discovery::scope_held(account, entry_id), "Entry access is held; refresh this account before opening");
+        anyhow::ensure!(!namespace::hidden(account, entry_id), "Entry is no longer available in this account");
+        if let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|entry| entry.id == entry_id)) {
+            let entry = listing.entries.iter().find(|entry| entry.id == entry_id).unwrap();
+            if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reveal_default(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        self.desktop_access(account_id, entry_id).await?;
+        self.filesystem_entry(account_id, entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
+        let path = self.mounted_entry_path(account_id, entry_id).await?;
+        let parent = path.parent().context("Entry has no containing mounted directory")?;
+        Self::open_mounted_path(parent).await
+    }
+
+    async fn open_mounted_path(path: &Path) -> Result<()> {
+        let mut child = tokio::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install/configure xdg-utils and a default application")?;
+        match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+            Ok(status) => anyhow::ensure!(status?.success(), "Default application rejected the entry; configure its MIME association"),
+            Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
+        }
+        Ok(())
+    }
+
     pub(super) fn open_default<'a>(&'a self, account_id: &'a str, entry_id: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+        self.desktop_access(account_id, entry_id).await?;
         let entry = self.filesystem_entry(account_id, entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
         if entry.is_shortcut() {
             let target = self.resolve_shortcut(account_id, entry_id).await?;
             if target.native_kind().is_some() { return self.open_native_document(account_id, &target.id).await; }
+            anyhow::ensure!(target.is_folder() || !target.mime_type.starts_with("application/vnd.google-apps."), "Unsupported Google-native item; open it in Google Drive");
             if !target.is_folder() { self.filesystem_content(account_id, &target.id).await.map_err(std::io::Error::from_raw_os_error)?; }
+            self.mounted_entry_path(account_id, entry_id).await?;
             let path = self.shortcut_link(account_id, entry_id).await?;
-            let status = tokio::process::Command::new("xdg-open").arg(path).status().await?;
-            anyhow::ensure!(status.success(), "Default application rejected the shortcut target");
-            return Ok(());
+            return Self::open_mounted_path(&path).await;
         }
         let native = {
             let state = self.0.state.lock().await;
@@ -278,6 +308,7 @@ impl Engine {
             entry.native_kind().is_some()
         };
         if native { return self.open_native_document(account_id, entry_id).await; }
+        anyhow::ensure!(entry.is_folder() || !entry.mime_type.starts_with("application/vnd.google-apps."), "Unsupported Google-native item; open it in Google Drive");
         let shared_root = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
@@ -286,13 +317,14 @@ impl Engine {
         if let Some(root_id) = shared_root { self.filesystem_listing(account_id, &root_id).await?; }
         let path = self.mounted_entry_path(account_id, entry_id).await?;
         // Preflight through the same engine so errors are visible even when the desktop opener exits early.
-        self.filesystem_content(account_id, entry_id).await.map_err(|_| anyhow::anyhow!("Download failed; see per-file status"))?;
-        let mut child = tokio::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install/configure xdg-utils and a default application")?;
-        match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-            Ok(status) => anyhow::ensure!(status?.success(), "Default application rejected the file; configure its MIME association"),
-            Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
+        if !entry.is_folder() {
+            self.filesystem_content(account_id, entry_id).await.map_err(|_| anyhow::anyhow!("Download failed; see per-file status"))?;
         }
-        Ok(())
+        // Recheck the mounted namespace after any content fetch before dispatching externally.
+        let current_path = self.mounted_entry_path(account_id, entry_id).await?;
+        self.desktop_access(account_id, entry_id).await?;
+        anyhow::ensure!(current_path == path, "Entry moved while opening; retry");
+        Self::open_mounted_path(&path).await
         })
     }
     pub(crate) async fn native_link_available(&self, account_id: &str, entry_id: &str) -> bool {
@@ -301,6 +333,7 @@ impl Engine {
             .any(|account| account.listings.iter().any(|listing| listing.entries.iter().any(|entry| entry.id == entry_id && entry.native_kind().is_some() && account.entry_hold(listing, entry).is_none())) || account.shortcut_targets.iter().any(|entry| entry.id == entry_id && entry.native_kind().is_some()))
     }
     async fn open_native_document(&self, account_id: &str, entry_id: &str) -> Result<()> {
+        self.desktop_access(account_id, entry_id).await?;
         let expected = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted)).context("Mount this account before opening")?;
@@ -311,6 +344,7 @@ impl Engine {
         let current = self.provider_call(account_id, self.0.dependencies.drive.native_document(&credentials, entry_id)).await.context("Google document unavailable; browser links do not provide offline editing")?;
         anyhow::ensure!(current.id == expected.id && current.mime_type == expected.mime_type && current.parents == expected.parents && current.name == expected.name, "Document metadata changed; refresh before opening");
         anyhow::ensure!(self.native_link_available(account_id, entry_id).await, "Document or account mount changed while opening; retry");
+        self.desktop_access(account_id, entry_id).await?;
         self.network_available(account_id).await?;
         let url = current.native_url().context("Unsupported native document")?;
         let mut child = tokio::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install xdg-utils and configure a browser")?;

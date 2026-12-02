@@ -783,3 +783,90 @@ async fn pause_offline_and_sync_are_independent_on_real_terminal() {
         .env("SYNCJETTY_TEST_CONTROLS_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
+
+struct SearchDrive;
+impl SearchDrive {
+    fn entry(id: &str) -> Entry {
+        let mut entry = AccountsDrive::entry("same-file");
+        entry.id = id.into();
+        entry.parents = vec!["same-root".into()];
+        entry.name = match id { "doc" => "Browser search document", "readonly" => "Shared search report.txt", _ => "same search.txt" }.into();
+        if id == "doc" { entry.mime_type = "application/vnd.google-apps.document".into(); }
+        if id == "readonly" { entry.access = Some(EntryAccess { shared_with_me: true, owners: vec!["owner@example.test".into()], can_edit: false, can_add_children: false }); }
+        if id == "same-root" || id == "unavailable" {
+            entry.name = if id == "same-root" { "My Drive" } else { "Unavailable metadata" }.into();
+            entry.mime_type = "application/vnd.google-apps.folder".into();
+            entry.parents = if id == "same-root" { vec![] } else { vec!["same-root".into()] };
+            entry.size = None;
+        }
+        entry
+    }
+}
+#[async_trait]
+impl Drive for SearchDrive {
+    async fn authorize(&self, cancel: CancellationToken) -> Result<(Identity, Credentials), ProviderError> { AccountsDrive.authorize(cancel).await }
+    async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { AccountsDrive.refresh(credentials).await }
+    async fn verify_scope(&self, _: &Credentials, _: &str) -> Result<(), ProviderError> { Ok(()) }
+    async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("cursor".into()) }
+    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+        if AccountsDrive::root().join("removed").exists() {
+            return Ok(ChangesPage { changes: vec![MetadataChange { id: "same-file".into(), removed: true, entry: Some(Self::entry("same-file")) }], next_page: None, new_start: Some("cursor".into()) });
+        }
+        let changes = if AccountsDrive::root().join("renamed").exists() {
+            let mut entry = Self::entry("same-file"); entry.name = "renamed search.txt".into();
+            vec![MetadataChange { id: "same-file".into(), removed: false, entry: Some(entry) }]
+        } else { vec![] };
+        Ok(ChangesPage { changes, next_page: None, new_start: Some("cursor".into()) })
+    }
+    async fn list(&self, _: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+        if folder == "unavailable" { return Err(ProviderError::PermissionDenied("Search fixture metadata unavailable".into())); }
+        Ok(Page { entries: ["same-file", "doc", "readonly", "unavailable"].into_iter().map(Self::entry).collect(), next_page: None, incomplete: false })
+    }
+    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> { Ok(Page { entries: vec![], next_page: None, incomplete: false }) }
+    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        Ok(RemoteFile { entry: Self::entry(id), revision: "same-version".into(), can_edit: id != "readonly", can_add_children: false })
+    }
+    async fn native_document(&self, _: &Credentials, id: &str) -> Result<Entry, ProviderError> {
+        Ok(Self::entry(id))
+    }
+    async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
+        if AccountsDrive::root().join("deny-download").exists() { return Err(ProviderError::PermissionDenied("Search download access revoked by owner".into())); }
+        std::fs::write(AccountsDrive::root().join(format!("downloaded-{}-{}", credentials.access_token, entry.id)), b"download observed").unwrap();
+        AccountsDrive.download(credentials, entry, destination).await
+    }
+}
+
+#[tokio::test]
+async fn cross_account_filename_search_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_SEARCH_TUI_CHILD").is_some() {
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(SearchDrive), credentials: Arc::new(AccountKeyring) }).unwrap();
+        for number in 1..=2 {
+            let id = format!("account-{number}");
+            std::fs::write(AccountsDrive::root().join("browser-account"), &id).unwrap();
+            engine.command(Command::Connect { reconnect: None }).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while engine.command(Command::Snapshot).await.unwrap().accounts.len() < number { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            }).await.unwrap();
+            engine.command(Command::Activate { account_id: id.clone(), mount_path: AccountsDrive::root().join(format!("mount-{number}")), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+            engine.command(Command::Browse { account_id: id.clone(), folder_id: "same-root".into(), more: false }).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !engine.command(Command::Snapshot).await.unwrap().accounts[number - 1].listings.iter().any(|listing| listing.folder_id == "same-root" && listing.state == Discovery::Complete) { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            }).await.unwrap();
+        }
+        engine.command(Command::SetOffline { account_id: "account-2".into(), offline: true }).await.unwrap();
+        engine.command(Command::Browse { account_id: "account-1".into(), folder_id: "unavailable".into(), more: false }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !engine.command(Command::Snapshot).await.unwrap().accounts[0].listings.iter().any(|listing| listing.folder_id == "unavailable" && matches!(listing.state, Discovery::Failed(_))) { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        assert!(engine.shutdown().await);
+        serve.abort();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = Process::new("python").arg("tests/support/search.py").arg(std::env::current_exe().unwrap()).arg(temp.path())
+        .env("SYNCJETTY_SEARCH_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}

@@ -494,6 +494,36 @@ pub struct Snapshot {
     pub notice: Option<String>,
 }
 
+/// A metadata-only projection of the durable engine state; never contacts Drive.
+#[derive(Clone, Debug)]
+pub struct SearchResults {
+    pub entries: Vec<SearchResult>,
+    pub accounts: Vec<SearchAccount>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchAccount {
+    pub account_id: String,
+    pub email: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    pub account_id: String,
+    pub account_email: String,
+    pub entry_id: String,
+    pub name: String,
+    pub location: String,
+    pub kind: String,
+    pub status: String,
+    pub can_open: bool,
+    pub can_reveal: bool,
+    pub can_pin: bool,
+    pub pinned: bool,
+    pub shortcut: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum Command {
     Connect { reconnect: Option<String> },
@@ -503,6 +533,7 @@ pub enum Command {
     Mount { account_id: String },
     Unmount { account_id: String },
     Open { account_id: String, entry_id: String },
+    Reveal { account_id: String, entry_id: String },
     RenameRemote { account_id: String, entry_id: String, name: String },
     InspectName { account_id: String, entry_id: String, destination: PathBuf },
     ReviewName { account_id: String, entry_id: String },

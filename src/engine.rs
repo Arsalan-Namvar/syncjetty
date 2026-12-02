@@ -23,6 +23,8 @@ mod shortcuts;
 mod cache;
 #[path = "pins.rs"]
 mod pins;
+#[path = "search.rs"]
+mod search;
 use discovery::{apply_observations, reconcile_observed_entry};
 
 pub(crate) fn filesystem_error(error: anyhow::Error) -> i32 { uploads::filesystem_errno(error) }
@@ -222,6 +224,7 @@ impl Engine {
             Some(locks) => Some(locks.credentials.lock().await),
             None => None,
         };
+        let reveal = matches!(&command, Command::Reveal { .. });
         let mut state = self.0.state.lock().await;
         match command {
             Command::OpenNativePath { path } => {
@@ -369,16 +372,20 @@ impl Engine {
                 let engine = self.clone();
                 tokio::spawn(async move { engine.unmount_account(&account_id).await; });
             },
-            Command::Open { account_id, entry_id } => {
+            Command::Open { account_id, entry_id } | Command::Reveal { account_id, entry_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
-                anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id && matches!(a.mount, MountState::Mounted)), "Mount this account before opening files (M)");
+                anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id && a.activated && matches!(a.mount, MountState::Mounted)), "Mount this account before opening files (M)");
+                state.snapshot.notice = Some(format!("{} pending for {entry_id} in account {account_id}", if reveal { "Reveal" } else { "Open" }));
                 let engine = self.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = engine.open_default(&account_id, &entry_id).await {
-                        let mut state = engine.0.state.lock().await;
-                        state.snapshot.notice = Some(format!("Cannot open file: {error:#}"));
-                        let _ = state.persist();
-                    }
+                    let result = if reveal { engine.reveal_default(&account_id, &entry_id).await } else { engine.open_default(&account_id, &entry_id).await };
+                    let action = if reveal { "Reveal" } else { "Open" };
+                    let mut state = engine.0.state.lock().await;
+                    state.snapshot.notice = Some(match result {
+                        Ok(()) => format!("{action} requested for {entry_id} in account {account_id}"),
+                        Err(error) => format!("{action} failed for {entry_id} in account {account_id}: {error:#}"),
+                    });
+                    let _ = state.persist();
                 });
             },
             Command::Cancel => {

@@ -49,6 +49,28 @@ struct DeletionConfirmation {
     choice: DeletionChoice,
     submitting: bool,
 }
+struct SearchView {
+    query: String,
+    editing: bool,
+    results: crate::SearchResults,
+    selected: usize,
+    scroll: usize,
+    follow_selection: bool,
+}
+
+impl SearchView {
+    fn refresh(&mut self, snapshot: &Snapshot) {
+        let results = snapshot.search_filenames(&self.query);
+        let previous = self.selected;
+        self.selected = self.results.entries.get(self.selected)
+            .and_then(|entry| results.entries.iter().position(|candidate|
+                candidate.account_id == entry.account_id && candidate.entry_id == entry.entry_id))
+            .unwrap_or(self.selected).min(results.entries.len().saturating_sub(1));
+        if self.selected != previous { self.follow_selection = true; }
+        self.results = results;
+    }
+}
+
 struct View {
     snapshot: Snapshot,
     account: usize,
@@ -73,6 +95,8 @@ struct View {
     deletion_confirmation: Option<DeletionConfirmation>,
     namespace_confirmation: Option<(String, String, crate::RemoteFile, bool)>,
     conflict_visible: bool,
+    search: SearchView,
+    search_panel: bool,
 }
 
 impl View {
@@ -146,6 +170,82 @@ impl View {
     }
     fn key(&mut self, key: KeyEvent, sender: &mpsc::Sender<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
+        if !self.search_panel && key.code == KeyCode::Char('/') && self.cache_settings.is_none()
+            && self.resolution.is_none() && self.conflict_confirmation.is_none()
+            && self.deletion_confirmation.is_none() && self.namespace_confirmation.is_none()
+            && !self.review.as_ref().is_some_and(|review| review.editing.is_some()) {
+            self.search_panel = true;
+            self.search.editing = true;
+            self.search.refresh(&self.snapshot);
+            self.error = None;
+            return true;
+        }
+        if self.search_panel {
+            if key.code == KeyCode::Esc { self.search_panel = false; return true; }
+            if self.search.editing {
+                match key.code {
+                    KeyCode::Enter => self.search.editing = false,
+                    KeyCode::Backspace => { self.search.query.pop(); }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.search.query.clear(),
+                    KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => self.search.query.push(c),
+                    _ => return true,
+                }
+                self.search.refresh(&self.snapshot);
+                self.search.selected = 0;
+                self.search.scroll = 0;
+                self.search.follow_selection = true;
+                self.error = None;
+                return true;
+            }
+            let count = self.search.results.entries.len();
+            match key.code {
+                KeyCode::Char('q') => return false,
+                KeyCode::Char('/') => self.search.editing = true,
+                KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+                    self.search.selected = match key.code {
+                        KeyCode::Up => self.search.selected.saturating_sub(1),
+                        KeyCode::Down => (self.search.selected + 1).min(count.saturating_sub(1)),
+                        KeyCode::Home => 0,
+                        _ => count.saturating_sub(1),
+                    };
+                    self.search.follow_selection = true;
+                }
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    self.search.scroll = if key.code == KeyCode::PageUp { self.search.scroll.saturating_sub(5) }
+                        else { self.search.scroll.saturating_add(5) };
+                    self.search.follow_selection = false;
+                }
+                KeyCode::Enter | KeyCode::Char('v' | 'p' | 'u') => {
+                    if let Some(entry) = self.search.results.entries.get(self.search.selected) {
+                        if key.code == KeyCode::Char('p') && entry.pinned {
+                            self.error = Some("Already pinned; u unpins. Review pin exceptions in P pending work.".into());
+                            return true;
+                        }
+                        let allowed = match key.code {
+                            KeyCode::Enter => entry.can_open,
+                            KeyCode::Char('v') => entry.can_reveal,
+                            KeyCode::Char('u') => entry.pinned,
+                            _ => entry.can_pin,
+                        };
+                        if !allowed {
+                            self.error = Some(format!("Action unavailable: {}", entry.status));
+                            return true;
+                        }
+                        let account_id = entry.account_id.clone();
+                        let entry_id = entry.entry_id.clone();
+                        let command = match key.code {
+                            KeyCode::Enter => Command::Open { account_id, entry_id },
+                            KeyCode::Char('v') => Command::Reveal { account_id, entry_id },
+                            _ if entry.shortcut => Command::PinShortcut { account_id, entry_id, pinned: key.code == KeyCode::Char('p') },
+                            _ => Command::PinFile { account_id, entry_id, pinned: key.code == KeyCode::Char('p') },
+                        };
+                        self.send(sender, command);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         if let Some((account_id, editing)) = self.cache_settings.as_mut() {
             if let Some(text) = editing {
                 match key.code {
@@ -1059,6 +1159,54 @@ fn conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     lines
 }
 
+fn search_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
+    let search = &mut view.search;
+    let mut lines = Vec::new();
+    wrap(&mut lines, "FILENAME SEARCH | all connected accounts | discovered names only; no content search or network discovery", width);
+    wrap(&mut lines, &format!("Query: {}{}", search.query, if search.editing { "_" } else { "" }), width);
+    wrap(&mut lines, if search.editing { "Type query | Backspace delete | Ctrl-U clear | Enter results | Esc back" }
+        else { "/ edit query | Up/Down select | Home/End first/last | PageUp/PageDown scroll | Enter open | v reveal | p pin | u unpin | Esc back | q close" }, width);
+    if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Status: {notice}"), width); }
+    if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
+    // Keep unbounded query/diagnostic text scrollable rather than allowing it
+    // to consume the entire result viewport on constrained terminals.
+    let header_budget = (height / 3).max(1);
+    let mut body = if lines.len() > header_budget { lines.split_off(header_budget) } else { Vec::new() };
+    let header = lines.len();
+    for account in &search.results.accounts {
+        wrap(&mut body, &format!("Account: {} | ID: {} | {}", account.email, account.account_id, account.status), width);
+    }
+    wrap(&mut body, &format!("{} matching filenames", search.results.entries.len()), width);
+    if search.query.trim().is_empty() { wrap(&mut body, "Enter a filename fragment to search retained metadata across accounts.", width); }
+    let mut selected_range = None;
+    for (index, entry) in search.results.entries.iter().enumerate() {
+        let start = body.len();
+        wrap(&mut body, &format!("{} {} | {} | {}", if index == search.selected { ">" } else { " " }, entry.name, entry.account_email, entry.kind), width);
+        wrap(&mut body, &format!("Location: {} | Account ID: {} | Entry ID: {}", entry.location, entry.account_id, entry.entry_id), width);
+        wrap(&mut body, &format!("Status: {}", entry.status), width);
+        wrap(&mut body, &format!("Enter open: {} | v reveal: {} | p pin: {} | u unpin: {}",
+            if entry.can_open { "enabled" } else { "disabled (see status)" },
+            if entry.can_reveal { "enabled" } else { "disabled (see status)" },
+            if entry.pinned { "disabled (already pinned; u unpins)" } else if entry.can_pin { "enabled" } else { "disabled (see status)" },
+            if entry.pinned { "enabled" } else { "disabled (not pinned)" }), width);
+        if index == search.selected { selected_range = Some((start, body.len())); }
+    }
+    let available = height.saturating_sub(header + 1);
+    search.scroll = search.scroll.min(body.len().saturating_sub(available));
+    if search.follow_selection {
+        if let Some((start, end)) = selected_range {
+            if start < search.scroll { search.scroll = start; }
+            if end > search.scroll + available { search.scroll = end.saturating_sub(available).min(start); }
+        }
+        search.follow_selection = false;
+    }
+    lines.extend(body.iter().skip(search.scroll).take(available).cloned());
+    if body.len() > available {
+        wrap(&mut lines, &format!("Lines {}-{}/{} | PageUp/PageDown scroll", search.scroll + 1, (search.scroll + available).min(body.len()), body.len()), width);
+    }
+    lines
+}
+
 fn draw(view: &mut View) -> Result<()> {
     let (width, height) = terminal::size()?;
     let width = usize::from(width.saturating_sub(1));
@@ -1066,7 +1214,7 @@ fn draw(view: &mut View) -> Result<()> {
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
         "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
-        "g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache"] {
+        "/ search filenames | g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache"] {
         // Keep each key and its action together across terminal widths.
         // Character wrapping can otherwise split labels such as C conflicts.
         let mut row = String::new();
@@ -1272,6 +1420,7 @@ fn draw(view: &mut View) -> Result<()> {
             wrap(&mut lines, "Clean removes only eligible clean, unpinned local copies; protected work and Drive contents stay intact. Open files may delay reclamation.", width);
         }
     }
+    if view.search_panel { lines = search_lines(view, width, height); }
     let mut stdout = io::stdout().lock();
     queue!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
     for (row, line) in lines.iter().take(height).enumerate() {
@@ -1307,7 +1456,8 @@ pub async fn run(client: Client) -> Result<()> {
             if replies.send(Reply { activation, conflict, shortcut, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, cache_settings: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
+    let search = SearchView { query: String::new(), editing: false, results: snapshot.search_filenames(""), selected: 0, scroll: 0, follow_selection: false };
+    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, cache_settings: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false, search, search_panel: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
@@ -1321,6 +1471,7 @@ pub async fn run(client: Client) -> Result<()> {
                         let selected_id = view.account().map(|account| account.identity.id.clone());
                         let selected_account = selected_id.as_ref().and_then(|id| snapshot.accounts.iter().position(|account| &account.identity.id == id));
                         view.snapshot = snapshot;
+                        view.search.refresh(&view.snapshot);
                         if let Some((account_id, source)) = &reply.shortcut {
                             if let Some(account) = view.snapshot.accounts.iter().find(|account| &account.identity.id == account_id) {
                                 let mut id = source.as_str();
@@ -1346,7 +1497,7 @@ pub async fn run(client: Client) -> Result<()> {
                 }
             }
             view.review();
-            if let Some(account) = view.account().filter(|account| account.activated && !account.paused && !account.work_offline && !account.needs_reconnect) {
+            if let Some(account) = view.account().filter(|account| !view.search_panel && account.activated && !account.paused && !account.work_offline && !account.needs_reconnect) {
                 let folder = view.folder().unwrap().0.to_owned();
                 if !view.requested.contains(&(account.identity.id.clone(), folder.clone()))
                     && !account.listings.iter().any(|listing| listing.folder_id == folder && !matches!(listing.state, Discovery::NotStarted)) {

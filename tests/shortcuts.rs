@@ -204,6 +204,10 @@ async fn account_local_shortcut_resolution_chains_loss_and_cycles() {
     for (source, target) in [("file-link", "target"), ("chain-link", "target"), ("folder-link", "shared-folder"), ("team-link", "team-file"), ("team-folder-link", "team-folder")] {
         let snapshot = resolve(&engine, source).await.unwrap();
         assert!(account(&snapshot).shortcut_targets.iter().any(|entry| entry.id == target), "{source} must resolve to {target}");
+        let results = snapshot.search_filenames(&account(&snapshot).shortcut_targets.iter().find(|entry| entry.id == target).unwrap().name);
+        let result = results.entries.iter().find(|entry| entry.account_id == "account-a" && entry.entry_id == target).unwrap();
+        assert!(result.can_open && result.can_reveal && result.can_pin, "{}: {}", result.name, result.status);
+        assert!(result.location.contains("Shortcut target:"));
     }
     assert!(resolve(&engine, "denied-link").await.is_err());
     let snapshot = engine.command(Command::Snapshot).await.unwrap();
@@ -253,6 +257,10 @@ async fn mounted_shortcuts_follow_exact_target_bytes_and_reject_local_symlinks()
         assert!(std::fs::symlink_metadata(mount.join("local-link")).is_err());
         assert!(std::fs::symlink_metadata(mount.join("copied-link")).is_err());
     }}).await.unwrap();
+    let searched = engine.command(Command::Snapshot).await.unwrap().search_filenames("child-exact");
+    let child = searched.entries.iter().find(|entry| entry.entry_id == "child").unwrap();
+    assert!(child.can_open && child.can_reveal && child.can_pin, "{}", child.status);
+    assert!(child.location.contains("Shortcut target:") && child.location.contains("folder-link"));
     let failed = engine.command(Command::Snapshot).await.unwrap();
     assert!(account(&failed).shortcut_errors.contains_key("denied-link"));
     assert!(account(&failed).shortcut_errors.contains_key("cycle-a"));

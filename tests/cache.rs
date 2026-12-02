@@ -285,12 +285,15 @@ async fn real_mount_lru_is_account_local_and_eviction_retains_cloud_identity() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(read(mount.join("beta.bin")).await.unwrap(), BETA);
     }
+    // close(2) can return before FUSE releases its engine-side descriptor.
+    // Wait for public usage rather than assuming those blocks are reclaimable.
+    wait(&engine, |snapshot| ["alice", "bob"].iter().all(|id| account(snapshot, id).cache_usage.reclaimable_bytes == budget)).await;
     // Touch alpha after beta, then admit a third file. Only beta is LRU.
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(read(alice.join("alpha.bin")).await.unwrap(), ALPHA);
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(read(alice.join("gamma.bin")).await.unwrap(), GAMMA);
-    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    let snapshot = wait(&engine, |snapshot| account(snapshot, "alice").cache_usage.reclaimable_bytes == (ALPHA.len() + GAMMA.len()) as u64).await;
     assert_eq!(account(&snapshot, "alice").cache_usage.evictable_bytes, (ALPHA.len() + GAMMA.len()) as u64);
     assert_eq!(account(&snapshot, "alice").cache_usage.protected_bytes, 0);
     assert_eq!(account(&snapshot, "alice").cache_usage.reclaimable_bytes, (ALPHA.len() + GAMMA.len()) as u64);
@@ -309,6 +312,10 @@ async fn real_mount_lru_is_account_local_and_eviction_retains_cloud_identity() {
     offline(&engine, "alice", false).await;
     assert_eq!(read(alice.join("beta.bin")).await.unwrap(), BETA);
     assert_eq!(cloud.transfers("alice", "beta"), 2, "online reopen must really redownload");
+    wait(&engine, |snapshot| {
+        let usage = &account(snapshot, "alice").cache_usage;
+        usage.evictable_bytes == usage.reclaimable_bytes
+    }).await;
     let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
     assert_eq!(account(&snapshot, "alice").cache_usage.evictable_bytes, 0);
     assert_eq!(account(&snapshot, "bob").cache_usage.evictable_bytes, budget);

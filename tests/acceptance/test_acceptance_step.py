@@ -40,6 +40,11 @@ class PublicSnapshotContractTests(unittest.TestCase):
         account = snapshot["accounts"][0]
         self.assertEqual(account["mount_identity"], [42, 17])
         self.assertEqual(account["downloads"][0]["state"], {"Cached": {"bytes": 1}})
+        self.assertEqual(account["downloads"][1]["state"], "Evicted")
+        self.assertEqual(account["cache_usage"], {
+            "evictable_bytes": 10, "protected_bytes": 20, "reclaimable_bytes": 5,
+        })
+        self.assertEqual(account["cache_access"], {"cached-content": 7})
         listing = account["listings"][0]
         self.assertEqual(listing["represented_collisions"], ["report.gdoc"])
         self.assertEqual(listing["change_cursor"], "cursor-1")
@@ -147,6 +152,16 @@ class PublicSnapshotContractTests(unittest.TestCase):
             (("secret",), "not-public"),
             ((*account, "secret"), "not-public"),
             ((*account, "cache_bytes"), True),
+            ((*account, "cache_usage"), []),
+            ((*account, "cache_usage"), {"evictable_bytes": 0}),
+            ((*account, "cache_usage", "secret"), "not-public"),
+            ((*account, "cache_usage", "evictable_bytes"), True),
+            ((*account, "cache_usage", "protected_bytes"), -1),
+            ((*account, "cache_usage", "reclaimable_bytes"), "5"),
+            ((*account, "cache_access"), []),
+            ((*account, "cache_access"), {"content": -1}),
+            ((*account, "cache_access"), {"content": True}),
+            ((*account, "cache_access"), {"content": {"secret": "not-public"}}),
             ((*account, "mount_identity"), [42, -1]),
             ((*account, "downloads", 0, "state"), {"Cached": {"bytes": True}}),
             ((*account, "downloads", 0, "completed_entry", "secret"), "not-public"),

@@ -151,6 +151,7 @@ impl Engine {
             state.persist()?;
         }
         if pinned { self.cache_shortcut(account_id, source).await?; }
+        if !pinned { self.reclaim_cache(account_id, false).await?; }
         Ok(())
     }
 

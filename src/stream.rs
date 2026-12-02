@@ -1,5 +1,4 @@
 use super::*;
-use sha2::{Digest, Sha256};
 
 
 impl Engine {
@@ -148,6 +147,10 @@ impl Engine {
                 let mut state = self.0.state.lock().await;
                 if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
                     if let Some(download) = account.downloads.iter_mut().find(|d| d.entry_id == entry_id) { download.state = ContentState::Failed(format!("{error:#}. Open again to retry.")); }
+                    else {
+                        let version = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).and_then(|entry| entry.version.clone());
+                        account.downloads.push(Download { entry_id: entry_id.into(), version, state: ContentState::Failed(format!("{error:#}. Open again to retry.")), completed_entry: None });
+                    }
                 }
                 state.snapshot.notice = Some(format!("Download failed: {error:#}. Open again to retry."));
                 let _ = state.persist();
@@ -175,15 +178,20 @@ impl Engine {
             }
             (entry, remote_entry, cached)
         };
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&(account_id, &entry.id, entry.content_revision.as_ref().or(entry.version.as_ref())))?));
+        let key = cache::content_key(account_id, &entry);
         let complete = self.0.cache.join(&key);
         let partial = self.0.cache.join(format!("{key}.partial"));
         if cached {
             if let Ok(file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&complete) {
-                if file.metadata()?.len() == entry.size.as_deref().context("Missing file size")?.parse::<u64>()? { return Ok(file); }
+                if file.metadata()?.len() == entry.size.as_deref().context("Missing file size")?.parse::<u64>()? {
+                    self.touch_cache(account_id, &complete).await?;
+                    return Ok(file);
+                }
             }
         }
         self.network_available(account_id).await?;
+        let expected = entry.size.as_deref().context("Missing file size")?.parse::<u64>()?;
+        let _reservation = self.reserve_space(account_id, entry_id, expected, true).await?;
         {
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;
@@ -217,6 +225,7 @@ impl Engine {
             account.downloads.push(Download { entry_id: entry_id.into(), version: entry.version.clone(), state: ContentState::Cached { bytes }, completed_entry: Some(completed_entry) });
             state.persist()?;
             drop(state);
+            self.touch_cache(account_id, &complete).await?;
             // Only bind an inspection to the exact downloaded metadata version and
             // real identity; a newer inspection must not become this copy's baseline.
             // Failure to inspect never invalidates a completed read.

@@ -163,13 +163,24 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts"))
+               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "cache_usage", "cache_access"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
         text(account["mount_path"])
         if type(account["cache_bytes"]) is not int or account["cache_bytes"] < 0:
             raise ValueError("invalid public status cache budget")
+        if "cache_usage" in account:
+            usage = account["cache_usage"]
+            fields(usage, ("evictable_bytes", "protected_bytes", "reclaimable_bytes"))
+            for value in usage.values():
+                natural(value)
+        access = account.get("cache_access", {})
+        if not isinstance(access, dict):
+            raise ValueError("invalid public cache access")
+        for filename, recency in access.items():
+            text(filename)
+            natural(recency)
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
         boolean(account.get("work_offline", False))
@@ -230,7 +241,7 @@ def public_snapshot(raw):
                 fields(content["Cached"], ("bytes",))
                 natural(content["Cached"]["bytes"])
             else:
-                variant_state(content, ("Downloading",))
+                variant_state(content, ("Downloading", "Evicted"))
         for remote in sequence(account.get("remote_files", [])):
             remote_file(remote)
         for conflict in sequence(account.get("conflicts", [])):

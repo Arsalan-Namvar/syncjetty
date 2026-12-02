@@ -19,6 +19,8 @@ mod deletion_conflicts;
 mod namespace;
 #[path = "shortcuts.rs"]
 mod shortcuts;
+#[path = "cache.rs"]
+mod cache;
 use discovery::{apply_observations, reconcile_observed_entry};
 
 pub(crate) fn filesystem_error(error: anyhow::Error) -> i32 { uploads::filesystem_errno(error) }
@@ -69,6 +71,9 @@ struct Shared {
     transfers: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
     cache: PathBuf,
+    storage: Mutex<()>,
+    disk: Arc<dyn DiskSpace>,
+    reserved_bytes: StdMutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
     sync_worker_started: std::sync::atomic::AtomicBool,
 }
 struct MountedSession {
@@ -139,6 +144,10 @@ impl Engine {
 
     /// The daemon owns the exclusive state-directory lock. No network work during open.
     pub fn open(path: &Path, dependencies: Dependencies) -> Result<Self> {
+        Self::open_with_disk_space(path, dependencies, Arc::new(cache::LocalDisk))
+    }
+
+    pub fn open_with_disk_space(path: &Path, dependencies: Dependencies, disk: Arc<dyn DiskSpace>) -> Result<Self> {
         if !path.exists() {
             fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?;
         }
@@ -180,7 +189,9 @@ impl Engine {
         let metadata = fs::symlink_metadata(&cache)?;
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, sync_worker_started: std::sync::atomic::AtomicBool::new(false) })))
+        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
+        engine.recover_cache()?;
+        Ok(engine)
     }
 
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
@@ -211,7 +222,22 @@ impl Engine {
                 }).await??;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
-            Command::Snapshot => {},
+            Command::Snapshot => { self.refresh_cache_usage(&mut state)?; },
+            Command::SetCacheBudget { account_id, cache_bytes } => {
+                anyhow::ensure!(cache_bytes > 0 && cache_bytes <= i64::MAX as u64, "Cache budget must be a positive byte count");
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
+                account.cache_bytes = cache_bytes;
+                state.persist()?;
+                drop(state);
+                self.reclaim_cache(&account_id, false).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::CleanCache { account_id } => {
+                anyhow::ensure!(state.snapshot.accounts.iter().any(|account| account.identity.id == account_id), "Unknown account");
+                drop(state);
+                self.reclaim_cache(&account_id, true).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
             Command::ResolveShortcut { account_id, entry_id } => {
                 drop(state);
                 self.resolve_shortcut(&account_id, &entry_id).await?;
@@ -506,6 +532,8 @@ impl Engine {
             let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
             let partial = pinned.join(format!(".syncjetty-inspection-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
             let result = async {
+                let expected_bytes = expected.size.as_deref().context("Missing inspection size")?.parse::<u64>()?;
+                let _reservation = self.reserve_inspection(&pinned, expected_bytes).await?;
                 self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &expected, &partial)).await?;
                 let output = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
                 anyhow::ensure!(output.metadata()?.is_file() && output.metadata()?.len() == expected.size.as_deref().context("Missing inspection size")?.parse::<u64>()?, "Incomplete inspection download");
@@ -570,7 +598,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new() });
             }
             Ok(())
         })();
@@ -945,6 +973,7 @@ mod request_policy_tests {
                 namespace_changes: vec![],
                 shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],
                 shared_drives: vec![], shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(),
+                cache_usage: Default::default(), cache_access: Default::default(),
             });
             state.persist().unwrap();
         }

@@ -197,6 +197,7 @@ impl Engine {
                     anyhow::ensure!(remote.entry.parents == original.as_ref().context("Missing attempted placement")?.parents, "Uncertain create placement changed; retained for review");
                     if !remote.entry.is_folder() {
                         let verification = self.working_path(account_id, &format!("{id}-namespace-verify"));
+                        let _reservation = self.reserve_space(account_id, id, remote.entry.size.as_deref().context("Missing verification size")?.parse()?, false).await?;
                         self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &remote.entry, &verification)).await?;
                         let same = uploads::files_equal(&self.working_path(account_id, &format!("{id}-upload-{}", upload.attempt_generation.unwrap())), &verification)?;
                         fs::remove_file(verification)?;

@@ -143,9 +143,42 @@ try:
         assert (root / "opened-bytes").read_bytes() == b"streamed bytes\0not metadata\n"
         assert (root / "opened-path").read_text() == str(root / "名前-é-drive" / "Documents" / "nested.txt")
         mounted_file = root / "名前-é-drive" / "Documents" / "nested.txt"
+        # Edit a mounted account without reactivation or changing its mount.
+        resize(10, 80)
+        key(b"b\x150\r")
+        expect("Cache budget must be positive whole GiB")
+        key(b"\x158589934592\r")
+        expect("Cache budget must be positive whole GiB")
+        key(b"\x153\r")
+        expect("Budget: 3221225472 bytes")
+        expect("Evictable: 28 bytes")
+        expect("Protected: 0 bytes")
+        key(b"\x1b")
+        resize(48, 160)
+        expect("Mounted - U safely unmounts")
         key(b"o")
         expect("Work offline")
         assert mounted_file.read_bytes() == b"streamed bytes\0not metadata\n"
+        with mounted_file.open("rb", buffering=0) as held:
+            key(b"E")
+            expect("Retained in use: 28 bytes")
+            assert held.read() == b"streamed bytes\0not metadata\n"
+        key(b"E")
+        expect("Evictable: 0 bytes")
+        expect("Protected: 0 bytes")
+        key(b"\x1b")
+        try:
+            mounted_file.read_bytes()
+        except OSError as error:
+            assert error.errno == errno.ENETDOWN, error
+        else:
+            raise AssertionError("Cleaned cache remained readable offline")
+        assert mounted_file.exists(), "Cache cleanup removed the cloud entry"
+        key(b"o")
+        expect("Online - o works offline")
+        assert mounted_file.read_bytes() == b"streamed bytes\0not metadata\n"
+        key(b"o")
+        expect("Work offline")
         uncached = root / "名前-é-drive" / "second-page.txt"
         started = time.monotonic()
         try:
@@ -160,6 +193,10 @@ try:
             saved.flush()
             os.fsync(saved.fileno())
         expect("Pending upload")
+        key(b"E")
+        expect("Protected: 29 bytes")
+        assert mounted_file.read_bytes() == b"durable TUI save\0exact bytes\n"
+        key(b"\x1b")
         resize(10, 100)
         expect("Work offline")
         expect("Pending upload")
@@ -197,6 +234,12 @@ try:
         expect("Pending conflict")
         assert mounted_file.read_bytes() == b"keep this conflicting local save\n"
         assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
+        key(b"E")
+        expect("Protected: 66 bytes")  # saved file plus immutable attempted-upload snapshot
+        assert mounted_file.read_bytes() == b"keep this conflicting local save\n"
+        assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
+        key(b"\x1b")
+        expect("Mounted - U safely unmounts")
         key(b"U")
         expect("Unmounted - M mounts")
         key(b"m\x15" + str(root / "reapproved-drive").encode() + b"\r")
@@ -230,6 +273,12 @@ try:
     buffer = b""
     expect("alice@example.test")
     expect("second-page.txt")
+    expect("Work offline")
+    key(b"b")
+    expect("Budget: 3221225472 bytes" if exercise_fuse else "Budget: 2147483648 bytes")
+    key(b"\x1b")  # Cancel editing without changing persisted budget.
+    expect("CACHE SETTINGS | b edit GiB | E clean | Esc back")
+    key(b"\x1b")  # Return to the browser.
     expect("Work offline")
     key(b"o")
     expect("Online - o works offline")
@@ -292,10 +341,11 @@ try:
     key(b"U")
     expect("Unmounted - M mounts")
     close()
-    print("Observed real TUI: cancellation, provider failure, activation review, cache-budget limitation, pagination, held-name metadata browsing, close/restart retention")
+    print("Observed real TUI: cancellation, provider failure, activation review, persistent account cache budget, pagination, held-name metadata browsing, close/restart retention")
     if exercise_fuse:
         print("Real FUSE/TUI evidence: opener retry and exact bytes; durable saves and uploads; persistent conflict after restart; C panel reviewed local/Drive identity and versions; Escape cancelled; 10x80 approval blocked; stale choice refreshed newer Drive state without overwrite; explicit keep-local synchronized exact bytes; safe unmount/remount. Not live Google/default desktop proof.")
         print("Real FUSE/TUI evidence: offline toggle/restart retention, cached bytes and pending saves, prompt ENETDOWN for uncached open, narrow-screen offline/auth pause, browser reconnect control and recovered upload; opener retry, exact remote bytes, persistent conflict; safe unmount/remount. Not live Google or default desktop application proof.")
+        print("Real FUSE/TUI cache evidence: 10x80 mounted-budget edit and validation; persisted budget after restart; cleanup reported retained open handles, retained cloud entries, forced offline ENETDOWN and exact online redownload; pending saves and conflicts survived cleanup. Not live Google proof.")
     else:
         print("SKIPPED mounted-file/opener evidence: SYNCJETTY_SKIP_FUSE=1")
 finally:

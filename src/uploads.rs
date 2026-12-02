@@ -144,6 +144,7 @@ impl Engine {
             if listing.entries.iter().any(|entry| entry.name == name) { return Err(libc::EEXIST); }
         }
         self.write_permission(account_id, parent, true).await?;
+        let _reservation = self.reserve_space(account_id, parent, 0, false).await.map_err(filesystem_errno)?;
         let mut random = [0u8; 16];
         use rand::RngCore;
         rand::rngs::OsRng.try_fill_bytes(&mut random).map_err(|_| libc::EIO)?;
@@ -181,6 +182,7 @@ impl Engine {
         let exists = exists && (!clean || self.local_content(account_id, entry_id).await.map_err(filesystem_errno)?.is_some());
         if !exists {
             let source = self.download_content(account_id, entry_id).await.map_err(filesystem_errno)?;
+            let _reservation = self.reserve_space(account_id, entry_id, source.metadata().map_err(io_errno)?.len(), false).await.map_err(filesystem_errno)?;
             let mut destination = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
             std::io::copy(&mut &source, &mut destination).map_err(io_errno)?;
             destination.sync_all().map_err(io_errno)?;
@@ -197,6 +199,10 @@ impl Engine {
     pub(crate) async fn filesystem_write(&self, account_id: &str, entry: &str, file: &fs::File, offset: u64, bytes: &[u8], truncate: Option<u64>) -> Result<u32, i32> {
         let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry.into())).or_default().clone();
         let _guard = lock.lock().await;
+        let opened_size = file.metadata().map_err(io_errno)?.len();
+        let end = offset.checked_add(bytes.len() as u64).ok_or(libc::EFBIG)?;
+        let required = truncate.unwrap_or(opened_size).max(end).saturating_sub(opened_size);
+        let _reservation = self.reserve_space(account_id, entry, required, false).await.map_err(filesystem_errno)?;
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
         if namespace::hidden(account, entry) { return Err(libc::ENOENT); }
@@ -234,7 +240,15 @@ impl Engine {
         let Some(upload) = account_state.uploads.iter().find(|u| u.entry_id == entry) else { return Ok(None); };
         let known = account_state.listings.iter().flat_map(|l| &l.entries).chain(&account_state.shortcut_targets).find(|e| e.id == entry);
         if matches!(upload.state, UploadState::Uploaded) && known.is_some_and(|e| upload.baseline.as_ref().is_some_and(|b| !discovery::same_content(&b.entry, e))) { return Ok(None); }
-        Ok(Some(fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(self.working_path(account, entry))?))
+        let path = self.working_path(account, entry);
+        let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
+            Ok(file) => file,
+            Err(error) if matches!(upload.state, UploadState::Uploaded) && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        drop(state);
+        self.touch_cache(account, &path).await?;
+        Ok(Some(file))
     }
 
     async fn sync_uploads(&self, account: &str) {
@@ -345,6 +359,7 @@ impl Engine {
                     if remote.entry.name == upload.entry.name && remote.entry.parents == [parent.clone()] && mime_matches {
                         let verified = if remote.entry.is_folder() { true } else {
                             let verification = self.working_path(account_id, &format!("{entry_id}-verify"));
+                            let _reservation = self.reserve_space(account_id, entry_id, remote.entry.size.as_deref().context("Missing verification size")?.parse()?, false).await?;
                             let downloaded = self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &remote.entry, &verification)).await;
                             let same = match downloaded {
                                 Ok(()) => files_equal(&snapshot, &verification)?,
@@ -396,6 +411,7 @@ impl Engine {
             Err(error) => return Err(error.into()),
         };
         let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry_id.into())).or_default().clone();
+        let _reservation = self.reserve_space(account_id, entry_id, fs::metadata(self.working_path(account_id, entry_id))?.len(), false).await?;
         let snapshot;
         {
             let _guard = lock.lock().await;
@@ -440,6 +456,8 @@ impl Engine {
             known.content_revision = remote.entry.content_revision.clone();
         }
         state.persist()?;
+        drop(state);
+        self.enqueue_cache_trim(account_id.into());
         Ok(())
     }
 }

@@ -230,6 +230,7 @@ impl Engine {
             } else {
                 let digest = current.local_digest.clone().context("Local survivor unavailable")?;
                 let source = self.conflict_source(account_id, id, &format!("deletion-local-{digest}"));
+                let _reservation = self.reserve_space(account_id, id, fs::metadata(self.working_path(account_id, id))?.len(), false).await?;
                 durable_copy(&self.working_path(account_id, id), &self.0.cache.join(&source))?;
                 (source, digest)
             };
@@ -323,6 +324,7 @@ impl Engine {
             }
             let remote = journal.result.clone().context("Restored file unavailable")?;
             anyhow::ensure!(self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote.entry.id)).await? == remote, "Restored Drive file changed before local completion");
+            let _reservation = self.reserve_space(account_id, id, fs::metadata(self.0.cache.join(&journal.source))?.len(), false).await?;
             atomic_install(&self.0.cache.join(&journal.source), &self.working_path(account_id, id))?;
             let mut state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Unknown account")?;

@@ -45,6 +45,7 @@ impl Engine {
             anyhow::ensure!(saved.choice == choice, "An interrupted resolution is already preserving {:?}; retry that choice before choosing another", saved.choice);
         } else {
             let local_source = self.conflict_source(account_id, entry_id, &format!("local-{}", current.local_digest));
+            let _reservation = self.reserve_space(account_id, entry_id, fs::metadata(self.working_path(account_id, entry_id))?.len(), false).await?;
             durable_copy(&self.working_path(account_id, entry_id), &self.0.cache.join(&local_source))?;
             journal = Some(ConflictJournal {
                 choice, original: current.clone(), local_source, copies: vec![],
@@ -60,6 +61,7 @@ impl Engine {
             // A fresh confirmation can include a newer local save, without reusing
             // an immutable source associated with a previous remote attempt.
             journal.local_source = self.conflict_source(account_id, entry_id, &format!("local-{}", current.local_digest));
+            let _reservation = self.reserve_space(account_id, entry_id, fs::metadata(self.working_path(account_id, entry_id))?.len(), false).await?;
             durable_copy(&self.working_path(account_id, entry_id), &self.0.cache.join(&journal.local_source))?;
             journal.original.local = current.local.clone();
             journal.original.local_generation = current.local_generation;
@@ -277,6 +279,7 @@ impl Engine {
         if !path.exists() {
             let partial = path.with_extension("partial");
             match fs::remove_file(&partial) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into()) }
+            let _reservation = self.reserve_space(account, entry, remote.entry.size.as_deref().context("Missing conflict download size")?.parse()?, false).await?;
             self.0.dependencies.drive.download(credentials, &remote.entry, &partial).await?;
             fs::File::open(&partial)?.sync_all()?;
             anyhow::ensure!(self.0.dependencies.drive.inspect(credentials, &remote.entry.id).await? == *remote, "Drive changed while downloading; no mutation was made using that snapshot");
@@ -398,6 +401,9 @@ impl Engine {
             anyhow::ensure!(!self.conflict_name_occupied(account_id, &completed.entry, credentials).await?, "Drive conflict-copy name became ambiguous; resolution remains held");
         }
         let source = if journal.choice == ConflictChoice::KeepDrive { journal.drive_source.as_ref().context("Drive snapshot unavailable")? } else { &journal.local_source };
+        let mut install_bytes = fs::metadata(self.0.cache.join(source))?.len();
+        for copy in &journal.copies { install_bytes = install_bytes.checked_add(fs::metadata(self.0.cache.join(&copy.source))?.len()).context("Conflict copies exceed local storage")?; }
+        let _reservation = self.reserve_space(account_id, entry_id, install_bytes, false).await?;
         // Always replace the inode. A pre-resolution writable descriptor cannot
         // later write into the newly chosen data through filesystem_write.
         {
@@ -444,6 +450,11 @@ impl Engine {
         });
         state.persist()?;
         drop(state);
+        for source in std::iter::once(&journal.local_source).chain(journal.drive_source.iter()).chain(journal.copies.iter().map(|copy| &copy.source)) {
+            match fs::remove_file(self.0.cache.join(source)) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+        }
+        fs::File::open(&self.0.cache)?.sync_all()?;
+        self.enqueue_cache_trim(account_id.into());
         self.invalidate_namespace(account_id).await
     }
 }

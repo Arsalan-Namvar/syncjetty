@@ -231,6 +231,10 @@ impl Filesystem for StreamedFs {
     fn release(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, _: Option<u64>, _: bool, reply: ReplyEmpty) {
         self.link_handles.remove(&fh);
         self.handles.lock().unwrap().remove(&fh); reply.ok();
+        if let Some(engine) = self.engine.upgrade() {
+            let account = self.account.clone();
+            self.runtime.spawn(async move { engine.enqueue_cache_trim(account); });
+        }
     }
     fn create(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, _: u32, _: u32, _: i32, reply: ReplyCreate) {
         let result = self.create_entry(parent, name, false).and_then(|ino| {

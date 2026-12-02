@@ -230,6 +230,7 @@ pub enum MountState {
 pub enum ContentState {
     Downloading,
     Cached { bytes: u64 },
+    Evicted,
     Failed(String),
 }
 
@@ -374,11 +375,23 @@ pub struct PendingNamespace {
     pub observed: Option<RemoteFile>,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct CacheUsage {
+    pub evictable_bytes: u64,
+    pub protected_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Account {
     pub identity: Identity,
     pub mount_path: PathBuf,
     pub cache_bytes: u64,
+    #[serde(default)]
+    pub cache_usage: CacheUsage,
+    /// Persistent logical recency, keyed by private cache filename.
+    #[serde(default)]
+    pub cache_access: HashMap<String, u64>,
     pub activated: bool,
     pub needs_reconnect: bool,
     #[serde(default)]
@@ -457,6 +470,8 @@ pub enum Command {
     DeleteLocal { account_id: String, entry_id: String },
     ResolveNamespace { account_id: String, entry_id: String, remote: RemoteFile, keep_local: bool },
     SetOffline { account_id: String, offline: bool },
+    SetCacheBudget { account_id: String, cache_bytes: u64 },
+    CleanCache { account_id: String },
     OpenNativePath { path: PathBuf },
     ResolveShortcut { account_id: String, entry_id: String },
     PinShortcut { account_id: String, entry_id: String, pinned: bool },
@@ -581,4 +596,9 @@ pub trait CredentialStore: Send + Sync {
 pub struct Dependencies {
     pub drive: Arc<dyn Drive>,
     pub credentials: Arc<dyn CredentialStore>,
+}
+
+/// Available local storage, independent of provider connectivity.
+pub trait DiskSpace: Send + Sync {
+    fn available_bytes(&self, path: &std::path::Path) -> std::io::Result<u64>;
 }

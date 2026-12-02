@@ -58,6 +58,7 @@ struct View {
     folders: HashMap<String, Vec<(String, String)>>,
     requested: HashSet<(String, String)>,
     review: Option<Review>,
+    cache_settings: Option<(String, Option<String>)>,
     resolution: Option<(String, String, bool, String)>,
     resolution_panel: bool,
     error: Option<String>,
@@ -92,6 +93,7 @@ impl View {
         self.conflict_selected = 0;
         self.conflict_scroll = 0;
         self.review = None;
+        self.cache_settings = None;
         self.review_visible = false;
         self.resolution_panel = false;
         self.error = None;
@@ -144,6 +146,40 @@ impl View {
     }
     fn key(&mut self, key: KeyEvent, sender: &mpsc::Sender<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
+        if let Some((account_id, editing)) = self.cache_settings.as_mut() {
+            if let Some(text) = editing {
+                match key.code {
+                    KeyCode::Esc => *editing = None,
+                    KeyCode::Backspace => { text.pop(); }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+                    KeyCode::Char(c) if c.is_ascii_digit() && text.len() < 20 => text.push(c),
+                    KeyCode::Enter => {
+                        let Some(cache_bytes) = cache_budget(text) else {
+                            self.error = Some("Cache budget must be positive whole GiB, at most 8589934591 GiB".into());
+                            return true;
+                        };
+                        let command = Command::SetCacheBudget { account_id: account_id.clone(), cache_bytes };
+                        if self.send(sender, command) { self.cache_settings.as_mut().unwrap().1 = None; }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => self.cache_settings = None,
+                    KeyCode::Char('q') => return false,
+                    KeyCode::Char('b') => {
+                        let text = self.account().map(|account| (account.cache_bytes / (1024 * 1024 * 1024)).to_string());
+                        self.cache_settings.as_mut().unwrap().1 = text;
+                    }
+                    KeyCode::Char('E') => {
+                        let command = Command::CleanCache { account_id: account_id.clone() };
+                        self.send(sender, command);
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
         if self.pending_panel {
             match key.code {
                 KeyCode::Char('q') => return false,
@@ -310,7 +346,7 @@ impl View {
             return true;
         }
         if self.accounts_panel && !matches!(key.code,
-            KeyCode::Char('A' | 'c' | 'q' | 's' | 'o' | 'r' | 'M' | 'U' | 'P' | 'C' | '1'..='4')
+            KeyCode::Char('A' | 'b' | 'E' | 'c' | 'q' | 's' | 'o' | 'r' | 'M' | 'U' | 'P' | 'C' | '1'..='4')
             | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Esc
             | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
             return true;
@@ -384,6 +420,18 @@ impl View {
             }
             KeyCode::Char('b') => {
                 if let Some(review) = self.review.as_mut().filter(|review| !review.submitting) { review.editing = Some(Field::Cache); }
+                else if self.review.is_none() {
+                    if let Some(account) = self.account().filter(|account| account.activated) {
+                        self.cache_settings = Some((account.identity.id.clone(), Some((account.cache_bytes / (1024 * 1024 * 1024)).to_string())));
+                    }
+                }
+            }
+            KeyCode::Char('E') if self.review.is_none() => {
+                if let Some(account) = self.account().filter(|account| account.activated) {
+                    let account_id = account.identity.id.clone();
+                    self.cache_settings = Some((account_id.clone(), None));
+                    self.send(sender, Command::CleanCache { account_id });
+                }
             }
             KeyCode::Char('M') => {
                 if let Some(account) = self.account().filter(|account| account.activated) {
@@ -401,9 +449,8 @@ impl View {
                         self.error = Some("Enlarge the terminal to read the complete activation review before approval".into());
                         return true;
                     }
-                    let cache = review.cache_gib.parse::<u64>().ok().and_then(|value| value.checked_mul(1024 * 1024 * 1024));
-                    let Some(cache_bytes) = cache.filter(|value| *value > 0) else {
-                        self.error = Some("Cache budget must be a positive whole number of GiB".into()); return true;
+                    let Some(cache_bytes) = cache_budget(&review.cache_gib) else {
+                        self.error = Some("Cache budget must be positive whole GiB, at most 8589934591 GiB".into()); return true;
                     };
                     let command = Command::Activate { account_id: review.account_id.clone(), mount_path: PathBuf::from(&review.mount), cache_bytes, accept_deletion: true };
                     if self.send(sender, command) { self.review.as_mut().unwrap().submitting = true; }
@@ -476,6 +523,11 @@ impl View {
     }
 }
 
+fn cache_budget(text: &str) -> Option<u64> {
+    text.parse::<u64>().ok()?.checked_mul(1024 * 1024 * 1024)
+        .filter(|bytes| *bytes > 0 && *bytes <= i64::MAX as u64)
+}
+
 fn safe(text: &str) -> String {
     text.chars().map(|character| {
         if character.is_control() || character.width().is_none() || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { ' ' } else { character }
@@ -539,6 +591,7 @@ fn content_status(account: &Account, entry: &crate::Entry) -> String {
         Some(ContentState::Downloading) => "downloading".into(),
         Some(ContentState::Cached { bytes }) => format!("cached: {bytes} bytes"),
         Some(ContentState::Failed(error)) => format!("read failed: {error}; Enter retries"),
+        Some(ContentState::Evicted) => "cloud-only (evicted); Enter downloads again".into(),
         None => "cloud-only".into(),
     }
 }
@@ -592,7 +645,7 @@ fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     wrap(&mut lines, "ACCOUNTS OVERVIEW | 1-4 select | Tab/Shift-Tab account | A/Enter close | PgUp/PgDn/Home/End scroll | q quit", width);
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Daemon notice: {notice}"), width); }
-    wrap(&mut lines, "Controls target selected account: s sync/retry | o offline/online | r browser reconnect | M mount | U safe unmount | c add account", width);
+    wrap(&mut lines, "Controls target selected account: s sync/retry | o offline/online | r browser reconnect | M mount | U safe unmount | b cache budget | E clean cache | c add account", width);
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Selected account {}/{}: {} | stable ID: {}", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.id), width);
     }
@@ -917,7 +970,7 @@ fn draw(view: &mut View) -> Result<()> {
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
         "c connect | Esc cancel | r reconnect | o offline/online | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
-        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location"] {
+        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | b cache budget | E clean cache"] {
         wrap(&mut lines, heading, width);
     }
     view.review_visible = false;
@@ -938,7 +991,7 @@ fn draw(view: &mut View) -> Result<()> {
             wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders and Workspace Shared Drives streamed filesystem. My Drive paths are preserved. Reads download on demand; ordinary-file saves require actual capabilities, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for explicit review. Permissions use inspected capabilities, not guessed membership roles.", width);
             wrap(&mut lines, DELETION_WARNING, width);
             wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
-            wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); not enforced yet: downloaded contents are retained.", review.cache_gib), width);
+            wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); clean unpinned contents are reclaimed least-recently-used first. Pinned contents and pending work are protected separately.", review.cache_gib), width);
             wrap(&mut lines, "m edit mount path | b edit cache GiB | y explicitly approve warning and activate streamed drive", width);
             if review.submitting { wrap(&mut lines, "Submitting approval; activation is not accepted until the daemon succeeds.", width); }
             if let Some(field) = review.editing {
@@ -953,7 +1006,7 @@ fn draw(view: &mut View) -> Result<()> {
         } else if let Some((folder, name)) = view.folder() {
             let mount = mount_status(account);
             wrap(&mut lines, &format!("Mount: {mount} | {}", account.mount_path.display()), width);
-            wrap(&mut lines, &format!("Configured cache budget: {} bytes (not enforced; downloads retained)", account.cache_bytes), width);
+            wrap(&mut lines, &format!("Cache budget: {} bytes | evictable: {} bytes | protected: {} bytes | b settings | E clean cache", account.cache_bytes, account.cache_usage.evictable_bytes, account.cache_usage.protected_bytes), width);
             let sync = sync_status(account);
             if let Some(status) = &sync { wrap(&mut lines, status, width); }
             for (identity, reason) in &account.discovery_holds {
@@ -1021,7 +1074,7 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "P pending work | C conflicts | r reconnect | o offline/online | h storage | Tab account | q close".into(),
+                            "b cache | E clean | P pending | C conflicts | r reconnect | o offline | Tab account | q close".into(),
                             connection_status(account).into(),
                             format!("Mount: {mount} | g Shared Drives | Enter open | s sync | M mount | U unmount"),
                         ];
@@ -1084,6 +1137,24 @@ fn draw(view: &mut View) -> Result<()> {
     if view.conflicts_panel {
         lines = conflict_lines(view, width, height);
     }
+    if let Some((account_id, editing)) = &view.cache_settings {
+        lines.clear();
+        wrap(&mut lines, "CACHE SETTINGS | b edit GiB | E clean | Esc back", width);
+        if let Some(account) = view.snapshot.accounts.iter().find(|account| &account.identity.id == account_id) {
+            wrap(&mut lines, &format!("Budget: {} bytes", account.cache_bytes), width);
+            wrap(&mut lines, &format!("Evictable: {} bytes", account.cache_usage.evictable_bytes), width);
+            wrap(&mut lines, &format!("Protected: {} bytes", account.cache_usage.protected_bytes), width);
+            wrap(&mut lines, &format!("Reclaimable now: {} bytes", account.cache_usage.reclaimable_bytes), width);
+            wrap(&mut lines, &format!("Retained in use: {} bytes", account.cache_usage.evictable_bytes.saturating_sub(account.cache_usage.reclaimable_bytes)), width);
+            if let Some(text) = editing {
+                wrap(&mut lines, &format!("Cache GiB: {text}"), width);
+                wrap(&mut lines, "Ctrl-U clear | Enter save | Esc cancel", width);
+            }
+            if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
+            wrap(&mut lines, &format!("Account: {} | ID: {}", account.identity.email, account.identity.id), width);
+            wrap(&mut lines, "Clean removes only eligible clean, unpinned local copies; protected work and Drive contents stay intact. Open files may delay reclamation.", width);
+        }
+    }
     let mut stdout = io::stdout().lock();
     queue!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
     for (row, line) in lines.iter().take(height).enumerate() {
@@ -1119,7 +1190,7 @@ pub async fn run(client: Client) -> Result<()> {
             if replies.send(Reply { activation, conflict, shortcut, result }).await.is_err() { break; }
         }
     });
-    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
+    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, cache_settings: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {

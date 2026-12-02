@@ -238,6 +238,27 @@ pub enum PinState {
 pub struct FilePin {
     pub entry_id: String,
     pub state: PinState,
+    #[serde(default)]
+    pub progress: Option<PinProgress>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+pub struct PinProgress {
+    pub entries: Vec<PinEntry>,
+    pub exceptions: Vec<PinException>,
+    pub discovery_complete: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct PinEntry {
+    pub entry_id: String,
+    pub state: PinState,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct PinException {
+    pub entry_id: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]

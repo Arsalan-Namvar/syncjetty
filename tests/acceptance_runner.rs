@@ -84,7 +84,11 @@ fn account_snapshot() -> Snapshot {
             cache_usage: syncjetty::CacheUsage { evictable_bytes: 10, protected_bytes: 20, reclaimable_bytes: 5 },
             cache_access: [("cached-content".into(), 7)].into_iter().collect(),
             shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],
-            pins: vec![syncjetty::FilePin { entry_id: "entry-b".into(), state: syncjetty::PinState::Available { bytes: 1 } }],
+            pins: vec![syncjetty::FilePin { entry_id: "entry-b".into(), state: syncjetty::PinState::Error("Partial folder availability".into()), progress: Some(syncjetty::PinProgress {
+                entries: vec![syncjetty::PinEntry { entry_id: "entry-b".into(), state: syncjetty::PinState::Available { bytes: 1 } }],
+                exceptions: vec![syncjetty::PinException { entry_id: "native-doc".into(), reason: "Browser only".into() }],
+                discovery_complete: true,
+            }) }],
             namespace_changes: vec![syncjetty::PendingNamespace {
                 entry_id: "entry-b".into(), original: remote.entry.clone(), baseline: Some(remote.clone()),
                 desired: None, error: Some("Remote edit requires review".into()), attempted: false, observed: Some(remote),

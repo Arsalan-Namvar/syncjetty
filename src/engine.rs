@@ -253,7 +253,7 @@ impl Engine {
             },
             Command::PinFile { account_id, entry_id, pinned } => {
                 drop(state);
-                self.pin_file(&account_id, &entry_id, pinned).await?;
+                Box::pin(self.pin_file(&account_id, &entry_id, pinned)).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::PinShortcut { account_id, entry_id, pinned } => {

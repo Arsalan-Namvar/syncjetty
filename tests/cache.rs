@@ -29,6 +29,25 @@ impl CredentialStore for Vault {
     }
 }
 
+struct PersistentVault(PathBuf);
+impl CredentialStore for PersistentVault {
+    fn load(&self, id: &str) -> anyhow::Result<Credentials> {
+        let (access_token, refresh_token) = serde_json::from_slice::<(String, String)>(&std::fs::read(self.0.join(format!("{id}.json")))?)?;
+        Ok(Credentials { access_token, refresh_token })
+    }
+    fn save(&self, id: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.0)?;
+        std::fs::write(self.0.join(format!("{id}.json")), serde_json::to_vec(&(&credentials.access_token, &credentials.refresh_token))?)?;
+        Ok(())
+    }
+}
+
+fn open_persistent(database: &Path, cloud: &Arc<Cloud>, space: &Arc<Space>) -> Engine {
+    Engine::open_with_disk_space(database, Dependencies {
+        drive: cloud.clone(), credentials: Arc::new(PersistentVault(database.with_extension("credentials"))),
+    }, space.clone()).unwrap()
+}
+
 struct Space(AtomicU64);
 impl DiskSpace for Space {
     fn available_bytes(&self, _: &Path) -> std::io::Result<u64> { Ok(self.0.load(Ordering::SeqCst)) }
@@ -45,8 +64,10 @@ struct Cloud {
     downloads: Mutex<BTreeMap<(String, String), usize>>,
     interrupted: AtomicBool,
     deletes: AtomicUsize,
+    namespace_mutations: AtomicUsize,
     uploads: AtomicUsize,
     uploads_paused: AtomicBool,
+    failures: Mutex<BTreeMap<(String, String), ProviderError>>,
     download_gate: Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 impl Default for Cloud {
@@ -59,6 +80,7 @@ impl Default for Cloud {
                 ("beta", "beta.bin", BETA),
                 ("gamma", "gamma.bin", GAMMA),
                 ("broken", "broken.bin", GAMMA),
+                ("document", "native-document", &b""[..]),
                 ("target", "target.bin", PINNED),
                 ("keep-link", "keep-link", &b""[..]),
             ] {
@@ -70,6 +92,7 @@ impl Default for Cloud {
                     version: Some("1".into()), content_revision: Some("content-1".into()),
                     access: None, shortcut: None,
                 };
+                if id == "document" { entry.mime_type = "application/vnd.google-apps.document".into(); }
                 if id == "keep-link" {
                     entry.mime_type = "application/vnd.google-apps.shortcut".into();
                     entry.shortcut = Some(ShortcutDetails { target_id: "target".into(), target_mime_type: "application/octet-stream".into(), target_resource_key: None });
@@ -80,7 +103,7 @@ impl Default for Cloud {
                 });
             }
         }
-        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), download_gate: Mutex::new(None) }
+        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None) }
     }
 }
 impl Cloud {
@@ -98,7 +121,10 @@ impl Cloud {
         item.file.entry.content_revision = Some("content-2".into());
         item.file.entry.size = Some(content.len().to_string());
     }
-    fn assert_no_deletes(&self) { assert_eq!(self.deletes.load(Ordering::SeqCst), 0, "cache operations must never reach cloud deletion"); }
+    fn assert_no_deletes(&self) {
+        assert_eq!(self.deletes.load(Ordering::SeqCst), 0, "cache operations must never reach cloud deletion");
+        assert_eq!(self.namespace_mutations.load(Ordering::SeqCst), 0, "cache operations must never mutate the cloud namespace");
+    }
 }
 #[async_trait]
 impl Drive for Cloud {
@@ -137,11 +163,21 @@ impl Drive for Cloud {
     async fn download(&self, c: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
         let account = self.id(c)?;
         *self.downloads.lock().unwrap().entry((account.into(), entry.id.clone())).or_default() += 1;
+        if let Some(error) = self.failures.lock().unwrap().get(&(account.into(), entry.id.clone())).cloned() { return Err(error); }
+        let bytes = self.item(account, &entry.id).bytes;
         let gate = self.download_gate.lock().unwrap().clone();
         if let Some((id, entered, release)) = gate {
-            if entry.id == id { entered.notify_one(); release.notified().await; }
+            if entry.id == id {
+                let split = bytes.len() / 2;
+                tokio::fs::write(destination, &bytes[..split]).await.map_err(|_| ProviderError::Unavailable)?;
+                entered.notify_one();
+                release.notified().await;
+                let mut file = tokio::fs::OpenOptions::new().append(true).open(destination).await.map_err(|_| ProviderError::Unavailable)?;
+                tokio::io::AsyncWriteExt::write_all(&mut file, &bytes[split..]).await.map_err(|_| ProviderError::Unavailable)?;
+                tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|_| ProviderError::Unavailable)?;
+                return Ok(());
+            }
         }
-        let bytes = self.item(account, &entry.id).bytes;
         if entry.id == "broken" && !self.interrupted.swap(true, Ordering::SeqCst) {
             tokio::fs::write(destination, b"partial, not complete").await.map_err(|_| ProviderError::Unavailable)?;
             return Err(ProviderError::Unavailable);
@@ -164,6 +200,7 @@ impl Drive for Cloud {
         Ok(item.file.clone())
     }
     async fn mutate_namespace(&self, _: &Credentials, _: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        self.namespace_mutations.fetch_add(1, Ordering::SeqCst);
         if desired.is_none() { self.deletes.fetch_add(1, Ordering::SeqCst); }
         Err(ProviderError::Configuration("cache acceptance must not mutate remote namespace".into()))
     }
@@ -573,4 +610,377 @@ async fn inspection_and_cache_downloads_share_disk_reservations_in_both_orders()
         cloud.assert_no_deletes();
         assert!(engine.shutdown().await);
     }
+}
+
+fn pin_state<'a>(snapshot: &'a Snapshot, account_id: &str, entry_id: &str) -> Option<&'a PinState> {
+    account(snapshot, account_id).pins.iter().find(|pin| pin.entry_id == entry_id).map(|pin| &pin.state)
+}
+
+async fn pin(engine: &Engine, account_id: &str, entry_id: &str, pinned: bool) -> Snapshot {
+    tokio::time::timeout(Duration::from_secs(2), engine.command(Command::PinFile {
+        account_id: account_id.into(), entry_id: entry_id.into(), pinned,
+    })).await.expect("pin controls must return without waiting for cloud contents").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_queues_offline_survives_restart_and_reports_real_byte_progress() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    offline(&engine, "alice", true).await;
+    let snapshot = pin(&engine, "alice", "alpha", true).await;
+    assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Queued)));
+    assert_eq!(cloud.transfers("alice", "alpha"), 0);
+    assert!(read(mount.join("alpha.bin")).await.is_err());
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Queued)));
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.download_gate.lock().unwrap() = Some(("alpha".into(), entered.clone(), release.clone()));
+    offline(&engine, "alice", false).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Downloading { bytes, total }) if *bytes == (ALPHA.len() / 2) as u64 && *total == ALPHA.len() as u64)).await;
+    assert!(!matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })), "a partial provider write must not advertise offline availability");
+    release.notify_one();
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Available { bytes }) if *bytes == ALPHA.len() as u64)).await;
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(cloud.transfers("alice", "alpha"), 1);
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { bytes }) if *bytes == ALPHA.len() as u64));
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(cloud.transfers("alice", "alpha"), 1, "restart must use the persisted complete bytes offline");
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pins_are_account_local_and_unpin_preserves_pending_offline_saves() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let alice = temp.path().join("alice");
+    let bob = temp.path().join("bob");
+    let cloud = Arc::new(Cloud::default());
+    cloud.edit("bob", "alpha", BETA);
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    connect(&engine).await;
+    for (id, mount) in [("alice", &alice), ("bob", &bob)] {
+        activate(&engine, id, mount, DEFAULT_CACHE_BYTES).await;
+        pin(&engine, id, "alpha", true).await;
+    }
+    wait(&engine, |snapshot| ["alice", "bob"].iter().all(|id| matches!(pin_state(snapshot, id, "alpha"), Some(PinState::Available { .. })))).await;
+    assert_eq!(read(alice.join("beta.bin")).await.unwrap(), BETA);
+    wait(&engine, |snapshot| account(snapshot, "alice").cache_usage.reclaimable_bytes >= BETA.len() as u64).await;
+    engine.command(Command::SetCacheBudget { account_id: "alice".into(), cache_bytes: 1 }).await.unwrap();
+    offline(&engine, "alice", true).await;
+    offline(&engine, "bob", true).await;
+    assert_eq!(read(alice.join("alpha.bin")).await.unwrap(), ALPHA);
+    assert!(read(alice.join("beta.bin")).await.is_err(), "budget pressure may evict ordinary cache but not pinned bytes");
+    assert_eq!(read(bob.join("alpha.bin")).await.unwrap(), BETA, "same entry IDs must not share account contents");
+    pin(&engine, "bob", "alpha", false).await;
+    wait(&engine, |snapshot| account(snapshot, "bob").cache_usage.reclaimable_bytes == BETA.len() as u64).await;
+    let snapshot = engine.command(Command::CleanCache { account_id: "bob".into() }).await.unwrap();
+    assert!(pin_state(&snapshot, "bob", "alpha").is_none());
+    assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })));
+    assert!(read(bob.join("alpha.bin")).await.is_err(), "a clean unpinned file must be reclaimable");
+    assert_eq!(cloud.item("bob", "alpha").bytes, BETA);
+    save(alice.join("alpha.bin"), SAVED).await;
+    wait(&engine, |snapshot| account(snapshot, "alice").uploads.iter().any(|upload| upload.entry_id == "alpha" && upload.state != UploadState::Uploaded)).await;
+    pin(&engine, "alice", "alpha", false).await;
+    let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
+    assert!(pin_state(&snapshot, "alice", "alpha").is_none());
+    assert!(account(&snapshot, "alice").uploads.iter().any(|upload| upload.entry_id == "alpha" && upload.state != UploadState::Uploaded));
+    assert_no_local_deletes(&snapshot);
+    assert_eq!(read(alice.join("alpha.bin")).await.unwrap(), SAVED);
+    assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0, "pinning, unpinning and cleanup are not remote writes");
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(pin_state(&snapshot, "alice", "alpha").is_none());
+    assert!(pin_state(&snapshot, "bob", "alpha").is_none());
+    assert!(account(&snapshot, "alice").uploads.iter().any(|upload| upload.entry_id == "alpha" && upload.state != UploadState::Uploaded));
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    mounted(&engine, "bob").await;
+    assert_eq!(read(alice.join("alpha.bin")).await.unwrap(), SAVED);
+    assert!(read(bob.join("alpha.bin")).await.is_err());
+    assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
+    engine.command(Command::SetCacheBudget { account_id: "alice".into(), cache_bytes: DEFAULT_CACHE_BYTES }).await.unwrap();
+    offline(&engine, "alice", false).await;
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    wait(&engine, |snapshot| account(snapshot, "alice").uploads.iter().any(|upload| upload.entry_id == "alpha" && upload.state == UploadState::Uploaded)).await;
+    assert_eq!(cloud.item("alice", "alpha").bytes, SAVED, "unpin must retain an uploadable acknowledged save across restart");
+    assert_eq!(cloud.item("bob", "alpha").bytes, BETA);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_failures_never_publish_partial_bytes_and_repin_retries() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    for (id, name, expected, failure) in [
+        ("broken", "broken.bin", GAMMA, None),
+        ("gamma", "gamma.bin", GAMMA, Some(ProviderError::Unavailable)),
+        ("beta", "beta.bin", BETA, Some(ProviderError::PermissionDenied("download is forbidden".into()))),
+        ("alpha", "alpha.bin", ALPHA, None),
+    ] {
+        if let Some(error) = failure { cloud.failures.lock().unwrap().insert(("alice".into(), id.into()), error); }
+        if id == "alpha" { space.0.store(0, Ordering::SeqCst); }
+        pin(&engine, "alice", id, true).await;
+        let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", id), Some(PinState::Error(reason)) if !reason.is_empty())).await;
+        if id == "beta" {
+            assert!(matches!(pin_state(&snapshot, "alice", id), Some(PinState::Error(reason)) if reason.to_lowercase().contains("permission")), "permission failures need an actionable explanation");
+        }
+        offline(&engine, "alice", true).await;
+        assert!(read(mount.join(name)).await.is_err(), "failed pin must not expose partial or empty offline contents: {id}");
+        assert_no_local_deletes(&snapshot);
+        cloud.failures.lock().unwrap().remove(&("alice".into(), id.into()));
+        space.0.store(u64::MAX, Ordering::SeqCst);
+        // Retrying an existing pin must work without toggling it off first.
+        pin(&engine, "alice", id, true).await;
+        offline(&engine, "alice", false).await;
+        wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", id), Some(PinState::Available { bytes }) if *bytes == expected.len() as u64)).await;
+        offline(&engine, "alice", true).await;
+        assert_eq!(read(mount.join(name)).await.unwrap(), expected);
+        offline(&engine, "alice", false).await;
+    }
+    assert_eq!(cloud.transfers("alice", "broken"), 2, "interrupted download must retry from real cloud bytes");
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_rejects_native_documents_and_folders_without_downloading() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Arc::new(Cloud::default());
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &temp.path().join("drive"), DEFAULT_CACHE_BYTES).await;
+    for id in ["document", "root"] {
+        let error = engine.command(Command::PinFile { account_id: "alice".into(), entry_id: id.into(), pinned: true }).await.unwrap_err();
+        assert!(!error.to_string().is_empty(), "unsupported pins need an explanation");
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(pin_state(&snapshot, "alice", id).is_none());
+        assert_eq!(cloud.transfers("alice", id), 0);
+        assert_no_local_deletes(&snapshot);
+    }
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_interruption_child() {
+    let Some(directory) = std::env::var_os("SYNCJETTY_PIN_CRASH_CHILD") else { return; };
+    let directory = PathBuf::from(directory);
+    let cloud = Arc::new(Cloud::default());
+    let space = Arc::new(Space::default());
+    let engine = open_persistent(&directory.join("state.sqlite"), &cloud, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &directory.join("drive"), DEFAULT_CACHE_BYTES).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.download_gate.lock().unwrap() = Some(("alpha".into(), entered.clone(), release));
+    pin(&engine, "alice", "alpha", true).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Downloading { bytes, total }) if *bytes == (ALPHA.len() / 2) as u64 && *total == ALPHA.len() as u64)).await;
+    std::fs::write(directory.join("pin-partial-ready"), b"ready").unwrap();
+    std::future::pending::<()>().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_process_death_never_publishes_partial_offline_bytes_and_retries_after_restart() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ordinary_pin_interruption_child", "--nocapture"])
+        .env("SYNCJETTY_PIN_CRASH_CHILD", temp.path()).spawn().unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if temp.path().join("pin-partial-ready").exists() { return; }
+            if let Some(status) = child.try_wait().unwrap() { panic!("pin child exited before partial download: {status}"); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let mount = temp.path().join("drive");
+    if ready.is_ok() {
+        assert!(std::process::Command::new("fusermount3").arg("-u").arg(&mount).status().unwrap().success());
+    }
+    ready.expect("pin child did not publish partial byte progress");
+
+    let cloud = Arc::new(Cloud::default());
+    let space = Arc::new(Space::default());
+    let engine = open_persistent(&temp.path().join("state.sqlite"), &cloud, &space);
+    offline(&engine, "alice", true).await;
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(pin_state(&snapshot, "alice", "alpha").is_some(), "the pin request must survive process death");
+    assert!(!matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })), "a killed partial transfer must not become available on restart");
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    let error = tokio::time::timeout(Duration::from_secs(1), read(mount.join("alpha.bin"))).await.expect("partial offline contents must fail promptly").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENETDOWN));
+    assert_eq!(cloud.transfers("alice", "alpha"), 0);
+    pin(&engine, "alice", "alpha", true).await;
+    offline(&engine, "alice", false).await;
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Available { bytes }) if *bytes == ALPHA.len() as u64)).await;
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(cloud.transfers("alice", "alpha"), 1);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_allows_read_only_files_without_mutating_remote_contents() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Arc::new(Cloud::default());
+    cloud.items.lock().unwrap().get_mut(&("alice".into(), "alpha".into())).unwrap().file.can_edit = false;
+    let original = cloud.item("alice", "alpha");
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
+    let mount = temp.path().join("drive");
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    pin(&engine, "alice", "alpha", true).await;
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Available { bytes }) if *bytes == ALPHA.len() as u64)).await;
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), ALPHA);
+    let error = tokio::task::spawn_blocking({ let path = mount.join("alpha.bin"); move || std::fs::OpenOptions::new().write(true).open(path).unwrap_err() }).await.unwrap();
+    assert!(matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)), "offline pinning must not grant write permission: {error}");
+    let snapshot = pin(&engine, "alice", "alpha", false).await;
+    assert!(account(&snapshot, "alice").uploads.is_empty());
+    assert_no_local_deletes(&snapshot);
+    assert_eq!(cloud.item("alice", "alpha").file, original.file);
+    assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_pin_rejects_stale_transfer_after_discovering_changed_cloud_contents() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.download_gate.lock().unwrap() = Some(("alpha".into(), entered.clone(), release.clone()));
+    pin(&engine, "alice", "alpha", true).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Downloading { bytes, .. }) if *bytes == (ALPHA.len() / 2) as u64)).await;
+
+    cloud.edit("alice", "alpha", SAVED);
+    engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
+    wait(&engine, |snapshot| account(snapshot, "alice").listings.iter().flat_map(|listing| &listing.entries).any(|entry| entry.id == "alpha" && entry.version.as_deref() == Some("2"))).await;
+    // Keep retries offline until the old provider transfer has finished. The
+    // destination still contains the original revision captured before the gate.
+    offline(&engine, "alice", true).await;
+    *cloud.download_gate.lock().unwrap() = None;
+    release.notify_one();
+    let snapshot = wait(&engine, |snapshot| account(snapshot, "alice").downloads.iter().any(|download| download.entry_id == "alpha" && download.version.as_deref() == Some("1") && download.state != ContentState::Downloading)).await;
+    assert!(!matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })), "completed stale bytes must never advertise current offline availability");
+    assert!(read(mount.join("alpha.bin")).await.is_err(), "offline open must reject the old revision rather than expose stale bytes");
+    assert_eq!(cloud.transfers("alice", "alpha"), 1);
+
+    pin(&engine, "alice", "alpha", true).await;
+    offline(&engine, "alice", false).await;
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Available { bytes }) if *bytes == SAVED.len() as u64)).await;
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), SAVED);
+    assert_eq!(cloud.transfers("alice", "alpha"), 2, "retry must download the newly discovered revision");
+    assert_eq!(cloud.item("alice", "alpha").bytes, SAVED);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert_no_local_deletes(&snapshot);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_unpin_during_download_reclaims_completed_contents_under_budget_pressure() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    let original = cloud.item("alice", "alpha");
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, 1).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.download_gate.lock().unwrap() = Some(("alpha".into(), entered.clone(), release.clone()));
+    pin(&engine, "alice", "alpha", true).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "alpha"), Some(PinState::Downloading { bytes, .. }) if *bytes == (ALPHA.len() / 2) as u64)).await;
+    let snapshot = pin(&engine, "alice", "alpha", false).await;
+    assert!(pin_state(&snapshot, "alice", "alpha").is_none());
+    offline(&engine, "alice", true).await;
+    release.notify_one();
+    let snapshot = wait(&engine, |snapshot| {
+        let account = account(snapshot, "alice");
+        account.downloads.iter().any(|download| download.entry_id == "alpha" && download.state != ContentState::Downloading)
+            && account.cache_usage.reclaimable_bytes <= 1
+            && account.cache_usage.evictable_bytes <= 1
+    }).await;
+    assert!(pin_state(&snapshot, "alice", "alpha").is_none());
+    assert!(read(mount.join("alpha.bin")).await.is_err(), "unpinning during a transfer must not leave completed bytes above the cache budget");
+    assert_eq!(cloud.transfers("alice", "alpha"), 1);
+    assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
+    assert_eq!(cloud.item("alice", "alpha").file, original.file);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    assert_no_local_deletes(&snapshot);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
 }

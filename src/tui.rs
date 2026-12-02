@@ -1,4 +1,4 @@
-use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Discovery, MountState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Discovery, MountState, PinState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -475,10 +475,22 @@ impl View {
                     self.selected = (self.selected + 1).min(count.saturating_sub(1));
                 }
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('p' | 'u') => {
                 if let Some(account) = self.account() {
-                    if let Some(entry) = self.folder().and_then(|(id, _)| account.listings.iter().find(|listing| listing.folder_id == id)).and_then(|listing| listing.entries.get(self.selected)).filter(|entry| entry.is_shortcut()) {
-                        self.send(sender, Command::PinShortcut { account_id: account.identity.id.clone(), entry_id: entry.id.clone(), pinned: !account.pinned_shortcuts.contains(&entry.id) });
+                    if let Some(entry) = self.folder().and_then(|(id, _)| account.listings.iter().find(|listing| listing.folder_id == id)).and_then(|listing| listing.entries.get(self.selected)) {
+                        if entry.is_shortcut() && key.code == KeyCode::Char('p') {
+                            self.send(sender, Command::PinShortcut { account_id: account.identity.id.clone(), entry_id: entry.id.clone(), pinned: !account.pinned_shortcuts.contains(&entry.id) });
+                        } else if entry.is_shortcut() {
+                            // Shortcut pins retain their existing p toggle.
+                        } else if entry.is_folder() {
+                            self.error = Some("Folder pinning is not supported yet; select an ordinary file to keep offline".into());
+                        } else if entry.native_kind().is_some() || entry.mime_type.starts_with("application/vnd.google-apps.") {
+                            self.error = Some("Google-native documents are browser-only; offline file pinning is not supported".into());
+                        } else {
+                            let pin = account.pins.iter().find(|pin| pin.entry_id == entry.id);
+                            let pinned = key.code == KeyCode::Char('p') && pin.is_none_or(|pin| matches!(pin.state, PinState::Error(_)));
+                            self.send(sender, Command::PinFile { account_id: account.identity.id.clone(), entry_id: entry.id.clone(), pinned });
+                        }
                     }
                 }
             }
@@ -574,11 +586,13 @@ fn mount_status(account: &Account) -> String {
 }
 
 fn content_status(account: &Account, entry: &crate::Entry) -> String {
-    if let Some(conflict) = account.conflicts.iter().find(|conflict| conflict.entry_id == entry.id) {
-        return format!("Pending conflict: {}; local contents retained; upload held for review", conflict.reason);
-    }
-    if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == entry.id || upload.remote_id.as_deref() == Some(entry.id.as_str())) {
-        return upload_status(upload);
+    let local_status = if let Some(conflict) = account.conflicts.iter().find(|conflict| conflict.entry_id == entry.id) {
+        Some(format!("Pending conflict: {}; local contents retained; upload held for review", conflict.reason))
+    } else {
+        account.uploads.iter().find(|upload| upload.entry_id == entry.id || upload.remote_id.as_deref() == Some(entry.id.as_str())).map(upload_status)
+    };
+    if entry.is_shortcut() || entry.is_folder() || entry.native_kind().is_some() {
+        if let Some(status) = local_status { return status; }
     }
     if entry.is_shortcut() {
         let target = entry.shortcut.as_ref().map_or("missing target metadata", |details| details.target_id.as_str());
@@ -587,12 +601,22 @@ fn content_status(account: &Account, entry: &crate::Entry) -> String {
     }
     if entry.is_folder() { return "folder".into(); }
     if let Some((_, _, kind)) = entry.native_kind() { return format!("{kind} | browser: {} | original: {} | mounted: {} | browser only; no offline editing or file pin/download", entry.native_url().unwrap_or_default(), entry.name, entry.mount_name()); }
+    if let Some(pin) = account.pins.iter().find(|pin| pin.entry_id == entry.id) {
+        let status: String = match &pin.state {
+            PinState::Queued => "pinned: queued for offline download | p unpin".into(),
+            PinState::Downloading { bytes, total } => format!("pinned: downloading {bytes}/{total} bytes | p unpin"),
+            PinState::Available { bytes } => format!("pinned: available offline ({bytes} bytes) | p unpin"),
+            PinState::Error(error) => return format!("pinned: error | p retry | u unpin{} | {error}", local_status.map(|local| format!(" | {local}")).unwrap_or_default()),
+        };
+        return match local_status { Some(local) => format!("{status} | {local}"), None => status };
+    }
+    if let Some(status) = local_status { return status; }
     match account.downloads.iter().find(|download| download.entry_id == entry.id && download.version == entry.version).map(|download| &download.state) {
         Some(ContentState::Downloading) => "downloading".into(),
-        Some(ContentState::Cached { bytes }) => format!("cached: {bytes} bytes"),
+        Some(ContentState::Cached { bytes }) => format!("cached: {bytes} bytes | p pin offline"),
         Some(ContentState::Failed(error)) => format!("read failed: {error}; Enter retries"),
         Some(ContentState::Evicted) => "cloud-only (evicted); Enter downloads again".into(),
-        None => "cloud-only".into(),
+        None => "cloud-only | p pin offline".into(),
     }
 }
 
@@ -636,6 +660,19 @@ fn account_progress(account: &Account) -> String {
     format!("Progress: discovery {complete}/{} complete, {loading} loading, {partial} partial, {failed} failed | {downloading} downloads, {uploading} uploads active | {} pending, {} conflicts", account.listings.len(), pending_count(account), account.conflicts.len())
 }
 
+fn pin_summary(account: &Account) -> String {
+    let (mut queued, mut downloading, mut available, mut errors) = (0, 0, 0, 0);
+    for pin in &account.pins {
+        match pin.state {
+            PinState::Queued => queued += 1,
+            PinState::Downloading { .. } => downloading += 1,
+            PinState::Available { .. } => available += 1,
+            PinState::Error(_) => errors += 1,
+        }
+    }
+    format!("Pinned files: {} | queued: {queued} | downloading: {downloading} | available offline: {available} | errors: {errors}", account.pins.len())
+}
+
 fn account_checked(account: &Account) -> Option<u64> {
     account.listings.iter().filter_map(|listing| listing.last_success).chain(account.shared_drive_check).max()
 }
@@ -658,6 +695,7 @@ fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
         wrap(&mut block, connection_status(account), width);
         wrap(&mut block, &format!("Mount: {} | {}", if account.activated { mount_status(account) } else { "Pending activation review - Enter opens review".into() }, account.mount_path.display()), width);
         wrap(&mut block, &account_progress(account), width);
+        wrap(&mut block, &pin_summary(account), width);
         wrap(&mut block, &format!("Last successful check (Unix seconds): {}", checked(account_checked(account))), width);
         if let Some(status) = sync_status(account) { wrap(&mut block, &status, width); }
         if let Some(error) = &account.shared_drive_error { wrap(&mut block, &format!("Shared Drives: {error}"), width); }
@@ -970,8 +1008,20 @@ fn draw(view: &mut View) -> Result<()> {
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
         "c connect | Esc cancel | r reconnect | o offline/online | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
-        "g Shared Drives | Up/Down select | Enter open/folder | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | b cache budget | E clean cache"] {
-        wrap(&mut lines, heading, width);
+        "g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin file | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | b cache budget | E clean cache"] {
+        // Keep each key and its action together across terminal widths.
+        // Character wrapping can otherwise split labels such as C conflicts.
+        let mut row = String::new();
+        for action in heading.split(" | ") {
+            let separator = if row.is_empty() { 0 } else { 3 };
+            if !row.is_empty() && UnicodeWidthStr::width(row.as_str()) + separator + UnicodeWidthStr::width(action) > width {
+                wrap(&mut lines, &row, width);
+                row.clear();
+            }
+            if !row.is_empty() { row.push_str(" | "); }
+            row.push_str(action);
+        }
+        wrap(&mut lines, &row, width);
     }
     view.review_visible = false;
     if view.snapshot.authorizing { wrap(&mut lines, "Authorizing: finish sign-in in your browser. Esc cancels.", width); }
@@ -985,6 +1035,7 @@ fn draw(view: &mut View) -> Result<()> {
         wrap(&mut lines, &format!("Stable account ID: {}", account.identity.id), width);
         wrap(&mut lines, connection_status(account), width);
         wrap(&mut lines, &account_progress(account), width);
+        wrap(&mut lines, &pin_summary(account), width);
         wrap(&mut lines, &format!("Account last successful check (Unix seconds): {}", checked(account_checked(account))), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
@@ -1074,7 +1125,7 @@ fn draw(view: &mut View) -> Result<()> {
                     if lines.len() > header_budget {
                         lines = vec![
                             format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "b cache | E clean | P pending | C conflicts | r reconnect | o offline | Tab account | q close".into(),
+                            "p pin/unpin/retry | u unpin | b cache | E clean | P pending | C conflicts | r reconnect | o offline | Tab account | q close".into(),
                             connection_status(account).into(),
                             format!("Mount: {mount} | g Shared Drives | Enter open | s sync | M mount | U unmount"),
                         ];

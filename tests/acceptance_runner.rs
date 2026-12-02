@@ -44,6 +44,9 @@ fn account_snapshot() -> Snapshot {
                 entry_id: "entry-a".into(), version: Some("2".into()),
                 state: ContentState::Cached { bytes: 1 },
                 completed_entry: Some(entry.clone()),
+            }, Download {
+                entry_id: "evicted-entry".into(), version: Some("1".into()),
+                state: ContentState::Evicted, completed_entry: None,
             }],
             listings: vec![Listing {
                 folder_id: "root".into(), state: Discovery::Partial,
@@ -78,7 +81,8 @@ fn account_snapshot() -> Snapshot {
             discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
             shared_drives: vec![], shared_drive_check: None, shared_drive_error: None,
             change_scopes: Default::default(),
-            cache_usage: Default::default(), cache_access: Default::default(),
+            cache_usage: syncjetty::CacheUsage { evictable_bytes: 10, protected_bytes: 20, reclaimable_bytes: 5 },
+            cache_access: [("cached-content".into(), 7)].into_iter().collect(),
             shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],
             namespace_changes: vec![syncjetty::PendingNamespace {
                 entry_id: "entry-b".into(), original: remote.entry.clone(), baseline: Some(remote.clone()),

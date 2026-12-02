@@ -595,9 +595,9 @@ struct PinsDrive;
 impl PinsDrive {
     fn root() -> std::path::PathBuf { std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap().into() }
     fn entry(id: &str) -> Entry {
-        Entry { id: id.into(), name: match id { "my-root" => "My Drive".into(), "file" => format!("{}-offline.txt", "資料é".repeat(25)), "doc" => "Browser document".into(), "folder" => "Folder".into(), _ => "Shortcut".into() },
-            mime_type: match id { "my-root" | "folder" => "application/vnd.google-apps.folder", "doc" => "application/vnd.google-apps.document", "link" => "application/vnd.google-apps.shortcut", _ => "text/plain" }.into(),
-            parents: if id == "my-root" { vec![] } else { vec!["my-root".into()] }, size: (id == "file").then(|| "12".into()),
+        Entry { id: id.into(), name: match id { "my-root" => "My Drive".into(), "file" => format!("{}-offline.txt", "資料é".repeat(25)), "doc" | "nested-doc" => "Browser document".into(), "folder" => "Folder".into(), "blocked" => "Restricted folder".into(), "nested" => "nested.txt".into(), id if id.starts_with("native-") => id.into(), _ => "Shortcut".into() },
+            mime_type: if id.starts_with("native-") { "application/vnd.google-apps.document" } else { match id { "my-root" | "folder" | "blocked" => "application/vnd.google-apps.folder", "doc" | "nested-doc" => "application/vnd.google-apps.document", "link" => "application/vnd.google-apps.shortcut", _ => "text/plain" } }.into(),
+            parents: if id == "my-root" { vec![] } else if matches!(id, "nested" | "nested-doc" | "blocked") || id.starts_with("native-") { vec!["folder".into()] } else { vec!["my-root".into()] }, size: matches!(id, "file" | "nested").then(|| "12".into()),
             modified_time: None, version: Some("v1".into()), content_revision: None, access: None,
             shortcut: (id == "link").then(|| ShortcutDetails { target_id: "file".into(), target_mime_type: "text/plain".into(), target_resource_key: None }) }
     }
@@ -610,7 +610,10 @@ impl Drive for PinsDrive {
     async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { Ok(credentials.clone()) }
     async fn verify_scope(&self, _: &Credentials, _: &str) -> Result<(), ProviderError> { Ok(()) }
     async fn list(&self, _: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
-        Ok(Page { entries: if folder == "my-root" { ["file", "doc", "folder", "link"].into_iter().map(Self::entry).collect() } else { vec![] }, next_page: None, incomplete: false })
+        if folder == "blocked" { return Err(ProviderError::PermissionDenied("Restricted descendants unavailable; owner must restore access".into())); }
+        let mut entries: Vec<_> = match folder { "my-root" => ["file", "doc", "folder", "link"].into_iter().map(Self::entry).collect(), "folder" => ["nested", "nested-doc", "blocked"].into_iter().map(Self::entry).collect(), _ => vec![] };
+        if folder == "folder" { entries.extend((0..12).map(|index| Self::entry(&format!("native-{index:02}")))); }
+        Ok(Page { entries, next_page: None, incomplete: false })
     }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("cursor".into()) }
     async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("cursor".into()) }) }
@@ -687,7 +690,7 @@ def resize(rows, columns):
 try:
     expect('cloud-only | p pin offline')
     key(b'p'); expect('pinned: queued for offline download')
-    key(b'A'); expect('Pinned files: 1 | queued: 1')
+    key(b'A'); expect('Pinned items: 1 | queued: 1')
     key(b'A'); expect('pinned: queued for offline download')
     resize(24, 72)
     expect('p pin/unpin/retry | u unpin', 'pinned: queued for offline download', '資料é資料é')
@@ -709,9 +712,18 @@ try:
     assert (root / 'pin-uploaded').read_bytes() == b'edited bytes'
     key(b'p'); expect('Uploaded - cloud confirmed')
     key(b'\x1b[Bp'); expect('Google-native documents are browser-only; offline file pinning is not supported')
-    key(b'\x1b[Bp'); expect('Folder pinning is not supported yet')
-    key(b'\x1b[Bp'); expect('offline requested')
-    key(b'p'); expect('Enter follows; p pins target')
+    key(b'\x1b[Bp'); expect('pinned: error', '1/1 ordinary files available', '12 bytes downloaded', 'p retry | u unpin')
+    key(b'p'); expect('pinned: error', '1/1 ordinary files available')
+    resize(24, 72); expect('P details')
+    key(b'P'); expect('PENDING WORK / OFFLINE PINS', 'Offline pin | stable item ID: folder', 'Exception | entry ID: native-', 'Native Google document: browser only, not available offline')
+    key(b'\x1b[F'); expect('Exception | entry ID: blocked', 'Storage or access is uncertain; offline availability incomplete', 'Exception | entry ID: nested-doc', 'Native Google document: browser only, not available offline')
+    key(b'P'); expect('P details')
+    resize(65, 220); expect('1/1 ordinary files available')
+    key(b'o'); expect('Work offline - o reconnects network')
+    assert (root / 'mount' / 'Folder' / 'nested.txt').read_bytes() == b'hello world\n'
+    key(b'u'); expect('folder | p pin offline recursively')
+    key(b'o\x1b[Bp'); expect('1/1 ordinary files available', 'discovery complete', 'pinned: available offline')
+    key(b'u'); expect('Enter follows; p pins target')
     key(b'q'); assert process.wait(timeout=5) == 0
 finally:
     if process.poll() is None: os.killpg(process.pid, signal.SIGKILL); process.wait()

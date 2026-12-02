@@ -68,6 +68,7 @@ struct Cloud {
     uploads: AtomicUsize,
     uploads_paused: AtomicBool,
     failures: Mutex<BTreeMap<(String, String), ProviderError>>,
+    incremental: Mutex<BTreeMap<String, Vec<String>>>,
     download_gate: Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 impl Default for Cloud {
@@ -103,7 +104,7 @@ impl Default for Cloud {
                 });
             }
         }
-        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None) }
+        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), incremental: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None) }
     }
 }
 impl Cloud {
@@ -120,6 +121,22 @@ impl Cloud {
         item.file.entry.version = Some("2".into());
         item.file.entry.content_revision = Some("content-2".into());
         item.file.entry.size = Some(content.len().to_string());
+    }
+    fn add(&self, account: &str, id: &str, name: &str, parent: &str, bytes: Option<&[u8]>) {
+        let mut item = self.item(account, if bytes.is_some() { "alpha" } else { "root" });
+        item.file.entry.id = id.into();
+        item.file.entry.name = name.into();
+        item.file.entry.parents = vec![parent.into()];
+        item.bytes = bytes.unwrap_or_default().to_vec();
+        item.file.entry.size = bytes.map(|bytes| bytes.len().to_string());
+        self.items.lock().unwrap().insert((account.into(), id.into()), item);
+    }
+    fn folder_tree(&self, account: &str) {
+        self.add(account, "project", "project", "root", None);
+        self.add(account, "nested", "nested", "project", None);
+        let mut items = self.items.lock().unwrap();
+        items.get_mut(&(account.into(), "alpha".into())).unwrap().file.entry.parents = vec!["project".into()];
+        items.get_mut(&(account.into(), "beta".into())).unwrap().file.entry.parents = vec!["nested".into()];
     }
     fn assert_no_deletes(&self) {
         assert_eq!(self.deletes.load(Ordering::SeqCst), 0, "cache operations must never reach cloud deletion");
@@ -138,6 +155,7 @@ impl Drive for Cloud {
     }
     async fn list(&self, c: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         let id = self.id(c)?;
+        if let Some(error) = self.failures.lock().unwrap().get(&(id.into(), folder.into())).cloned() { return Err(error); }
         Ok(Page { entries: self.items.lock().unwrap().iter().filter(|((account, _), item)| account == id && item.file.entry.parents.iter().any(|parent| parent == folder)).map(|(_, item)| item.file.entry.clone()).collect(), next_page: None, incomplete: false })
     }
     async fn list_shared(&self, c: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
@@ -147,7 +165,9 @@ impl Drive for Cloud {
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.id(c)?; Ok("baseline".into()) }
     async fn changes(&self, c: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         let id = self.id(c)?;
-        Ok(ChangesPage { changes: self.items.lock().unwrap().iter().filter(|((account, entry), _)| account == id && entry != "root").map(|((_, id), item)| MetadataChange { id: id.clone(), removed: false, entry: Some(item.file.entry.clone()) }).collect(), next_page: None, new_start: Some("complete".into()) })
+        let incremental = self.incremental.lock().unwrap();
+        let selected = incremental.get(id);
+        Ok(ChangesPage { changes: self.items.lock().unwrap().iter().filter(|((account, entry), _)| account == id && entry != "root" && selected.is_none_or(|ids| ids.contains(entry))).map(|((_, id), item)| MetadataChange { id: id.clone(), removed: false, entry: Some(item.file.entry.clone()) }).collect(), next_page: None, new_start: Some("complete".into()) })
     }
     async fn inspect(&self, c: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         let account = self.id(c)?;
@@ -786,7 +806,7 @@ async fn ordinary_pin_failures_never_publish_partial_bytes_and_repin_retries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ordinary_pin_rejects_native_documents_and_folders_without_downloading() {
+async fn ordinary_pin_rejects_native_documents_but_accepts_empty_folders() {
     if !fuse_enabled() { return; }
     let temp = tempfile::tempdir().unwrap();
     let cloud = Arc::new(Cloud::default());
@@ -795,14 +815,21 @@ async fn ordinary_pin_rejects_native_documents_and_folders_without_downloading()
     let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
     connect(&engine).await;
     activate(&engine, "alice", &temp.path().join("drive"), DEFAULT_CACHE_BYTES).await;
-    for id in ["document", "root"] {
-        let error = engine.command(Command::PinFile { account_id: "alice".into(), entry_id: id.into(), pinned: true }).await.unwrap_err();
-        assert!(!error.to_string().is_empty(), "unsupported pins need an explanation");
-        let snapshot = engine.command(Command::Snapshot).await.unwrap();
-        assert!(pin_state(&snapshot, "alice", id).is_none());
-        assert_eq!(cloud.transfers("alice", id), 0);
-        assert_no_local_deletes(&snapshot);
-    }
+    let error = engine.command(Command::PinFile { account_id: "alice".into(), entry_id: "document".into(), pinned: true }).await.unwrap_err();
+    assert!(!error.to_string().is_empty(), "unsupported pins need an explanation");
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(pin_state(&snapshot, "alice", "document").is_none());
+    assert_eq!(cloud.transfers("alice", "document"), 0);
+    cloud.add("alice", "empty", "empty", "root", None);
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    wait(&engine, |snapshot| account(snapshot, "alice").listings.iter().any(|listing| listing.entries.iter().any(|entry| entry.id == "empty"))).await;
+    pin(&engine, "alice", "empty", true).await;
+    let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "empty"), Some(PinState::Available { bytes: 0 }))).await;
+    let progress = account(&snapshot, "alice").pins.iter().find(|pin| pin.entry_id == "empty").unwrap().progress.as_ref().unwrap();
+    assert!(progress.discovery_complete);
+    assert!(progress.entries.is_empty());
+    assert!(progress.exceptions.is_empty());
+    assert_no_local_deletes(&snapshot);
     assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
     cloud.assert_no_deletes();
     assert!(engine.shutdown().await);
@@ -981,6 +1008,245 @@ async fn ordinary_unpin_during_download_reclaims_completed_contents_under_budget
     assert_eq!(cloud.item("alice", "alpha").file, original.file);
     assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
     assert_no_local_deletes(&snapshot);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+fn folder_progress<'a>(snapshot: &'a Snapshot, id: &str) -> &'a PinProgress {
+    account(snapshot, "alice").pins.iter().find(|pin| pin.entry_id == id).unwrap().progress.as_ref().expect("recursive pins expose progress and exceptions")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_folder_intent_survives_offline_restart_and_discovers_future_nested_descendants() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    cloud.folder_tree("alice");
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    offline(&engine, "alice", true).await;
+    let snapshot = pin(&engine, "alice", "project", true).await;
+    assert!(matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Queued)));
+    assert_eq!(cloud.transfers("alice", "alpha"), 0);
+    assert_eq!(cloud.transfers("alice", "beta"), 0);
+    assert!(read(mount.join("project/alpha.bin")).await.is_err());
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(account(&snapshot, "alice").work_offline);
+    assert!(matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Queued)));
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.download_gate.lock().unwrap() = Some(("alpha".into(), entered.clone(), release.clone()));
+    offline(&engine, "alice", false).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Downloading { bytes, .. }) if *bytes >= (ALPHA.len() / 2) as u64)).await;
+    release.notify_one();
+    let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Available { bytes }) if *bytes == (ALPHA.len() + BETA.len()) as u64)).await;
+    let progress = folder_progress(&snapshot, "project");
+    assert!(progress.discovery_complete && progress.exceptions.is_empty());
+    let ids: std::collections::BTreeSet<_> = progress.entries.iter().map(|entry| entry.entry_id.as_str()).collect();
+    assert_eq!(ids, ["alpha", "beta"].into_iter().collect());
+    assert_eq!(progress.entries.len(), ids.len(), "ordinary leaves must not be counted twice");
+    *cloud.download_gate.lock().unwrap() = None;
+
+    cloud.add("alice", "future-direct", "future-direct.bin", "project", Some(GAMMA));
+    cloud.add("alice", "future", "future", "project", None);
+    cloud.add("alice", "future-nested", "deeper", "future", None);
+    cloud.add("alice", "future-leaf", "future.bin", "future-nested", Some(PINNED));
+    // The change feed announces only the new direct child and folder. Its nested
+    // descendants must be discovered by walking the newly encountered folder.
+    cloud.incremental.lock().unwrap().insert("alice".into(), vec!["future-direct".into(), "future".into()]);
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let total = (ALPHA.len() + BETA.len() + GAMMA.len() + PINNED.len()) as u64;
+    let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Available { bytes }) if *bytes == total)).await;
+    let progress = folder_progress(&snapshot, "project");
+    let ids: std::collections::BTreeSet<_> = progress.entries.iter().map(|entry| entry.entry_id.as_str()).collect();
+    assert_eq!(ids, ["alpha", "beta", "future-direct", "future-leaf"].into_iter().collect());
+    assert_eq!(progress.entries.len(), ids.len());
+    assert!(progress.discovery_complete && progress.exceptions.is_empty());
+    offline(&engine, "alice", true).await;
+    engine.command(Command::SetCacheBudget { account_id: "alice".into(), cache_bytes: 1 }).await.unwrap();
+    let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
+    assert!(account(&snapshot, "alice").cache_usage.protected_bytes >= total);
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
+    assert_eq!(read(mount.join("project/future-direct.bin")).await.unwrap(), GAMMA);
+    assert_eq!(read(mount.join("project/future/deeper/future.bin")).await.unwrap(), PINNED);
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Available { bytes }) if *bytes == total));
+    assert_eq!(folder_progress(&snapshot, "project").entries.len(), 4);
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
+    assert_eq!(read(mount.join("project/future-direct.bin")).await.unwrap(), GAMMA);
+    assert_eq!(read(mount.join("project/future/deeper/future.bin")).await.unwrap(), PINNED);
+    for id in ["alpha", "beta", "future-direct", "future-leaf"] { assert_eq!(cloud.transfers("alice", id), 1, "offline restart must reuse complete pinned contents for {id}"); }
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_folder_file_and_shortcut_pins_release_only_their_own_retention_requirement() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    cloud.folder_tree("alice");
+    {
+        let mut items = cloud.items.lock().unwrap();
+        let details = items.get_mut(&("alice".into(), "keep-link".into())).unwrap().file.entry.shortcut.as_mut().unwrap();
+        details.target_id = "project".into();
+        details.target_mime_type = "application/vnd.google-apps.folder".into();
+    }
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, 1).await;
+    pin(&engine, "alice", "project", true).await;
+    wait(&engine, |snapshot| account(snapshot, "alice").listings.iter().any(|listing| listing.folder_id == "project" && listing.entries.iter().any(|entry| entry.id == "alpha"))).await;
+    pin(&engine, "alice", "alpha", true).await;
+    tokio::time::timeout(Duration::from_secs(2), engine.command(Command::PinShortcut { account_id: "alice".into(), entry_id: "keep-link".into(), pinned: true })).await.expect("shortcut pin controls must not wait for downloads").unwrap();
+    wait(&engine, |snapshot| ["project", "alpha", "keep-link"].iter().all(|id| matches!(pin_state(snapshot, "alice", id), Some(PinState::Available { .. })))).await;
+    offline(&engine, "alice", true).await;
+    pin(&engine, "alice", "project", false).await;
+    let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
+    assert!(pin_state(&snapshot, "alice", "project").is_none());
+    assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })));
+    assert!(matches!(pin_state(&snapshot, "alice", "keep-link"), Some(PinState::Available { .. })));
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
+    assert_eq!(read(mount.join("keep-link/nested/beta.bin")).await.unwrap(), BETA);
+    engine.command(Command::PinShortcut { account_id: "alice".into(), entry_id: "keep-link".into(), pinned: false }).await.unwrap();
+    let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
+    assert!(!account(&snapshot, "alice").pinned_shortcuts.iter().any(|id| id == "keep-link"));
+    assert!(pin_state(&snapshot, "alice", "keep-link").is_none());
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert!(read(mount.join("project/nested/beta.bin")).await.is_err(), "only the remaining explicit file pin should retain bytes");
+    pin(&engine, "alice", "alpha", false).await;
+    let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
+    assert!(read(mount.join("project/alpha.bin")).await.is_err());
+    assert!(account(&snapshot, "alice").uploads.is_empty());
+    assert_no_local_deletes(&snapshot);
+    assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
+    assert_eq!(cloud.item("alice", "beta").bytes, BETA);
+    assert!(cloud.item("alice", "project").file.entry.is_folder());
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_pin_low_disk_keeps_complete_siblings_but_never_claims_full_offline_availability() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    cloud.folder_tree("alice");
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    space.0.store(0, Ordering::SeqCst);
+    pin(&engine, "alice", "project", true).await;
+    let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Error(reason)) if !reason.is_empty())).await;
+    let progress = folder_progress(&snapshot, "project");
+    assert!(progress.entries.iter().any(|entry| entry.entry_id == "alpha" && matches!(entry.state, PinState::Available { .. })));
+    assert!(progress.entries.iter().any(|entry| entry.entry_id == "beta" && matches!(&entry.state, PinState::Error(reason) if !reason.is_empty())));
+    assert_eq!(cloud.transfers("alice", "beta"), 0, "insufficient space must block starting a transfer");
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert!(read(mount.join("project/nested/beta.bin")).await.is_err());
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(!matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Available { .. })));
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert!(read(mount.join("project/nested/beta.bin")).await.is_err());
+    space.0.store(u64::MAX, Ordering::SeqCst);
+    pin(&engine, "alice", "project", true).await;
+    offline(&engine, "alice", false).await;
+    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Available { bytes }) if *bytes == (ALPHA.len() + BETA.len()) as u64)).await;
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    cloud.assert_no_deletes();
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_pin_reports_each_unsupported_entry_without_stopping_supported_siblings() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("drive");
+    let cloud = Arc::new(Cloud::default());
+    cloud.folder_tree("alice");
+    cloud.add("alice", "invalid", "bad/name.bin", "project", Some(GAMMA));
+    cloud.add("alice", "duplicate-a", "same.bin", "project", Some(GAMMA));
+    cloud.add("alice", "duplicate-b", "same.bin", "project", Some(PINNED));
+    cloud.add("alice", "blocked", "blocked", "project", None);
+    cloud.add("alice", "blocked-child", "unreachable.bin", "blocked", Some(GAMMA));
+    cloud.items.lock().unwrap().get_mut(&("alice".into(), "document".into())).unwrap().file.entry.parents = vec!["project".into()];
+    cloud.failures.lock().unwrap().insert(("alice".into(), "blocked".into()), ProviderError::PermissionDenied("Folder access was revoked".into()));
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
+    pin(&engine, "alice", "project", true).await;
+    let snapshot = wait(&engine, |snapshot| {
+        matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Error(_)))
+            && folder_progress(snapshot, "project").entries.iter().filter(|entry| matches!(entry.state, PinState::Available { .. })).count() == 2
+    }).await;
+    let progress = folder_progress(&snapshot, "project");
+    for id in ["invalid", "duplicate-a", "duplicate-b", "document", "blocked"] {
+        assert!(progress.exceptions.iter().any(|exception| exception.entry_id == id && !exception.reason.is_empty()), "missing actionable exception for {id}");
+    }
+    for id in ["invalid", "duplicate-a", "duplicate-b", "document", "blocked-child"] { assert_eq!(cloud.transfers("alice", id), 0, "unsupported entries must not be downloaded: {id}"); }
+    offline(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Error(_))));
+    for id in ["invalid", "duplicate-a", "duplicate-b", "document", "blocked"] {
+        assert!(folder_progress(&snapshot, "project").exceptions.iter().any(|exception| exception.entry_id == id && !exception.reason.is_empty()));
+    }
+    engine.resume_mounts().await.unwrap();
+    mounted(&engine, "alice").await;
+    assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
+    assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
+    assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
+    assert_eq!(cloud.item("alice", "beta").bytes, BETA);
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
     cloud.assert_no_deletes();
     assert!(engine.shutdown().await);
 }

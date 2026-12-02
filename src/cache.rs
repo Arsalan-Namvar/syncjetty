@@ -36,7 +36,8 @@ fn pinned(account: &Account, id: &str) -> bool {
     let mut visited = HashSet::new();
     while let Some(id) = pending.pop() {
         if !visited.insert(id) { continue; }
-        if account.pinned_shortcuts.iter().any(|source| source == id) { return true; }
+        if account.pins.iter().any(|pin| pin.entry_id == id || pin.progress.as_ref().is_some_and(|progress| progress.entries.iter().any(|entry| entry.entry_id == id)))
+            || account.pinned_shortcuts.iter().any(|source| source == id) { return true; }
         for entry in account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets) {
             if entry.id == id { pending.extend(entry.parents.iter().map(String::as_str)); }
             if entry.shortcut.as_ref().is_some_and(|shortcut| shortcut.target_id == id) { pending.push(&entry.id); }

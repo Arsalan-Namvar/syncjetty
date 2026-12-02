@@ -141,54 +141,11 @@ impl Engine {
     }
 
     pub(super) async fn pin_shortcut(&self, account_id: &str, source: &str, pinned: bool) -> Result<()> {
-        {
-            let mut state = self.0.state.lock().await;
-            let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id && account.activated).context("Unknown activated account")?;
-            anyhow::ensure!(known_entry(account, source).is_some_and(|entry| entry.is_shortcut()), "Select a Drive shortcut to pin");
-            account.pinned_shortcuts.retain(|id| id != source);
-            if pinned { account.pinned_shortcuts.push(source.into()); }
-            else { account.shortcut_errors.remove(source); }
-            state.persist()?;
-        }
-        if pinned { self.cache_shortcut(account_id, source).await?; }
-        if !pinned { self.reclaim_cache(account_id, false).await?; }
-        Ok(())
-    }
-
-    async fn cache_shortcut(&self, account_id: &str, source: &str) -> Result<()> {
-        let result = async {
-            let target = self.resolve_shortcut(account_id, source).await?;
-            let mut pending = vec![(target, HashSet::new())];
-            let mut completed = HashSet::new();
-            while let Some((mut entry, mut ancestors)) = pending.pop() {
-                if entry.is_shortcut() { entry = self.resolve_shortcut(account_id, &entry.id).await?; }
-                if !ancestors.insert(entry.id.clone()) { return Err(cycle()); }
-                if !completed.insert(entry.id.clone()) { continue; }
-                if entry.is_folder() {
-                    for child in self.filesystem_listing(account_id, &entry.id).await? { pending.push((child, ancestors.clone())); }
-                } else {
-                    anyhow::ensure!(!entry.mime_type.starts_with("application/vnd.google-apps."), "Shortcut target is a native Google document; browser only, not available offline");
-                    self.filesystem_content(account_id, &entry.id).await.map_err(std::io::Error::from_raw_os_error)?;
-                }
-            }
-            Ok(())
-        }.await;
-        let mut state = self.0.state.lock().await;
-        let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
-        match &result {
-            Ok(()) => { account.shortcut_errors.remove(source); },
-            Err(error) => { account.shortcut_errors.insert(source.into(), format!("Shortcut offline availability incomplete: {error:#}")); },
-        }
-        state.persist()?;
-        result
-    }
-
-    pub(super) async fn sync_shortcut_pins(&self, account_id: &str) {
-        let pins = {
+        if pinned {
             let state = self.0.state.lock().await;
-            let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && !account.work_offline && !account.needs_reconnect) else { return; };
-            account.pinned_shortcuts.clone()
-        };
-        for source in pins { let _ = self.cache_shortcut(account_id, &source).await; }
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated).context("Unknown activated account")?;
+            anyhow::ensure!(known_entry(account, source).is_some_and(|entry| entry.is_shortcut()), "Select a Drive shortcut to pin");
+        }
+        self.pin_file(account_id, source, pinned).await
     }
 }

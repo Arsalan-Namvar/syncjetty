@@ -35,6 +35,10 @@ def stable_snapshot(snapshot):
             account["pinned_shortcuts"].sort()
         if "pins" in account:
             account["pins"].sort(key=lambda pin: pin["entry_id"])
+            for pin in account["pins"]:
+                if pin.get("progress") is not None:
+                    pin["progress"]["entries"].sort(key=lambda entry: entry["entry_id"])
+                    pin["progress"]["exceptions"].sort(key=lambda entry: (entry["entry_id"], entry["reason"]))
         for listing in account["listings"]:
             if "duplicate_names" in listing:
                 listing["duplicate_names"].sort()
@@ -101,6 +105,23 @@ def public_snapshot(raw):
             text(value["Failed"])
         elif value not in variants:
             raise ValueError("invalid public status state")
+
+    def pin_state(state):
+        if state == "Queued":
+            return
+        if not isinstance(state, dict) or len(state) != 1:
+            raise ValueError("invalid public pin state")
+        if "Error" in state:
+            text(state["Error"])
+        elif "Available" in state:
+            fields(state["Available"], ("bytes",))
+            natural(state["Available"]["bytes"])
+        elif "Downloading" in state:
+            fields(state["Downloading"], ("bytes", "total"))
+            natural(state["Downloading"]["bytes"])
+            natural(state["Downloading"]["total"])
+        else:
+            raise ValueError("invalid public pin state")
 
     def entry(value):
         fields(value, ("id", "name", "mime_type", "parents", "modified_time", "size"), ("version", "content_revision", "access", "shortcut"))
@@ -197,24 +218,21 @@ def public_snapshot(raw):
         for identifier in sequence(account.get("pinned_shortcuts", [])):
             text(identifier)
         for pin in sequence(account.get("pins", [])):
-            fields(pin, ("entry_id", "state"))
+            fields(pin, ("entry_id", "state"), ("progress",))
             text(pin["entry_id"])
-            state = pin["state"]
-            if state == "Queued":
-                continue
-            if not isinstance(state, dict) or len(state) != 1:
-                raise ValueError("invalid public pin state")
-            if "Error" in state:
-                text(state["Error"])
-            elif "Available" in state:
-                fields(state["Available"], ("bytes",))
-                natural(state["Available"]["bytes"])
-            elif "Downloading" in state:
-                fields(state["Downloading"], ("bytes", "total"))
-                natural(state["Downloading"]["bytes"])
-                natural(state["Downloading"]["total"])
-            else:
-                raise ValueError("invalid public pin state")
+            pin_state(pin["state"])
+            progress = pin.get("progress")
+            if progress is not None:
+                fields(progress, ("entries", "exceptions", "discovery_complete"))
+                boolean(progress["discovery_complete"])
+                for leaf in sequence(progress["entries"]):
+                    fields(leaf, ("entry_id", "state"))
+                    text(leaf["entry_id"])
+                    pin_state(leaf["state"])
+                for exception in sequence(progress["exceptions"]):
+                    fields(exception, ("entry_id", "reason"))
+                    text(exception["entry_id"])
+                    text(exception["reason"])
         shortcut_errors = account.get("shortcut_errors", {})
         if not isinstance(shortcut_errors, dict):
             raise ValueError("invalid shortcut errors")

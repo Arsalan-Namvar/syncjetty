@@ -36,7 +36,6 @@ impl Engine {
             engine.poll_discovery(&account).await;
             engine.sync_namespace(&account).await;
             engine.sync_uploads(&account).await;
-            engine.sync_shortcut_pins(&account).await;
             engine.sync_file_pins(&account).await;
             *cycle = Some(tokio::time::Instant::now());
         });

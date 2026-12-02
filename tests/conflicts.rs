@@ -21,6 +21,7 @@ const DOWNLOAD: usize = 1;
 const BEFORE_UPDATE: usize = 2;
 const CREATED: usize = 3;
 const UPDATED: usize = 4;
+const FOLDER_REFRESH: usize = 6;
 
 struct Vault;
 impl CredentialStore for Vault {
@@ -210,6 +211,7 @@ impl Drive for Cloud {
     }
     async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
     async fn verify_scope(&self, c: &Credentials, folder: &str) -> Result<(), ProviderError> {
+        if folder == "folder" { self.pause(FOLDER_REFRESH).await; }
         if self.inspect(c, folder).await?.entry.is_folder() { Ok(()) } else { Err(ProviderError::InvalidResponse) }
     }
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> {
@@ -1151,6 +1153,12 @@ async fn reviewed_remote_edit_and_in_scope_move_supports_all_three_choices() {
         let token = review(&engine, "alice").await;
         assert_eq!(token.remote.entry.parents, ["folder"]);
         assert_eq!(token.local.parents, ["root"]);
+        // Keep the destination's last-known namespace readable while its
+        // refresh is blocked at the provider boundary.
+        support::settled(&engine).await;
+        cloud.gate.store(FOLDER_REFRESH, Ordering::SeqCst);
+        engine.command(Command::Browse { account_id: "alice".into(), folder_id: "folder".into(), more: false }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), cloud.entered.notified()).await.unwrap();
         let keep_drive = matches!(choice, ConflictChoice::KeepDrive);
         let keep_both = matches!(choice, ConflictChoice::KeepBoth);
         choose(&engine, "alice", token, choice).await;
@@ -1173,6 +1181,8 @@ async fn reviewed_remote_edit_and_in_scope_move_supports_all_three_choices() {
                 assert_eq!(read(mount.join("Folder").join(&copies[0].metadata.entry.name)).await, DRIVE);
             }
         }
+        cloud.release.notify_one();
+        support::settled(&engine).await;
         assert!(engine.shutdown().await);
     }
 }

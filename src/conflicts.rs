@@ -526,7 +526,12 @@ pub(super) fn publish_resolved(account: &mut Account, entry_id: &str, generation
     account.pending_deletions.retain(|e| e.id != entry_id);
     for listing in &mut account.listings {
         listing.entries.retain(|e| e.id != entry_id);
-        if listing.folder_id == parent { listing.entries.push(local.clone()); }
+        if listing.folder_id == parent {
+            // Resolution verified this destination's siblings even if a
+            // concurrent refresh has not yet completed its changes replay.
+            listing.verified_names.insert(local.id.clone(), local.name.clone());
+            listing.entries.push(local.clone());
+        }
     }
 }
 

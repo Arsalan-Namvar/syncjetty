@@ -16,27 +16,73 @@ impl Engine {
                 let Some(engine) = weak.upgrade() else { break; };
                 if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { break; }
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
-                for id in ids { engine.enqueue_sync_cycle(id, true); }
+                for id in ids { engine.enqueue_sync_cycle(id, true, true); }
             }
         });
     }
 
     pub(super) fn enqueue_sync(&self, account: String) {
-        self.enqueue_sync_cycle(account, false);
+        self.enqueue_sync_cycle(account, true, false);
     }
 
-    fn enqueue_sync_cycle(&self, account: String, automatic: bool) {
+    pub(super) fn enqueue_check(&self, account: String) {
+        if !self.account_locks(&account).explicit_check.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.enqueue_sync_cycle(account, false, false);
+        }
+    }
+
+    fn enqueue_sync_cycle(&self, account: String, automatic: bool, periodic: bool) {
         let engine = self.clone();
         tokio::spawn(async move {
             let locks = engine.account_locks(&account);
-            let Ok(mut cycle) = locks.cycle.try_lock() else { return; };
-            // Expensive cycles must not turn a periodic check into continuous
-            // discovery that starves controls and never exposes settled state.
-            if automatic && cycle.is_some_and(|finished| finished.elapsed() < std::time::Duration::from_secs(2)) { return; }
-            engine.poll_discovery(&account).await;
-            engine.sync_namespace(&account).await;
-            engine.sync_uploads(&account).await;
-            engine.sync_file_pins(&account).await;
+            let mut cycle = if periodic {
+                let Ok(cycle) = locks.cycle.try_lock() else { return; };
+                cycle
+            } else {
+                locks.cycle.lock().await
+            };
+            let mut check_metadata = true;
+            if automatic {
+                // Rate-limit periodic checks, never a requested resume/reconnect.
+                if periodic && cycle.is_some_and(|finished| finished.elapsed() < std::time::Duration::from_secs(2)) { return; }
+                let mut state = engine.0.state.lock().await;
+                let Some(account) = state.snapshot.accounts.iter_mut().find(|known| known.identity.id == account && known.activated) else { return; };
+                // The browser owns unfinished pagination. Avoid repeated whole-account
+                // checks/persistence while its large inventory is still arriving.
+                check_metadata = !periodic || !account.listings.iter().any(|listing| listing.state == Discovery::Loading || (!matches!(listing.state, Discovery::Failed(_)) && (listing.next_page.is_some() || listing.replay_pending)));
+                if account.paused || account.work_offline || account.needs_reconnect {
+                    account.checking = locks.explicit_check.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = state.persist();
+                    return;
+                }
+                if check_metadata {
+                    account.checking = true;
+                    account.check_error = None;
+                    if state.persist().is_err() { return; }
+                }
+            }
+            if check_metadata {
+                let result = BACKGROUND_WORK.scope(automatic, engine.poll_discovery(&account)).await;
+                let mut state = engine.0.state.lock().await;
+                let Some(account) = state.snapshot.accounts.iter_mut().find(|known| known.identity.id == account) else { return; };
+                if !automatic { locks.explicit_check.store(false, std::sync::atomic::Ordering::SeqCst); }
+                account.checking = automatic && locks.explicit_check.load(std::sync::atomic::Ordering::SeqCst);
+                account.check_error = match &result {
+                    Ok(()) => {
+                        account.last_successful_check = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+                        None
+                    },
+                    Err(error) => Some(format!("Check did not complete: {error:#}. Pending work retained; retry Sync now when online or reconnect this account.")),
+                };
+                if state.persist().is_err() { return; }
+            }
+            // A failed storage scope must not starve unrelated, eligible work.
+            // Each mutation revalidates its own current scope and baseline.
+            BACKGROUND_WORK.scope(true, async {
+                engine.sync_namespace(&account).await;
+                engine.sync_uploads(&account).await;
+                engine.sync_file_pins(&account).await;
+            }).await;
             *cycle = Some(tokio::time::Instant::now());
         });
     }

@@ -162,6 +162,10 @@ class PublicSnapshotContractTests(unittest.TestCase):
             ((*account, "cache_access"), {"content": -1}),
             ((*account, "cache_access"), {"content": True}),
             ((*account, "cache_access"), {"content": {"secret": "not-public"}}),
+            ((*account, "paused"), "true"),
+            ((*account, "checking"), 1),
+            ((*account, "last_successful_check"), -1),
+            ((*account, "check_error"), False),
             ((*account, "mount_identity"), [42, -1]),
             ((*account, "downloads", 0, "state"), {"Cached": {"bytes": True}}),
             ((*account, "downloads", 0, "completed_entry", "secret"), "not-public"),
@@ -368,6 +372,7 @@ class AcceptanceStepTests(unittest.TestCase):
         changed["accounts"][0]["listings"][0]["last_success"] = 99
         changed["accounts"][0]["listings"][0]["entries"].reverse()
         changed["accounts"][0]["shared_drive_check"] = 99
+        changed["accounts"][0]["last_successful_check"] = 99
         for drive in changed["accounts"][0]["shared_drives"]:
             drive["last_success"] = 99
         changed["accounts"][0]["shared_drives"].reverse()

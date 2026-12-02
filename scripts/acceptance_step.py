@@ -25,6 +25,7 @@ def stable_snapshot(snapshot):
     stable.pop("notice", None)
     for account in stable["accounts"]:
         account.pop("shared_drive_check", None)
+        account.pop("last_successful_check", None)
         for drive in account.get("shared_drives", []):
             drive.pop("last_success", None)
         if "shared_drives" in account:
@@ -50,10 +51,10 @@ def stable_snapshot(snapshot):
 
 
 def assert_settled(snapshot):
-    if any(account.get("mount") == "Mounting" or any(
+    if any(account.get("checking", False) or account.get("mount") == "Mounting" or any(
         download["state"] == "Downloading" for download in account.get("downloads", [])
     ) for account in snapshot["accounts"]):
-        raise AssertionError("snapshot is not settled (mount/download still loading)")
+        raise AssertionError("snapshot is not settled (check/mount/download still loading)")
     if snapshot["authorizing"] or any(
         listing["state"] == "Loading"
         for account in snapshot["accounts"] for listing in account["listings"]
@@ -186,7 +187,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
+               ("work_offline", "paused", "checking", "last_successful_check", "check_error", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -207,6 +208,11 @@ def public_snapshot(raw):
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
         boolean(account.get("work_offline", False))
+        boolean(account.get("paused", False))
+        boolean(account.get("checking", False))
+        text(account.get("check_error"), nullable=True)
+        if account.get("last_successful_check") is not None:
+            natural(account["last_successful_check"])
         scopes = account.get("change_scopes", {})
         if not isinstance(scopes, dict):
             raise ValueError("invalid change scopes")

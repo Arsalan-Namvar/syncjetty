@@ -486,7 +486,7 @@ try:
     key(b'P'); expect('PENDING WORK'); expect('alice@example.test'); expect('stable account ID: alice')
     expect('Item: nested.txt | stable item ID: nested'); expect('Requested action: WRITE contents')
     expect('Owner removed write permission'); expect('Remote completion is NOT confirmed')
-    expect('s revalidates current access and remote state'); expect('r reconnect is only for expired/revoked account authorization')
+    expect('s revalidates current access and remote state'); expect('r reconnect is only for account authorization, not item permissions')
     key(b'r'); expect('Reconnect is only for authorization')
     key(b'\x1b[B'); expect('Item: delete-me.txt | stable item ID: delete-me')
     expect('Requested action: PERMANENT DELETE; locally hidden, NOT confirmed deleted remotely')
@@ -501,7 +501,7 @@ try:
     assert path.read_bytes() == local
     key(b'P'); expect('Item: nested.txt | stable item ID: nested'); expect('Owner removed write permission')
     resize(8, 60); expect('PENDING WORK')
-    key(b'\x1b[F'); expect('r reconnect is only for expired/revoked account')
+    key(b'\x1b[F'); expect('r reconnect is only for account authorization')
     key(b'\x1b[H'); expect('alice@example.test')
     key(b'\x1b[B'); expect('delete-me.txt'); key(b'\x1b[6~'); expect('not trashed or unshared')
     resize(40, 150); key(b'\x1b[H'); expect('Item: delete-me.txt | stable item ID: delete-me')
@@ -730,5 +730,56 @@ finally:
     os.close(master)
 "#;
     let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path()).env("SYNCJETTY_PINS_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+struct ControlsDrive;
+#[async_trait]
+impl Drive for ControlsDrive {
+    async fn authorize(&self, cancel: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+        AccountsDrive.authorize(cancel).await
+    }
+    async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { Ok(credentials.clone()) }
+    async fn verify_scope(&self, _: &Credentials, _: &str) -> Result<(), ProviderError> { Ok(()) }
+    async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("controls-cursor".into()) }
+    async fn changes(&self, credentials: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+        let root = AccountsDrive::root();
+        let account = &credentials.access_token;
+        let calls = root.join(format!("checks-{account}"));
+        let count = std::fs::read_to_string(&calls).unwrap_or_default().parse::<usize>().unwrap_or(0);
+        std::fs::write(calls, (count + 1).to_string()).unwrap();
+        while root.join(format!("hold-{account}")).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if root.join(format!("fail-{account}")).exists() {
+            return Err(ProviderError::PermissionDenied("Fixture access denied; restore permission and retry".into()));
+        }
+        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("controls-cursor".into()) })
+    }
+    async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
+        AccountsDrive.list(credentials, folder, page).await
+    }
+    async fn list_shared(&self, credentials: &Credentials, page: Option<&str>) -> Result<Page, ProviderError> {
+        AccountsDrive.list_shared(credentials, page).await
+    }
+    async fn inspect(&self, credentials: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        AccountsDrive.inspect(credentials, id).await
+    }
+}
+
+#[tokio::test]
+async fn pause_offline_and_sync_are_independent_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_TEST_CONTROLS_TUI_CHILD").is_some() {
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(ControlsDrive), credentials: Arc::new(AccountKeyring) }).unwrap();
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        assert!(engine.shutdown().await);
+        serve.abort();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = Process::new("python").arg("tests/support/controls.py").arg(std::env::current_exe().unwrap()).arg(temp.path())
+        .env("SYNCJETTY_TEST_CONTROLS_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }

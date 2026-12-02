@@ -21,8 +21,18 @@ try:
   time.sleep(.02)
  assert (root/'inspection').read_bytes()==b'inspect'
  os.write(master,b'R');expect('Rename on Google Drive');os.write(master,b'discard\x1b');time.sleep(.1)
- fcntl.ioctl(master,termios.TIOCSWINSZ,struct.pack('HHHH',10,80,0,0));os.write(master,b'R');expect('Rename on Google Drive');os.write(master,b'compact\x1b');time.sleep(.1)
+ # Create a retained, wrapping check error before opening the compact editor.
+ os.write(master,b'o');expect('Work offline')
+ os.write(master,b's');expect('Check failed:');expect('Work offline is enabled')
+ fcntl.ioctl(master,termios.TIOCSWINSZ,struct.pack('HHHH',10,80,0,0))
+ buffer=b'';os.write(master,b'R');expect('Rename on Google Drive:')
+ os.write(master,b'compact');expect('compact');expect('Enter confirms | Esc cancels')
+ os.write(master,b'\x1b');time.sleep(.1)
+ buffer=b'';os.write(master,b'D');expect('Inspection destination:')
+ os.write(master,b'compact-inspection');expect('compact-inspection');expect('Enter confirms | Esc cancels')
+ os.write(master,b'\x1b');time.sleep(.1)
  fcntl.ioctl(master,termios.TIOCSWINSZ,struct.pack('HHHH',60,180,0,0))
+ os.write(master,b'o');expect('Online - o works offline')
  os.write(master,b'R');expect('Rename on Google Drive');os.write(master,b'resolveX\x7fd\r');expect('Remote rename completed');expect('resolved')
  assert (root/'mount'/'resolved').read_bytes()==b'inspect'
  os.write(master,b'q');p.wait(timeout=5);assert p.returncode==0

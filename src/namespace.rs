@@ -345,5 +345,6 @@ pub(super) fn finish_delete(account: &mut Account, id: &str) {
     account.change_scopes.remove(id);
     account.remote_files.retain(|remote| remote.entry.id != id);
     account.pinned_shortcuts.retain(|shortcut| shortcut != id);
+    account.pins.retain(|pin| pin.entry_id != id);
     account.shortcut_errors.remove(id);
 }

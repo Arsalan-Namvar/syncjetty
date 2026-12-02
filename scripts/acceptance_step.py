@@ -33,6 +33,8 @@ def stable_snapshot(snapshot):
             account["shortcut_targets"].sort(key=lambda target: target["id"])
         if "pinned_shortcuts" in account:
             account["pinned_shortcuts"].sort()
+        if "pins" in account:
+            account["pins"].sort(key=lambda pin: pin["entry_id"])
         for listing in account["listings"]:
             if "duplicate_names" in listing:
                 listing["duplicate_names"].sort()
@@ -163,7 +165,7 @@ def public_snapshot(raw):
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "cache_usage", "cache_access"))
+               ("work_offline", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
         fields(account["identity"], ("id", "email", "name", "root_id"))
         for value in account["identity"].values():
             text(value)
@@ -194,6 +196,25 @@ def public_snapshot(raw):
             entry(target)
         for identifier in sequence(account.get("pinned_shortcuts", [])):
             text(identifier)
+        for pin in sequence(account.get("pins", [])):
+            fields(pin, ("entry_id", "state"))
+            text(pin["entry_id"])
+            state = pin["state"]
+            if state == "Queued":
+                continue
+            if not isinstance(state, dict) or len(state) != 1:
+                raise ValueError("invalid public pin state")
+            if "Error" in state:
+                text(state["Error"])
+            elif "Available" in state:
+                fields(state["Available"], ("bytes",))
+                natural(state["Available"]["bytes"])
+            elif "Downloading" in state:
+                fields(state["Downloading"], ("bytes", "total"))
+                natural(state["Downloading"]["bytes"])
+                natural(state["Downloading"]["total"])
+            else:
+                raise ValueError("invalid public pin state")
         shortcut_errors = account.get("shortcut_errors", {})
         if not isinstance(shortcut_errors, dict):
             raise ValueError("invalid shortcut errors")

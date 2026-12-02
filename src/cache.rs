@@ -29,6 +29,7 @@ pub(super) fn content_key(account: &str, entry: &Entry) -> String {
 }
 
 fn pinned(account: &Account, id: &str) -> bool {
+    if account.pins.iter().any(|pin| pin.entry_id == id) { return true; }
     // Existing shortcut pin intent also protects folder descendants and chains.
     // Unresolved pins conservatively protect contents until resolution succeeds.
     let mut pending = vec![id];
@@ -114,6 +115,7 @@ impl Engine {
                 }
             }
             account.cache_usage = usage;
+            self.refresh_file_pins(account)?;
         }
         Ok(())
     }

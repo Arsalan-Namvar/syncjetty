@@ -227,6 +227,20 @@ pub enum MountState {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum PinState {
+    Queued,
+    Downloading { bytes: u64, total: u64 },
+    Available { bytes: u64 },
+    Error(String),
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct FilePin {
+    pub entry_id: String,
+    pub state: PinState,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub enum ContentState {
     Downloading,
     Cached { bytes: u64 },
@@ -432,6 +446,8 @@ pub struct Account {
     pub shortcut_errors: HashMap<String, String>,
     #[serde(default)]
     pub pinned_shortcuts: Vec<String>,
+    #[serde(default)]
+    pub pins: Vec<FilePin>,
 }
 
 impl Account {
@@ -475,6 +491,7 @@ pub enum Command {
     OpenNativePath { path: PathBuf },
     ResolveShortcut { account_id: String, entry_id: String },
     PinShortcut { account_id: String, entry_id: String, pinned: bool },
+    PinFile { account_id: String, entry_id: String, pinned: bool },
     Snapshot,
 }
 

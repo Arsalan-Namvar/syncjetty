@@ -21,6 +21,8 @@ mod namespace;
 mod shortcuts;
 #[path = "cache.rs"]
 mod cache;
+#[path = "pins.rs"]
+mod pins;
 use discovery::{apply_observations, reconcile_observed_entry};
 
 pub(crate) fn filesystem_error(error: anyhow::Error) -> i32 { uploads::filesystem_errno(error) }
@@ -58,6 +60,7 @@ struct AccountLocks {
     credentials: Mutex<()>,
     sync: Mutex<()>,
     cycle: Mutex<Option<tokio::time::Instant>>,
+    pins: Mutex<()>,
 }
 
 struct Shared {
@@ -175,6 +178,11 @@ impl Engine {
                     download.state = ContentState::Failed("Download interrupted; open again to retry. No partial content is valid.".into());
                 }
             }
+            for pin in &mut account.pins {
+                if matches!(pin.state, PinState::Downloading { .. }) {
+                    pin.state = PinState::Error("Download interrupted; retry pinning or resume online. No partial content is available offline.".into());
+                }
+            }
         }
         for listing in snapshot.accounts.iter_mut().flat_map(|a| &mut a.listings) {
             listing.refresh_namespace();
@@ -241,6 +249,11 @@ impl Engine {
             Command::ResolveShortcut { account_id, entry_id } => {
                 drop(state);
                 self.resolve_shortcut(&account_id, &entry_id).await?;
+                return Ok(self.0.state.lock().await.snapshot.clone());
+            },
+            Command::PinFile { account_id, entry_id, pinned } => {
+                drop(state);
+                self.pin_file(&account_id, &entry_id, pinned).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::PinShortcut { account_id, entry_id, pinned } => {
@@ -598,7 +611,7 @@ impl Engine {
                 account.needs_reconnect = false;
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
             }
             Ok(())
         })();
@@ -971,7 +984,7 @@ mod request_policy_tests {
                 listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
                 remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
                 namespace_changes: vec![],
-                shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],
+                shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![], pins: vec![],
                 shared_drives: vec![], shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(),
                 cache_usage: Default::default(), cache_access: Default::default(),
             });

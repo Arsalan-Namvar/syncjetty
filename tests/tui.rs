@@ -590,3 +590,133 @@ async fn four_accounts_are_independent_on_real_terminal() {
         .env("SYNCJETTY_TEST_ACCOUNTS_TUI_CHILD", "1").output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
+
+struct PinsDrive;
+impl PinsDrive {
+    fn root() -> std::path::PathBuf { std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap().into() }
+    fn entry(id: &str) -> Entry {
+        Entry { id: id.into(), name: match id { "my-root" => "My Drive".into(), "file" => format!("{}-offline.txt", "資料é".repeat(25)), "doc" => "Browser document".into(), "folder" => "Folder".into(), _ => "Shortcut".into() },
+            mime_type: match id { "my-root" | "folder" => "application/vnd.google-apps.folder", "doc" => "application/vnd.google-apps.document", "link" => "application/vnd.google-apps.shortcut", _ => "text/plain" }.into(),
+            parents: if id == "my-root" { vec![] } else { vec!["my-root".into()] }, size: (id == "file").then(|| "12".into()),
+            modified_time: None, version: Some("v1".into()), content_revision: None, access: None,
+            shortcut: (id == "link").then(|| ShortcutDetails { target_id: "file".into(), target_mime_type: "text/plain".into(), target_resource_key: None }) }
+    }
+}
+#[async_trait]
+impl Drive for PinsDrive {
+    async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+        Ok((Identity { id: "alice".into(), email: "alice@example.test".into(), name: "Alice".into(), root_id: "my-root".into() }, Credentials { access_token: "access".into(), refresh_token: "refresh".into() }))
+    }
+    async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { Ok(credentials.clone()) }
+    async fn verify_scope(&self, _: &Credentials, _: &str) -> Result<(), ProviderError> { Ok(()) }
+    async fn list(&self, _: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+        Ok(Page { entries: if folder == "my-root" { ["file", "doc", "folder", "link"].into_iter().map(Self::entry).collect() } else { vec![] }, next_page: None, incomplete: false })
+    }
+    async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("cursor".into()) }
+    async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("cursor".into()) }) }
+    async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        let mut entry = Self::entry(id);
+        let revision = std::fs::read_to_string(Self::root().join("pin-version")).unwrap_or_else(|_| "v1".into());
+        entry.version = Some(revision.clone());
+        Ok(RemoteFile { entry, revision, can_edit: true, can_add_children: true })
+    }
+    async fn shortcut_target(&self, _: &Credentials, _: &Entry) -> Result<Entry, ProviderError> { Ok(Self::entry("file")) }
+    async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &std::path::Path) -> Result<RemoteFile, ProviderError> {
+        let bytes = tokio::fs::read(source).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        tokio::fs::write(Self::root().join("pin-uploaded"), bytes).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        tokio::fs::write(Self::root().join("pin-version"), "v2").await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        self.inspect(credentials, &request.entry.id).await
+    }
+    async fn download(&self, _: &Credentials, _: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
+        if Self::root().join("download-fail").exists() { return Err(ProviderError::PermissionDenied(format!("Fixture download denied: {}", "所有者がアクセスを拒否しました; permission revoked; ".repeat(12)))); }
+        tokio::fs::write(destination, b"hello").await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        while !Self::root().join("download-finish").exists() { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+        tokio::fs::write(destination, b"hello world\n").await.map_err(|error| ProviderError::Configuration(error.to_string()))
+    }
+}
+
+#[tokio::test]
+async fn ordinary_file_pins_and_unsupported_types_on_real_terminal() {
+    if std::env::var_os("SYNCJETTY_PINS_TUI_CHILD").is_some() {
+        let daemon = ipc::Daemon::acquire().unwrap();
+        let engine = Engine::open(daemon.state_path(), Dependencies { drive: Arc::new(PinsDrive), credentials: Arc::new(Keyring::default()) }).unwrap();
+        engine.command(Command::Connect { reconnect: None }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while engine.command(Command::Snapshot).await.unwrap().accounts.is_empty() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        engine.command(Command::Activate { account_id: "alice".into(), mount_path: PinsDrive::root().join("mount"), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+        engine.command(Command::Browse { account_id: "alice".into(), folder_id: "my-root".into(), more: false }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !engine.command(Command::Snapshot).await.unwrap().accounts[0].listings.iter().any(|listing| listing.folder_id == "my-root" && listing.state == Discovery::Complete) { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+        let serve = tokio::spawn(daemon.serve(engine.clone()));
+        tui::run(ipc::Client::new().unwrap()).await.unwrap();
+        let account = engine.command(Command::Snapshot).await.unwrap().accounts.remove(0);
+        assert!(account.pins.is_empty());
+        assert!(account.pinned_shortcuts.is_empty());
+        assert!(engine.shutdown().await);
+        serve.abort();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let script = r#"
+import errno, fcntl, os, pathlib, pty, select, signal, struct, subprocess, sys, termios, time
+root = pathlib.Path(sys.argv[2]); runtime = root / 'runtime'; runtime.mkdir(mode=0o700)
+(root / 'download-fail').touch()
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 65, 220, 0, 0))
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / 'state'), SYNCJETTY_OPENER_ROOT=str(root))
+process = subprocess.Popen([sys.argv[1], '--exact', 'ordinary_file_pins_and_unsupported_types_on_real_terminal', '--nocapture'], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+os.close(slave)
+def expect(*texts):
+    buffer = b''; deadline = time.monotonic() + 10
+    while not all(text.encode() in buffer for text in texts):
+        if time.monotonic() > deadline: raise AssertionError(repr(texts) + '\n' + buffer.decode(errors='replace'))
+        if select.select([master], [], [], .05)[0]:
+            try: part = os.read(master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO: part = b''
+                else: raise
+            if not part: raise AssertionError(buffer.decode(errors='replace'))
+            buffer += part
+def key(value): os.write(master, value)
+def resize(rows, columns):
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+    os.killpg(process.pid, signal.SIGWINCH)
+try:
+    expect('cloud-only | p pin offline')
+    key(b'p'); expect('pinned: queued for offline download')
+    key(b'A'); expect('Pinned files: 1 | queued: 1')
+    key(b'A'); expect('pinned: queued for offline download')
+    resize(24, 72)
+    expect('p pin/unpin/retry | u unpin', 'pinned: queued for offline download', '資料é資料é')
+    key(b'\x1b[B'); expect('Google Docs browser link')
+    key(b'\x1b[A'); expect('pinned: queued for offline download')
+    key(b'o'); expect('pinned: error | p retry | u unpin', 'p pin/unpin/retry | u unpin')
+    (root / 'download-fail').unlink()
+    key(b'p'); expect('pinned: downloading 5/12 bytes')
+    (root / 'download-finish').touch(); expect('pinned: available offline (12 bytes)', 'p pin/unpin/retry | u unpin')
+    resize(65, 220)
+    expect('pinned: available offline (12 bytes)')
+    key(b'A'); expect('available offline: 1 | errors: 0')
+    key(b'Ao'); expect('pinned: available offline (12 bytes)')
+    path = root / 'mount' / (('資料é' * 25) + '-offline.txt')
+    with path.open('wb') as saved:
+        saved.write(b'edited bytes'); saved.flush(); os.fsync(saved.fileno())
+    expect('pinned: available offline (12 bytes) | p unpin | Pending upload - local save retained')
+    key(b'o'); expect('pinned: available offline (12 bytes) | p unpin | Uploaded - cloud confirmed')
+    assert (root / 'pin-uploaded').read_bytes() == b'edited bytes'
+    key(b'p'); expect('Uploaded - cloud confirmed')
+    key(b'\x1b[Bp'); expect('Google-native documents are browser-only; offline file pinning is not supported')
+    key(b'\x1b[Bp'); expect('Folder pinning is not supported yet')
+    key(b'\x1b[Bp'); expect('offline requested')
+    key(b'p'); expect('Enter follows; p pins target')
+    key(b'q'); assert process.wait(timeout=5) == 0
+finally:
+    if process.poll() is None: os.killpg(process.pid, signal.SIGKILL); process.wait()
+    os.close(master)
+"#;
+    let output = Process::new("python").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(temp.path()).env("SYNCJETTY_PINS_TUI_CHILD", "1").output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}

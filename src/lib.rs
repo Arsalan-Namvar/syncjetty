@@ -431,6 +431,14 @@ pub struct Account {
     pub needs_reconnect: bool,
     #[serde(default)]
     pub work_offline: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub checking: bool,
+    #[serde(default)]
+    pub last_successful_check: Option<u64>,
+    #[serde(default)]
+    pub check_error: Option<String>,
     pub listings: Vec<Listing>,
     #[serde(default)]
     pub mount: MountState,
@@ -507,6 +515,7 @@ pub enum Command {
     DeleteLocal { account_id: String, entry_id: String },
     ResolveNamespace { account_id: String, entry_id: String, remote: RemoteFile, keep_local: bool },
     SetOffline { account_id: String, offline: bool },
+    SetPaused { account_id: String, paused: bool },
     SetCacheBudget { account_id: String, cache_bytes: u64 },
     CleanCache { account_id: String },
     OpenNativePath { path: PathBuf },

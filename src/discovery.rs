@@ -296,35 +296,61 @@ impl Engine {
         }
     }
 
-    pub(super) async fn poll_discovery(&self, account_id: &str) {
-        if self.finish_remote_deletions(account_id).await.is_err() { return; }
+    pub(super) async fn poll_discovery(&self, account_id: &str) -> Result<()> {
+        self.network_available(account_id).await?;
+        self.finish_remote_deletions(account_id).await?;
         self.refresh_shared_drives(account_id).await;
         let mut visited = HashSet::new();
         loop {
             let next = {
                 let state = self.0.state.lock().await;
-                let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && !account.needs_reconnect && !account.work_offline) else { return; };
-                if account.listings.iter().any(|listing| listing.state == Discovery::Loading) { return; }
+                let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated).context("Unknown activated account")?;
+                anyhow::ensure!(!account.listings.iter().any(|listing| listing.state == Discovery::Loading), "Account discovery is already loading; retry after it completes");
                 [account.identity.root_id.as_str(), SHARED_FOLDER_ID].into_iter().chain(account.listings.iter().flat_map(|listing| &listing.entries).chain(account.shortcut_targets.iter().filter(|target| account.listings.iter().any(|listing| listing.folder_id == target.id))).filter(|entry| entry.is_folder()).map(|entry| entry.id.as_str()))
                     .find(|id| *id != SHARED_DRIVES_ROOT && !visited.contains(*id) && remote_entry_id(account, id).is_some()
                         && !shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available)
-                        && account.listings.iter().find(|listing| listing.folder_id == *id).is_none_or(|listing| (listing.namespace_verified || listing.state == Discovery::NotStarted || shared_drives::containing_drive(account, id).is_some()) && listing.next_page.is_none()))
+                        // Do not consume a page the browser/IPC consumer owns.
+                        // Explicit Sync now can finish an interrupted inventory.
+                        && (!BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false)
+                            || account.listings.iter().find(|listing| listing.folder_id == *id).is_none_or(|listing| listing.next_page.is_none())))
                     .map(str::to_owned)
             };
-            let Some(folder) = next else { return; };
+            let Some(folder) = next else {
+                let state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account unavailable")?;
+                anyhow::ensure!(!account.work_offline, "Work offline is enabled; no complete online check was performed");
+                anyhow::ensure!(!account.needs_reconnect, "Reconnect this account in the browser");
+                if let Some(error) = &account.shared_drive_error { bail!("Shared Drive check failed: {error}"); }
+                if let Some(drive) = account.shared_drives.iter().find(|drive| !drive.available || drive.error.is_some()) {
+                    bail!("Shared Drive {} unavailable or held: {}", drive.name, drive.error.as_deref().unwrap_or("Restore membership/access, then retry"));
+                }
+                if let Some(listing) = account.listings.iter().find(|listing| listing.state != Discovery::Complete || listing.incomplete) {
+                    bail!("Folder {} check incomplete: {:?}", listing.folder_id, listing.state);
+                }
+                return Ok(());
+            };
             visited.insert(folder.clone());
-            if self.command(Command::Browse { account_id: account_id.into(), folder_id: folder.clone(), more: false }).await.is_err() { return; }
+            let more = {
+                let state = self.0.state.lock().await;
+                state.snapshot.accounts.iter().find(|account| account.identity.id == account_id)
+                    .and_then(|account| account.listings.iter().find(|listing| listing.folder_id == folder))
+                    .is_some_and(|listing| listing.next_page.is_some() || listing.replay_pending)
+            };
+            self.command(Command::Browse { account_id: account_id.into(), folder_id: folder.clone(), more }).await?;
             loop {
-                if self.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
-                let snapshot = self.command(Command::Snapshot).await;
-                let Ok(snapshot) = snapshot else { return; };
-                let Some(account) = snapshot.accounts.iter().find(|account| account.identity.id == account_id) else { return; };
-                if account.work_offline || account.needs_reconnect { return; }
-                let Some(listing) = account.listings.iter().find(|listing| listing.folder_id == folder) else { return; };
+                anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown interrupted check");
+                let state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account unavailable")?;
+                anyhow::ensure!(!account.work_offline, "Work offline is enabled; check interrupted");
+                anyhow::ensure!(!account.needs_reconnect, "Reconnect this account in the browser");
+                let listing = account.listings.iter().find(|listing| listing.folder_id == folder).context("Folder unavailable")?;
                 if listing.state == Discovery::Loading {
+                    drop(state);
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 } else if listing.next_page.is_some() || listing.replay_pending {
+                    if BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false) { break; }
                     if matches!(listing.state, Discovery::Failed(_)) { break; }
+                    drop(state);
                     if self.command(Command::Browse { account_id: account_id.into(), folder_id: folder.clone(), more: true }).await.is_err() { break; }
                 } else { break; }
             }

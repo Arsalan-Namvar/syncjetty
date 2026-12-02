@@ -23,7 +23,7 @@ impl Engine {
         let result = async {
             anyhow::ensure!(!self.0.mounts.lock().unwrap().contains_key(id), "Already mounted");
             let account = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).cloned().context("Unknown account")?;
-            let _ = self.write_permission(id, &account.identity.root_id, true).await;
+            let _ = BACKGROUND_WORK.scope(true, self.write_permission(id, &account.identity.root_id, true)).await;
             let path = empty_mount(&account.mount_path)?;
             let metadata = fs::metadata(&path)?;
             anyhow::ensure!(account.mount_identity == Some((metadata.dev(), metadata.ino())), "Approved mount directory was replaced or predates streaming activation; select/reapprove its location before mounting");

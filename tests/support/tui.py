@@ -145,7 +145,7 @@ try:
         mounted_file = root / "名前-é-drive" / "Documents" / "nested.txt"
         # Edit a mounted account without reactivation or changing its mount.
         resize(10, 80)
-        key(b"b\x150\r")
+        key(b"B\x150\r")
         expect("Cache budget must be positive whole GiB")
         key(b"\x158589934592\r")
         expect("Cache budget must be positive whole GiB")
@@ -157,7 +157,7 @@ try:
         resize(48, 160)
         expect("Mounted - U safely unmounts")
         key(b"o")
-        expect("Work offline")
+        expect("Work offline - o reconnects network")
         assert mounted_file.read_bytes() == b"streamed bytes\0not metadata\n"
         with mounted_file.open("rb", buffering=0) as held:
             key(b"E")
@@ -178,7 +178,7 @@ try:
         expect("Online - o works offline")
         assert mounted_file.read_bytes() == b"streamed bytes\0not metadata\n"
         key(b"o")
-        expect("Work offline")
+        expect("Work offline - o reconnects network")
         uncached = root / "名前-é-drive" / "second-page.txt"
         started = time.monotonic()
         try:
@@ -198,7 +198,7 @@ try:
         assert mounted_file.read_bytes() == b"durable TUI save\0exact bytes\n"
         key(b"\x1b")
         resize(10, 100)
-        expect("Work offline")
+        expect("Work offline - o reconnects network")
         expect("Pending upload")
         resize(48, 160)
         key(b"o")
@@ -267,20 +267,22 @@ try:
     key(b"U")
     expect("Unmounted - M mounts")
     key(b"o")
-    expect("Work offline")
+    expect("Work offline - o reconnects network")
     close()
     master, process = launch()
     buffer = b""
     expect("alice@example.test")
     expect("second-page.txt")
-    expect("Work offline")
-    key(b"b")
+    expect("Work offline - o reconnects network")
+    key(b"B")
     expect("Budget: 3221225472 bytes" if exercise_fuse else "Budget: 2147483648 bytes")
     key(b"\x1b")  # Cancel editing without changing persisted budget.
     expect("CACHE SETTINGS | b edit GiB | E clean | Esc back")
     key(b"\x1b")  # Return to the browser.
-    expect("Work offline")
+    expect("Account 1/1:")  # Cache settings also show mode; wait for actual browser exit.
+    expect("Work offline - o reconnects network")
     key(b"o")
+    expect("Status: Working online.")
     expect("Online - o works offline")
     (root / "discovery-denied").touch()
     key(b"f")

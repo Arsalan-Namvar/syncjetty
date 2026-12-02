@@ -40,6 +40,7 @@ impl Drive for Workspace {
     async fn refresh(&self, c: &Credentials) -> Result<Credentials, ProviderError> { self.cloud.refresh(c).await }
     async fn verify_scope(&self, c: &Credentials, folder: &str) -> Result<(), ProviderError> { self.cloud.verify_scope(c, folder).await }
     async fn list(&self, c: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list(c, folder, page).await }
+    async fn list_shared(&self, c: &Credentials, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list_shared(c, page).await }
     // Deliberately no Shared Drive events in the user log.
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("user".into()) }
     async fn changes(&self, _: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
@@ -117,11 +118,22 @@ async fn independent_inventories_and_cursors_retain_membership_losses_and_restar
     let changed = browse(&engine, "team-folder", false).await;
     assert_eq!(listing(&changed, "team-folder").entries[0].size, Some(REMOTE.len().to_string()));
     let cursor = listing(&changed, "team-folder").change_cursor.clone();
+    engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let checked = wait_for(&engine, |snapshot| !snapshot.accounts[0].checking).await;
+    let last_success = checked.accounts[0].last_successful_check;
+    assert!(last_success.is_some(), "{:?}", checked.accounts[0].check_error);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     cloud.members.lock().unwrap().retain(|id| id != "team");
     let lost = browse(&engine, SHARED_DRIVES_ROOT, false).await;
     assert!(!lost.accounts[0].shared_drives.iter().find(|drive| drive.id == "team").unwrap().available);
     assert_eq!(ids(&lost, "team-folder"), ["team-file"]);
     assert!(lost.accounts[0].pending_deletions.is_empty());
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let held = wait_for(&engine, |snapshot| !snapshot.accounts[0].checking).await;
+    assert_eq!(held.accounts[0].last_successful_check, last_success);
+    assert!(held.accounts[0].check_error.as_ref().is_some_and(|error| error.contains("Shared Drive")));
+    assert_eq!(ids(&held, "team-folder"), ["team-file"]);
     cloud.unavailable.store(true, Ordering::SeqCst);
     let failed = browse(&engine, SHARED_DRIVES_ROOT, false).await;
     assert!(failed.accounts[0].shared_drive_error.is_some());

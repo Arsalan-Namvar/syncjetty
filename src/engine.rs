@@ -36,6 +36,7 @@ impl EngineRef {
 
 tokio::task_local! {
     static PROVIDER_POLICY: (Engine, Arc<str>, bool);
+    static BACKGROUND_WORK: bool;
 }
 
 /// Google operations can contain several HTTP requests. Recheck the account at
@@ -61,6 +62,7 @@ struct AccountLocks {
     sync: Mutex<()>,
     cycle: Mutex<Option<tokio::time::Instant>>,
     pins: Mutex<()>,
+    explicit_check: std::sync::atomic::AtomicBool,
 }
 
 struct Shared {
@@ -141,6 +143,7 @@ impl Engine {
         let state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
         if account.work_offline { return Err(ProviderError::Unavailable); }
+        if account.paused && BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false) { return Err(ProviderError::Cancelled); }
         if account.needs_reconnect { return Err(ProviderError::Unauthorized); }
         Ok(())
     }
@@ -170,6 +173,10 @@ impl Engine {
         snapshot.authorizing = false;
         for account in &mut snapshot.accounts {
             account.mount = MountState::Unmounted;
+            if account.checking {
+                account.checking = false;
+                account.check_error = Some("Check interrupted; use Sync now to retry. Pending work retained.".into());
+            }
             for upload in &mut account.uploads {
                 if matches!(upload.state, UploadState::Uploading) { upload.state = UploadState::Pending; }
             }
@@ -293,9 +300,22 @@ impl Engine {
                 drop(state); self.deletion_conflict_owned(account_id, entry_id, Some((review, choice))).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
+            Command::SetPaused { account_id, paused } => {
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
+                account.paused = paused;
+                if !paused && !account.work_offline && !account.needs_reconnect && account.activated { account.checking = true; }
+                state.snapshot.notice = Some(if paused {
+                    "Background activity paused. Explicit opens and Sync now checks remain available unless Work offline is enabled; requests already started may finish.".into()
+                } else {
+                    "Background activity resumed. Work offline, if enabled, still prohibits all network access.".into()
+                });
+                state.persist()?;
+                if !paused { self.enqueue_sync(account_id); }
+            },
             Command::SetOffline { account_id, offline } => {
                 let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
                 account.work_offline = offline;
+                if !offline && !account.paused && !account.needs_reconnect && account.activated { account.checking = true; }
                 state.snapshot.notice = Some(if offline {
                     "Working offline. Cached contents and local saves remain available; requests already started may finish.".into()
                 } else {
@@ -318,10 +338,21 @@ impl Engine {
             },
             Command::SyncNow { account_id } => {
                 anyhow::ensure!(state.snapshot.accounts.iter().any(|account| account.identity.id == account_id && account.activated), "Unknown activated account");
-                let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).unwrap();
-                if account.work_offline { return Err(std::io::Error::from_raw_os_error(libc::ENETDOWN).into()); }
-                anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before retrying");
-                self.enqueue_sync(account_id);
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).unwrap();
+                let blocked = if account.work_offline {
+                    Some("Work offline is enabled. Turn it off before Sync now; no network check was performed.")
+                } else if account.needs_reconnect {
+                    Some("Reconnect this account in the browser before retrying Sync now.")
+                } else { None };
+                if let Some(reason) = blocked {
+                    account.check_error = Some(reason.into());
+                    state.persist()?;
+                    bail!(reason);
+                }
+                account.checking = true;
+                account.check_error = None;
+                state.persist()?;
+                self.enqueue_check(account_id);
             },
             Command::Mount { account_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -438,7 +469,8 @@ impl Engine {
                 listing.state = Discovery::Loading;
                 state.persist()?;
                 let engine = self.clone();
-                tokio::spawn(async move { engine.browse(account_id, folder_id, page).await; });
+                let background = BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false);
+                tokio::spawn(BACKGROUND_WORK.scope(background, async move { engine.browse(account_id, folder_id, page).await; }));
             },
         }
         Ok(state.snapshot.clone())
@@ -609,9 +641,11 @@ impl Engine {
             if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == identity.id) {
                 account.identity = identity;
                 account.needs_reconnect = false;
+                if account.activated && !account.paused && !account.work_offline { account.checking = true; }
+                if account.activated { self.enqueue_sync(account.identity.id.clone()); }
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, paused: false, checking: false, last_successful_check: None, check_error: None, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
             }
             Ok(())
         })();
@@ -981,6 +1015,7 @@ mod request_policy_tests {
             state.snapshot.accounts.push(Account {
                 identity: Identity { id: "account".into(), root_id: "parent".into(), email: "controlled@example.test".into(), name: "Controlled".into() },
                 mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false,
+                paused: false, checking: false, last_successful_check: None, check_error: None,
                 listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
                 remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
                 namespace_changes: vec![],

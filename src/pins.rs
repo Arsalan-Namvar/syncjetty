@@ -349,6 +349,7 @@ impl Engine {
             && state.snapshot.accounts.iter().any(|account| {
                 account.identity.id == account_id
                     && !account.work_offline
+                    && !account.paused
                     && !account.needs_reconnect
                     && account.pins.iter().any(|pin| pin.entry_id == root)
             })
@@ -358,7 +359,7 @@ impl Engine {
         &'a self,
         account_id: &'a str,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
+        Box::pin(BACKGROUND_WORK.scope(true, async move {
             let locks = self.account_locks(account_id);
             let Ok(_pins) = locks.pins.try_lock() else {
                 return;
@@ -490,6 +491,6 @@ impl Engine {
                     self.enqueue_cache_trim(account_id.to_owned());
                 }
             }
-        })
+        }))
     }
 }

@@ -180,6 +180,16 @@ impl View {
             }
             return true;
         }
+        // Account controls are available in the overview and pending work, but
+        // never steal keystrokes from editors or conflict confirmations.
+        if !self.conflicts_panel && self.resolution.is_none()
+            && !self.review.as_ref().is_some_and(|review| review.editing.is_some())
+            && key.code == KeyCode::Char('b') && self.review.is_none() {
+            if let Some(account) = self.account().filter(|account| account.activated) {
+                self.send(sender, Command::SetPaused { account_id: account.identity.id.clone(), paused: !account.paused });
+            }
+            return true;
+        }
         if self.pending_panel {
             match key.code {
                 KeyCode::Char('q') => return false,
@@ -346,7 +356,7 @@ impl View {
             return true;
         }
         if self.accounts_panel && !matches!(key.code,
-            KeyCode::Char('A' | 'b' | 'E' | 'c' | 'q' | 's' | 'o' | 'r' | 'M' | 'U' | 'P' | 'C' | '1'..='4')
+            KeyCode::Char('A' | 'b' | 'B' | 'E' | 'c' | 'q' | 's' | 'o' | 'r' | 'M' | 'U' | 'P' | 'C' | '1'..='4')
             | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Esc
             | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
             return true;
@@ -421,9 +431,11 @@ impl View {
                 }
                 if let Some(review) = self.review.as_mut().filter(|review| !review.submitting) { review.editing = Some(Field::Mount); }
             }
-            KeyCode::Char('b') => {
+            KeyCode::Char('b') if self.review.is_some() => {
                 if let Some(review) = self.review.as_mut().filter(|review| !review.submitting) { review.editing = Some(Field::Cache); }
-                else if self.review.is_none() {
+            }
+            KeyCode::Char('B') => {
+                if self.review.is_none() {
                     if let Some(account) = self.account().filter(|account| account.activated) {
                         self.cache_settings = Some((account.identity.id.clone(), Some((account.cache_bytes / (1024 * 1024 * 1024)).to_string())));
                     }
@@ -576,6 +588,16 @@ fn connection_status(account: &Account) -> &'static str {
     else { "Online - o works offline" }
 }
 
+fn account_control_lines(lines: &mut Vec<String>, account: &Account, width: usize) {
+    wrap(lines, connection_status(account), width);
+    wrap(lines, if account.paused { "Paused - b Resume; automatic checks, uploads and pins suspended" }
+        else { "Background active - b Pause" }, width);
+    wrap(lines, &format!("{} | Last successful check (Unix seconds): {}", if account.checking { "Checking metadata" } else { "Not checking" }, checked(account.last_successful_check)), width);
+    if let Some(error) = &account.check_error {
+        wrap(lines, &format!("Check failed: {error} | o online if offline; r reconnect if authorization required; s retry"), width);
+    }
+}
+
 fn mount_status(account: &Account) -> String {
     match &account.mount {
         MountState::Unmounted => "Unmounted - M mounts streamed drive".into(),
@@ -689,16 +711,13 @@ fn pin_summary(account: &Account) -> String {
     format!("Pinned items: {} | queued: {queued} | downloading: {downloading} | available offline: {available} | errors: {errors}", account.pins.len())
 }
 
-fn account_checked(account: &Account) -> Option<u64> {
-    account.listings.iter().filter_map(|listing| listing.last_success).chain(account.shared_drive_check).max()
-}
 
 fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     let mut lines = Vec::new();
     wrap(&mut lines, "ACCOUNTS OVERVIEW | 1-4 select | Tab/Shift-Tab account | A/Enter close | PgUp/PgDn/Home/End scroll | q quit", width);
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Daemon notice: {notice}"), width); }
-    wrap(&mut lines, "Controls target selected account: s sync/retry | o offline/online | r browser reconnect | M mount | U safe unmount | b cache budget | E clean cache | c add account", width);
+    wrap(&mut lines, "Controls target selected account: b Pause/Resume | s Sync now (metadata even paused) | o Work offline/online | r browser reconnect | M mount | U safe unmount | B cache budget | E clean cache | c add account", width);
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Selected account {}/{}: {} | stable ID: {}", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.id), width);
     }
@@ -708,11 +727,10 @@ fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     for (index, account) in view.snapshot.accounts.iter().enumerate() {
         let mut block = Vec::new();
         wrap(&mut block, &format!("{} {}. {} ({}) | ID: {}", if index == view.account { ">" } else { " " }, index + 1, account.identity.email, account.identity.name, account.identity.id), width);
-        wrap(&mut block, connection_status(account), width);
+        account_control_lines(&mut block, account, width);
         wrap(&mut block, &format!("Mount: {} | {}", if account.activated { mount_status(account) } else { "Pending activation review - Enter opens review".into() }, account.mount_path.display()), width);
         wrap(&mut block, &account_progress(account), width);
         wrap(&mut block, &pin_summary(account), width);
-        wrap(&mut block, &format!("Last successful check (Unix seconds): {}", checked(account_checked(account))), width);
         if let Some(status) = sync_status(account) { wrap(&mut block, &status, width); }
         if let Some(error) = &account.shared_drive_error { wrap(&mut block, &format!("Shared Drives: {error}"), width); }
         for (identity, reason) in &account.discovery_holds { wrap(&mut block, &format!("Discovery paused | ID: {identity} | {reason}"), width); }
@@ -769,8 +787,6 @@ fn pending_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
         count = pending_detail_count(account);
         let index = view.pending_selected.min(count.saturating_sub(1));
         wrap(&mut details, &format!("Account: {} ({}) | stable account ID: {}", account.identity.email, account.identity.name, account.identity.id), width);
-        wrap(&mut details, connection_status(account), width);
-        if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut details, &format!("Status: {message}"), width); }
         let mut uploads = account.uploads.iter().filter(|upload| pending_upload(upload));
         let upload_count = uploads.clone().count();
         let entry_id = if let Some(upload) = uploads.nth(index) {
@@ -820,10 +836,12 @@ fn pending_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
         if let Some(conflict) = entry_id.and_then(|id| account.conflicts.iter().find(|conflict| conflict.entry_id == id)) {
             wrap(&mut details, &format!("Conflict: {} | C opens conflict review; retry does not choose a version.", conflict.reason), width);
         }
+        account_control_lines(&mut details, account, width);
+        if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut details, &format!("Status: {message}"), width); }
         if index < pending_count(account) {
             wrap(&mut details, "Remote completion is NOT confirmed. Accepted local bytes and requested intent remain pending until Drive confirms success.", width);
             wrap(&mut details, "Recovery: ask the owner to restore the requested item/parent permissions, then s revalidates current access and remote state before retrying this account's pending work. Changed remote content goes to C conflicts, not an overwrite.", width);
-            wrap(&mut details, "r reconnect is only for expired/revoked account authorization, not item permissions. C reviews conflicts. o toggles offline/online; paused/offline accounts must be resumed/online before synchronization.", width);
+            wrap(&mut details, "r reconnect is only for account authorization, not item permissions. b resumes background uploads/pins; o goes online independently. s checks metadata even paused, but never uploads while paused or accesses Drive offline.", width);
         }
     } else { wrap(&mut details, "No connected accounts.", width); }
     let available = height.saturating_sub(2).max(1);
@@ -831,7 +849,7 @@ fn pending_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     view.pending_scroll = offset;
     let mut lines = vec![format!("PENDING WORK / OFFLINE PINS {}/{} | Up/Down select | Tab account | P/Esc close", if count == 0 { 0 } else { view.pending_selected.min(count - 1) + 1 }, count)];
     lines.extend(details.iter().skip(offset).take(available).cloned());
-    lines.push(format!("PgUp/PgDn/Home/End details {}/{} | s retry | r auth | C conflicts | q close", offset + 1, details.len()));
+    lines.push(format!("PgUp/PgDn/Home/End details {}/{} | b Pause/Resume | o offline | s Sync now | r auth | C conflicts | q close", offset + 1, details.len()));
     lines
 }
 
@@ -900,6 +918,7 @@ fn deletion_conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<
     } else { account.conflicts.get(view.conflict_selected) };
     wrap(&mut lines, "DELETION VERSUS EDIT | Up/Down select | f review | C/Esc close | q close TUI", width);
     wrap(&mut lines, &format!("Account: {} ({}) | stable ID: {}", account.identity.email, account.identity.name, account.identity.id), width);
+    account_control_lines(&mut lines, account, width);
     wrap(&mut lines, &format!("Local mount: {}", account.mount_path.display()), width);
     if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut lines, message, width); }
     let entry_id = confirming.map(|confirmation| confirmation.entry_id.as_str()).or_else(|| conflict.map(|conflict| conflict.entry_id.as_str())).unwrap_or("unknown");
@@ -974,6 +993,7 @@ fn conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     let Some(account) = view.account() else { return lines; };
     let confirming = view.conflict_confirmation.as_ref();
     wrap(&mut lines, &format!("Account: {} | stable ID: {}", account.identity.email, account.identity.id), width);
+    account_control_lines(&mut lines, account, width);
     if let Some(message) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { wrap(&mut lines, message, width); }
     let index = view.conflict_selected.min(account.conflicts.len().saturating_sub(1));
     let Some(conflict) = account.conflicts.get(index) else {
@@ -1045,8 +1065,8 @@ fn draw(view: &mut View) -> Result<()> {
     let height = usize::from(height);
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
-        "c connect | Esc cancel | r reconnect | o offline/online | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
-        "g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s sync/retry | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | b cache budget | E clean cache"] {
+        "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
+        "g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache"] {
         // Keep each key and its action together across terminal widths.
         // Character wrapping can otherwise split labels such as C conflicts.
         let mut row = String::new();
@@ -1071,10 +1091,13 @@ fn draw(view: &mut View) -> Result<()> {
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name), width);
         wrap(&mut lines, &format!("Stable account ID: {}", account.identity.id), width);
-        wrap(&mut lines, connection_status(account), width);
+        for (identity, reason) in &account.discovery_holds {
+            wrap(&mut lines, &format!("Discovery paused | ID: {identity} | {reason}"), width);
+        }
+        if let Some(error) = &account.shared_drive_error { wrap(&mut lines, &format!("Membership error: {error}"), width); }
+        account_control_lines(&mut lines, account, width);
         wrap(&mut lines, &account_progress(account), width);
         wrap(&mut lines, &pin_summary(account), width);
-        wrap(&mut lines, &format!("Account last successful check (Unix seconds): {}", checked(account_checked(account))), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
             wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders and Workspace Shared Drives streamed filesystem. My Drive paths are preserved. Reads download on demand; ordinary-file saves require actual capabilities, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for explicit review. Permissions use inspected capabilities, not guessed membership roles.", width);
@@ -1095,12 +1118,9 @@ fn draw(view: &mut View) -> Result<()> {
         } else if let Some((folder, name)) = view.folder() {
             let mount = mount_status(account);
             wrap(&mut lines, &format!("Mount: {mount} | {}", account.mount_path.display()), width);
-            wrap(&mut lines, &format!("Cache budget: {} bytes | evictable: {} bytes | protected: {} bytes | b settings | E clean cache", account.cache_bytes, account.cache_usage.evictable_bytes, account.cache_usage.protected_bytes), width);
+            wrap(&mut lines, &format!("Cache budget: {} bytes | evictable: {} bytes | protected: {} bytes | B settings | E clean cache", account.cache_bytes, account.cache_usage.evictable_bytes, account.cache_usage.protected_bytes), width);
             let sync = sync_status(account);
             if let Some(status) = &sync { wrap(&mut lines, status, width); }
-            for (identity, reason) in &account.discovery_holds {
-                wrap(&mut lines, &format!("Discovery paused | ID: {identity} | {reason}"), width);
-            }
             let hierarchy = view.folders.get(&account.identity.id)
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
@@ -1117,6 +1137,7 @@ fn draw(view: &mut View) -> Result<()> {
                     wrap(&mut lines, "Not discovered yet; f starts discovery.", width);
                     if !shared.is_empty() && lines.len() > height {
                         lines = vec!["g Shared Drives | Backspace parent | f refresh".into()];
+                        account_control_lines(&mut lines, account, width);
                         lines.extend(shared);
                         lines.push("Not discovered yet; f starts discovery.".into());
                     }
@@ -1161,27 +1182,28 @@ fn draw(view: &mut View) -> Result<()> {
                     let reserved = listing.entries.len().clamp(1, 3).min(height.saturating_sub(4).max(1));
                     let header_budget = height.saturating_sub(reserved);
                     if lines.len() > header_budget {
-                        lines = vec![
-                            format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name),
-                            "p pin/unpin/retry | u unpin | b cache | E clean | P pending | C conflicts | r reconnect | o offline | Tab account | q close".into(),
-                            connection_status(account).into(),
-                            format!("Mount: {mount} | g Shared Drives | Enter open | s sync | M mount | U unmount"),
-                        ];
+                        lines = vec![format!("Account {}/{}: {} ({})", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.name)];
+                        // Selected-item permissions and actionable failures take
+                        // precedence over optional account context on small screens.
                         if let Some(entry) = selected_entry.filter(|entry| entry.access.is_some()) {
                             lines.push(entry_permissions(entry).into());
                             lines.push(entry_owners(entry));
                         }
-                        // Optional context is clipped to one row each, rather
-                        // than allowing unbounded breadcrumbs to bury entries.
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
                         let discovery = account.discovery_holds.iter().next().map(|(identity, reason)| format!("Discovery paused | ID: {identity} | {reason}"));
-                        if !shared.is_empty() {
-                            lines.truncate(1);
-                            lines.push("g Shared Drives | Enter open | Backspace parent | f refresh".into());
-                        }
+                        if let Some(hold) = &discovery { lines.push(hold.clone()); }
+                        if let Some(error) = &account.shared_drive_error { lines.push(format!("Membership error: {error}")); }
+                        for context in &shared { lines.push(context.clone()); }
+                        if let Some(error) = &view.error { lines.push(format!("Error: {error}")); }
+                        lines.push("p pin/unpin/retry | u unpin | b Pause/Resume | o offline | s Sync now".into());
+                        lines.push(connection_status(account).into());
+                        lines.push(format!("{} | {}", if account.paused { "Paused - b Resume" } else { "Background active - b Pause" },
+                            if account.checking { "Checking metadata" } else { "Not checking" }));
+                        lines.push(format!("Last successful check (Unix seconds): {}", checked(account.last_successful_check)));
+                        if let Some(error) = &account.check_error { lines.push(format!("Check failed: {error} | s retry; o online; r reconnect")); }
                         let listing_check = (!shared.is_empty()).then_some(listing_check);
-                        for context in shared.into_iter().chain(selected_capabilities).chain(listing_check)
-                            .chain(discovery).chain(sync).chain(selected_status).chain(notice)
+                        for context in selected_capabilities.into_iter().chain(listing_check)
+                            .chain(sync).chain(selected_status).chain(notice)
                             .chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,
                                 "Permissions: inspected capabilities, not guessed roles".into(),
                                 format!("{} entries | next page: {}", listing.entries.len(), if listing.replay_pending { "changes replay pending (n resumes)" } else if listing.next_page.is_some() { "available (n)" } else { "none" })]) {
@@ -1191,14 +1213,19 @@ fn draw(view: &mut View) -> Result<()> {
                         lines.truncate(header_budget);
                         if view.resolution_panel || view.resolution.is_some() {
                             lines = vec!["NAME RESOLUTION PANEL | N close | R rename | D inspection".into()];
+                            // The mutation editor and its value must remain visible
+                            // before optional account state and wrapped diagnostics.
+                            if let Some((_, _, inspect, text)) = &view.resolution {
+                                wrap(&mut lines, if *inspect { "Inspection destination:" } else { "Rename on Google Drive:" }, width);
+                                wrap(&mut lines, text, width);
+                                wrap(&mut lines, "Enter confirms | Esc cancels", width);
+                            }
                             if let Some(entry) = selected_entry {
                                 lines.push(format!("ID: {} | name: {}", entry.id, entry.name));
                                 lines.push(entry_hold(account, folder, listing, entry).unwrap_or_else(|| "No name hold".into()));
                             }
-                            if let Some((_, _, inspect, text)) = &view.resolution {
-                                lines.push(format!("{}: {} | Enter confirms | Esc cancels", if *inspect { "Inspection destination" } else { "Rename on Google Drive" }, text));
-                            }
                             if let Some(notice) = view.error.as_ref().or(view.snapshot.notice.as_ref()) { lines.push(notice.clone()); }
+                            account_control_lines(&mut lines, account, width);
                             lines.truncate(header_budget);
                         }
                     }
@@ -1240,6 +1267,7 @@ fn draw(view: &mut View) -> Result<()> {
                 wrap(&mut lines, "Ctrl-U clear | Enter save | Esc cancel", width);
             }
             if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
+            account_control_lines(&mut lines, account, width);
             wrap(&mut lines, &format!("Account: {} | ID: {}", account.identity.email, account.identity.id), width);
             wrap(&mut lines, "Clean removes only eligible clean, unpinned local copies; protected work and Drive contents stay intact. Open files may delay reclamation.", width);
         }
@@ -1318,7 +1346,7 @@ pub async fn run(client: Client) -> Result<()> {
                 }
             }
             view.review();
-            if let Some(account) = view.account().filter(|account| account.activated && !account.work_offline && !account.needs_reconnect) {
+            if let Some(account) = view.account().filter(|account| account.activated && !account.paused && !account.work_offline && !account.needs_reconnect) {
                 let folder = view.folder().unwrap().0.to_owned();
                 if !view.requested.contains(&(account.identity.id.clone(), folder.clone()))
                     && !account.listings.iter().any(|listing| listing.folder_id == folder && !matches!(listing.state, Discovery::NotStarted)) {

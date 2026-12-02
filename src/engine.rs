@@ -86,6 +86,13 @@ struct Shared {
 struct MountedSession {
     session: fuser::BackgroundSession,
     namespace: Arc<StdMutex<crate::filesystem::Namespace>>,
+    root_identity: (u64, u64),
+    storage_opens: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct StorageOpenGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for StorageOpenGuard {
+    fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
 }
 
 struct State {
@@ -371,6 +378,23 @@ impl Engine {
                 anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id), "Unknown account");
                 let engine = self.clone();
                 tokio::spawn(async move { engine.unmount_account(&account_id).await; });
+            },
+            Command::OpenStorage { account_id } => {
+                anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
+                let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
+                anyhow::ensure!(account.activated, "Review and activate this account before opening storage");
+                anyhow::ensure!(matches!(account.mount, MountState::Mounted), "Mount this account before opening storage; retry its mount if it failed");
+                state.snapshot.notice = Some(format!("Open storage pending for account {account_id}"));
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    let result = engine.open_storage_default(&account_id).await;
+                    let mut state = engine.0.state.lock().await;
+                    state.snapshot.notice = Some(match result {
+                        Ok(()) => format!("Open storage requested for account {account_id}"),
+                        Err(error) => format!("Open storage failed for account {account_id}: {error:#}"),
+                    });
+                    let _ = state.persist();
+                });
             },
             Command::Open { account_id, entry_id } | Command::Reveal { account_id, entry_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");

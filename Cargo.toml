@@ -12,6 +12,7 @@ base64 = "0.22"
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 fs2 = "0.4"
 fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
+gtk = { package = "gtk4", version = "0.10", features = ["v4_8"] }
 libc = "0.2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

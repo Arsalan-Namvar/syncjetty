@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Syncjetty Settings
+Comment=Connect Google accounts and manage streamed drives
+Exec=syncjetty settings
+Icon=folder-remote
+Terminal=false
+Categories=Settings;Network;FileTransfer;
+Keywords=Google;Drive;Cloud;Sync;
+StartupNotify=true

@@ -112,6 +112,45 @@ reconciliation events and underlying HTTP traffic are recorded, while its raw
 logical provisioning operation/download-byte totals omit verification downloads.
 Do not silently relabel those raw totals as final-source accounting.
 
+### Discovery-first sequencing correction
+
+The original full run `h` completed provisioning in **3,569.34 s**, metadata
+activation in **129.998 s**, and an idle check in **56.678 s**. It then spent
+roughly 100 minutes reading only 818 of 10,003 files before reaching either
+discovery target. Its default bulk-read prerequisite was the benchmark-sequencing
+defect: metadata inventory, not completion of all downloads, is needed for the
+one-file targets. User-requested interruption retained the complete fixture and
+evidence; its summary records exit 124. Normal unmount initially failed because
+the terminated FUSE process left eight requests waiting; aborting only that dead
+owned connection allowed normal unmount. No remote cleanup was performed.
+
+Default execution now primes one file, measures discovery, verifies resulting
+contents, and only then performs an explicitly requested `--bulk-downloads`
+phase. `--resume-fixture` reuses journaled identities in a fresh Engine/database
+and mount, without reprovisioning or modifying source evidence.
+
+Post-edit checks:
+
+- `cargo test --locked --test performance -- --skip discovery_workload`:
+  **3 passed**, including incomplete/foreign/ambiguous retained-fixture rejection.
+- `python3 scripts/test_discovery_benchmark.py`: **13 passed**, including private
+  source, locking, mount/runtime refusal, cleanup refusal and environment paths.
+- `cargo test --locked --test discovery_performance --test discovery`:
+  **15 passed**.
+- Controlled real-FUSE micro `j`: complete, exit **0**, one initial 1,024-byte
+  download, local discovery **20.096138 ms**, remote discovery **1,363.908458 ms**,
+  no bulk phase. These are controlled, not Google measurements.
+- Controlled real-FUSE micro `l` with `--bulk-downloads`: complete, bulk phase
+  after remote discovery, exactly **76,800 additional download bytes**. Exit
+  **4** correctly rejects target samples because of overlapping CPU busy/pressure
+  intervals; no passing timing claim is made for that run.
+
+Both micro logs and summaries are retained at
+`/tmp/sj-perf-sequenced-micro-20261203-j` and
+`/tmp/sj-perf-sequenced-bulk-20261203-l`. The separately retained full resume
+`/tmp/sj-perf-resumed-full-20261203-k` uses source `h`, no bulk flag, no cleanup,
+and a 900-second deadline; its final outcome must be reported from its summary.
+
 
 ## Exact workload
 
@@ -126,13 +165,12 @@ ten child folders `small-00` through `small-09`, and three direct root files:
   explicit mounted read checks all bytes and exact EOF, not only file sizes.
 - Exactly **10,003 ordinary files, 11 folders including the root**, depth two
   below the root (file paths). The root has thirteen fixture children.
-- Initial ordinary content: **68,960,256 bytes**. Initial upload plus explicit
-  download: **137,920,512 bytes**, excluding HTTP metadata, protocol overhead,
-  retries and later edits. Two 1,024-byte uploads (local then independent remote
-  edit) and the final 1,024-byte read add 3,072 completed content bytes, for
-  **137,923,584 bytes** if each happens exactly once. Counters report reality,
-  including additional provider operations; there is no absolute transfer-speed
-  guarantee. Cleanup adds metadata requests, not content transfer.
+- Initial ordinary content: **68,960,256 bytes**. Default discovery verification
+  downloads only the edited 1,024-byte file, then performs two 1,024-byte updates
+  and a final 1,024-byte mounted read. Bulk downloads are separately opt-in with
+  `--bulk-downloads` and run after discovery timing; they are not prerequisites
+  for the two discovery targets. Counters report actual transfers, including
+  reconciliation downloads. No absolute initial-transfer guarantee is invented.
 
 Micro mode follows the same Engine/FUSE/provider paths with twenty 1,024-byte
 files across two folders and large files of 8,192, 16,384 and 32,768 bytes:
@@ -156,9 +194,9 @@ transport. No alternate HTTP implementation or simulated live timings are used.
    No content read occurs during activation.
 3. **Idle check** measures explicit metadata checking separately, including its
    actual provider calls and global changes-log traffic.
-4. **Explicit downloads** read/validate every fixture file through real FUSE,
-   separate from metadata discovery. This intentionally exercises real cache and
-   transfer paths, not a bulk file-copy stand-in.
+4. **Explicit downloads** primes and verifies the single edited fixture file
+   through real FUSE. The complete metadata inventory remains loaded, but no bulk
+   content transfer delays the one-file discovery measurements.
 5. **Local discovery** starts before one mounted truncate/write/fsync and stops
    at public durable pending-upload publication, with upload completion held at
    the adapter. Target: **2,000 ms**. It includes local save latency, not remote
@@ -171,6 +209,9 @@ transport. No alternate HTTP implementation or simulated live timings are used.
    new public content revision through the real background scheduler, without
    requesting Browse/Sync now. Target: **30,000 ms**. It does not open the file or
    wait for transfer. Final mounted read separately verifies `0x52` bytes.
+   Optional **bulk downloads** then verify all remaining ordinary files through
+   FUSE, only when `--bulk-downloads` is explicitly supplied. They have their own
+   timing/counters and cannot delay or contaminate earlier discovery targets.
 9. **Unavailable/offline invalidation and restart** first injects a controlled
    adapter outage without changing system networking, retains known identity and
    requires an explained failed check; Work offline then refuses Sync now without
@@ -342,6 +383,26 @@ python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-live-full-UNIQUE \
 The full example retains all remote files and folders. Add
 `--cleanup-ordinary-files` only with separate explicit permanent-delete permission;
 creating or reading a disposable fixture does not grant cleanup permission.
+
+Resume a completed, authorized fixture without provisioning another remote root:
+
+```sh
+python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-resumed-UNIQUE \
+  --provider real-provider --size full \
+  --resume-fixture /tmp/sj-perf-reconcile-full-20261203-h \
+  --online yes --idle yes --unthrottled yes --load idle \
+  --network 'RECORD actual conditions' --storage 'RECORD actual conditions' \
+  --timeout 900
+```
+
+The source must be stopped, unmounted, owner-private and nonsymlinked. Its
+completed provisioning/metadata phases, identity and ownership journal are
+validated and locked read-only. A new isolated Engine rediscovers the same root
+and verifies the exact journaled inventory and metadata before one-file edits.
+No old database/cache is copied, source evidence is not overwritten, and resume
+rejects cleanup. This path does not authorize adopting arbitrary folders or
+recreating missing fixture entries. Previously completed provisioning/upload
+measurements stay in the source run, rather than being reported as new work.
 
 CLI result `0` means both target samples completed under qualified conditions;
 inspect the recorded timing outcomes. A valid target miss returns `2`, missing

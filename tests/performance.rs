@@ -174,6 +174,74 @@ async fn provisioning_conflict_requires_exact_committed_identity_metadata_and_by
     }
 }
 
+fn retained_fixture(path: &Path, account: &Identity, full: bool) -> (Entry, Vec<Entry>, Vec<Entry>) {
+    let conditions: Value = serde_json::from_slice(&std::fs::read(path.join("conditions.json")).unwrap()).unwrap();
+    assert_eq!(conditions["provider"], "real-provider");
+    assert_eq!(conditions["size"], if full { "full" } else { "micro" });
+    let original: Identity = serde_json::from_slice(&std::fs::read(path.join("identity.json")).unwrap()).unwrap();
+    assert_eq!(original.id, account.id);
+    assert_eq!(original.root_id, account.root_id);
+    let events = std::fs::read_to_string(path.join("events.jsonl")).unwrap();
+    assert!(events.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(|event| event["kind"] == "phase" && event["phase"] == "provisioning" && event["outcome"] == "measured"), "fixture provisioning must have completed");
+    let root: Entry = serde_json::from_slice(&std::fs::read(path.join("root-intent.json")).unwrap()).unwrap();
+    assert!(root.is_folder() && root.parents == [account.root_id.clone()]);
+    let journal = std::fs::read_to_string(path.join("owned-identities.jsonl")).unwrap();
+    let mut names = std::collections::HashMap::<String, Value>::new();
+    let mut ids = HashSet::new();
+    for line in journal.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        let name = record["name"].as_str().unwrap().to_owned();
+        if let Some(previous) = names.get(&name) { assert_eq!(previous, &record, "conflicting fixture intents"); }
+        else { assert!(ids.insert(record["id"].as_str().unwrap().to_owned()), "duplicate identity"); names.insert(name, record); }
+    }
+    let mut take = |name: &str, parent: &str, folder: bool, size: u64| {
+        let record = names.remove(name).expect("missing fixture intent");
+        assert_eq!(record["parent"], json!([parent]));
+        assert_eq!(record["folder"], folder);
+        entry(record["id"].as_str().unwrap().into(), name.into(), parent.into(), folder, size)
+    };
+    assert_eq!(take(&root.name, &account.root_id, true, 0).id, root.id);
+    let folders = if full { 10 } else { 2 };
+    let dirs: Vec<_> = (0..folders).map(|i| take(&format!("small-{i:02}"), &root.id, true, 0)).collect();
+    let mut files: Vec<_> = (0..if full { 10_000 } else { 20 }).map(|i| take(&format!("file-{i:05}.bin"), &dirs[i % folders].id, false, 1024)).collect();
+    for (i, size) in if full { [8*1024*1024,16*1024*1024,32*1024*1024] } else { [8192,16384,32768] }.into_iter().enumerate() {
+        files.push(take(&format!("large-{i}.bin"), &root.id, false, size));
+    }
+    assert!(names.is_empty(), "unexpected fixture identities");
+    (root, dirs, files)
+}
+
+#[test]
+fn retained_fixture_rejects_incomplete_foreign_and_ambiguous_intents() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let account = Identity { id:"alice".into(), name:"Alice".into(), email:"alice@example.test".into(), root_id:"root".into() };
+    std::fs::write(path.join("identity.json"),serde_json::to_vec(&account).unwrap()).unwrap();
+    std::fs::write(path.join("conditions.json"),br#"{"provider":"real-provider","size":"micro"}"#).unwrap();
+    let events = "{\"kind\":\"phase\",\"phase\":\"provisioning\",\"outcome\":\"measured\"}\n";
+    std::fs::write(path.join("events.jsonl"),events).unwrap();
+    let root = entry("fixture".into(),"disposable".into(),"root".into(),true,0);
+    std::fs::write(path.join("root-intent.json"),serde_json::to_vec(&root).unwrap()).unwrap();
+    let dirs: Vec<_> = (0..2).map(|i| entry(format!("dir-{i}"),format!("small-{i:02}"),root.id.clone(),true,0)).collect();
+    let mut entries = vec![root]; entries.extend(dirs.iter().cloned());
+    for i in 0..20 { entries.push(entry(format!("file-{i}"),format!("file-{i:05}.bin"),dirs[i%2].id.clone(),false,1024)); }
+    for i in 0..3 { entries.push(entry(format!("large-{i}"),format!("large-{i}.bin"),"fixture".into(),false,8192 << i)); }
+    let journal: String = entries.iter().map(|e| format!("{}\n",json!({"id":e.id,"parent":e.parents,"folder":e.is_folder(),"name":e.name}))).collect();
+    std::fs::write(path.join("owned-identities.jsonl"),&journal).unwrap();
+    let (_, dirs, files) = retained_fixture(path,&account,false);
+    assert_eq!(dirs.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),["dir-0","dir-1"]);
+    assert_eq!(files.iter().find(|e| e.name == "file-00000.bin").unwrap().id,"file-0");
+    assert_eq!(files.iter().find(|e| e.name == "large-2.bin").unwrap().size.as_deref(),Some("32768"));
+    let foreign = Identity { id:"other".into(),..account.clone() };
+    assert!(std::panic::catch_unwind(|| retained_fixture(path,&foreign,false)).is_err());
+    std::fs::write(path.join("events.jsonl"),"").unwrap();
+    assert!(std::panic::catch_unwind(|| retained_fixture(path,&account,false)).is_err());
+    std::fs::write(path.join("events.jsonl"),events).unwrap();
+    std::fs::write(path.join("owned-identities.jsonl"),format!("{journal}{}\n",json!({"id":"other","parent":["dir-0"],"folder":false,"name":"file-00000.bin"}))).unwrap();
+    assert!(std::panic::catch_unwind(|| retained_fixture(path,&account,false)).is_err());
+}
+
 /// Opt-in because it mounts real FUSE and the live mode writes authorized Drive
 /// storage. scripts/discovery_benchmark.py owns process/environment isolation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -182,6 +250,9 @@ async fn discovery_workload() {
     let run = PathBuf::from(std::env::var_os("SYNCJETTY_BENCH_RUN").expect("use benchmark harness"));
     let live = std::env::var("SYNCJETTY_BENCH_PROVIDER").unwrap() == "real-provider";
     let full = std::env::var("SYNCJETTY_BENCH_SIZE").unwrap() == "full";
+    let resume = std::env::var_os("SYNCJETTY_BENCH_RESUME").map(PathBuf::from);
+    assert!(resume.is_none() || live, "only real-provider fixtures may resume");
+    let bulk = std::env::var("SYNCJETTY_BENCH_BULK_DOWNLOADS").as_deref() == Ok("yes");
     let conditions: Value = serde_json::from_slice(&std::fs::read(run.join("conditions.json")).unwrap()).unwrap();
     let valid = conditions["online"] == true && conditions["idle"] == true && conditions["unthrottled"] == true && conditions["load"] == "idle";
     let recorder = Recorder::new(&run.join("events.jsonl"));
@@ -205,34 +276,47 @@ async fn discovery_workload() {
         (cloud,Identity { id:"alice".into(),name:"Controlled benchmark".into(),email:"alice@example.test".into(),root_id:"root".into() },Credentials { access_token:"alice".into(),refresh_token:"alice-refresh".into() })
     };
     recorder.event(json!({"kind":"fixture", "evidence":if live {"real-provider"} else {"controlled-adapter"},"small_files":small_count,"small_bytes_each":1024,"large_bytes":large_sizes,"folders_below_root":folders,"conditions":conditions}));
-    recorder.begin("provisioning"); let start = Instant::now();
-    // The only write under a pre-existing parent is this NEW uniquely named root.
-    let root_id = recorder.call("reserve_root",0,0,inner.reserve_id(&credentials)).await.unwrap();
-    let root_entry = entry(root_id.clone(),format!("syncjetty-benchmark-{}",std::env::var("SYNCJETTY_BENCH_ID").unwrap()),identity.root_id.clone(),true,0);
-    let mut root_intent = std::fs::OpenOptions::new().create_new(true).write(true).open(run.join("root-intent.json")).unwrap();
-    root_intent.write_all(&serde_json::to_vec(&root_entry).unwrap()).unwrap();
-    root_intent.sync_all().unwrap();
-    std::fs::File::open(&run).unwrap().sync_all().unwrap();
-    let root = recorder.call("create_disposable_root",0,0,inner.upload(&credentials,&UploadRequest { entry:root_entry,expected_revision:None },&sources[0])).await.unwrap();
+    let retained = resume.as_ref().map(|path| retained_fixture(path, &identity, full));
+    recorder.begin(if retained.is_some() { "fixture_resume" } else { "provisioning" }); let start = Instant::now();
+    let root = if let Some((expected, _, _)) = &retained {
+        let current = recorder.call("verify_disposable_root",0,0,inner.inspect(&credentials,&expected.id)).await.unwrap();
+        assert!(current.entry.is_folder() && current.entry.name == expected.name && current.entry.parents == expected.parents && current.can_add_children);
+        current
+    } else {
+        let root_id = recorder.call("reserve_root",0,0,inner.reserve_id(&credentials)).await.unwrap();
+        let root_entry = entry(root_id,format!("syncjetty-benchmark-{}",std::env::var("SYNCJETTY_BENCH_ID").unwrap()),identity.root_id.clone(),true,0);
+        let mut root_intent = std::fs::OpenOptions::new().create_new(true).write(true).open(run.join("root-intent.json")).unwrap();
+        root_intent.write_all(&serde_json::to_vec(&root_entry).unwrap()).unwrap();
+        root_intent.sync_all().unwrap();
+        std::fs::File::open(&run).unwrap().sync_all().unwrap();
+        recorder.call("create_disposable_root",0,0,inner.upload(&credentials,&UploadRequest { entry:root_entry,expected_revision:None },&sources[0])).await.unwrap()
+    };
+    let root_id = root.entry.id.clone();
     let mut scoped_identity = identity.clone(); scoped_identity.root_id = root_id.clone();
     let journal = std::fs::OpenOptions::new().create_new(true).append(true).open(run.join("owned-identities.jsonl")).unwrap();
     journal.sync_all().unwrap();
     std::fs::File::open(&run).unwrap().sync_all().unwrap();
     let drive = Arc::new(ScopedDrive { inner,identity:scoped_identity,credentials:credentials.clone(),root:root_id.clone(),owned:Mutex::new(HashSet::from([root_id.clone()])),recorder:recorder.clone(),block_uploads:AtomicBool::new(false),unavailable:AtomicBool::new(false),journal:Mutex::new(journal) });
     drive.remember(&root.entry);
-    let mut dirs = Vec::new();
-    for index in 0..folders { dirs.push(provision(&drive,&credentials,&root_id,&format!("small-{index:02}"),true,&sources[0]).await.entry); }
-    let mut files = Vec::new();
-    let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..small_count {
-        let drive = drive.clone(); let c = credentials.clone(); let parent = dirs[index % folders].id.clone(); let path = sources[0].clone();
-        tasks.spawn(async move { provision(&drive,&c,&parent,&format!("file-{index:05}.bin"),false,&path).await.entry });
-        if tasks.len() >= 8 { files.push(tasks.join_next().await.unwrap().unwrap()); }
-    }
-    while let Some(result) = tasks.join_next().await { files.push(result.unwrap()); }
-    for index in 0..3 { files.push(provision(&drive,&credentials,&root_id,&format!("large-{index}.bin"),false,&sources[index+1]).await.entry); }
+    let (dirs, mut files) = if let Some((_, dirs, files)) = retained {
+        for item in dirs.iter().chain(files.iter()) { drive.remember(item); }
+        (dirs, files)
+    } else {
+        let mut dirs = Vec::new();
+        for index in 0..folders { dirs.push(provision(&drive,&credentials,&root_id,&format!("small-{index:02}"),true,&sources[0]).await.entry); }
+        let mut files = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..small_count {
+            let drive = drive.clone(); let c = credentials.clone(); let parent = dirs[index % folders].id.clone(); let path = sources[0].clone();
+            tasks.spawn(async move { provision(&drive,&c,&parent,&format!("file-{index:05}.bin"),false,&path).await.entry });
+            if tasks.len() >= 8 { files.push(tasks.join_next().await.unwrap().unwrap()); }
+        }
+        while let Some(result) = tasks.join_next().await { files.push(result.unwrap()); }
+        for index in 0..3 { files.push(provision(&drive,&credentials,&root_id,&format!("large-{index}.bin"),false,&sources[index+1]).await.entry); }
+        (dirs, files)
+    };
     files.sort_by(|left,right| left.name.cmp(&right.name));
-    report(&recorder,"provisioning",start,None,valid);
+    report(&recorder,if resume.is_some() { "fixture_resume" } else { "provisioning" },start,None,valid);
     let vault = Arc::new(Vault(Mutex::new(credentials.clone())));
     let database = run.join("metadata.sqlite");
     let engine = Engine::open(&database,Dependencies { drive:drive.clone(),credentials:vault.clone() }).unwrap();
@@ -255,30 +339,29 @@ async fn discovery_workload() {
     let expected_ids = files.iter().map(|entry| entry.id.as_str()).collect::<HashSet<_>>();
     let observed_ids = inventory.accounts[0].listings.iter().flat_map(|listing| &listing.entries).filter(|entry| !entry.is_folder()).map(|entry| entry.id.as_str()).collect::<HashSet<_>>();
     assert_eq!(observed_ids, expected_ids, "complete metadata must contain every fixture identity");
+    let observed = inventory.accounts[0].listings.iter().flat_map(|listing| &listing.entries).map(|entry| (entry.id.as_str(), entry)).collect::<std::collections::HashMap<_, _>>();
+    for expected in &files {
+        let observed = observed[expected.id.as_str()];
+        assert_eq!((&observed.name, &observed.parents, &observed.mime_type, &observed.size), (&expected.name, &expected.parents, &expected.mime_type, &expected.size), "fixture metadata changed; refuse mutation");
+    }
     if live { assert!(recorder.totals()["http"]["drive_requests"].as_u64().unwrap_or(0) > 0, "real provider must expose actual HTTP requests"); }
     assert!(inventory.accounts[0].downloads.is_empty() && inventory.accounts[0].uploads.is_empty(),"activation must remain metadata only");
     assert!(recorder.totals()["provider_operations"]["download"].is_null());
     report(&recorder,"metadata_activation",start,None,valid);
     recorder.begin("idle_check"); let start = Instant::now(); check(&engine,&identity.id).await; report(&recorder,"idle_check",start,None,valid);
+    // Prime only the edited file. Full-inventory discovery must not depend on
+    // transferring every ordinary file; bulk throughput is separately opt-in.
     recorder.begin("explicit_downloads"); let start = Instant::now();
-    let mut paths = Vec::new();
-    for file in &files {
-        let parent = if file.parents[0] == root_id { mount.clone() } else { mount.join(&dirs.iter().find(|folder| folder.id == file.parents[0]).unwrap().name) };
-        paths.push((parent.join(&file.name),file.size.as_ref().unwrap().parse::<u64>().unwrap()));
-    }
-    let mut reads = tokio::task::JoinSet::new();
-    for (path,size) in paths {
-        reads.spawn_blocking(move || read_verified(&path,size,0x5a));
-        if reads.len() >= 8 { reads.join_next().await.unwrap().unwrap(); }
-    }
-    while let Some(result) = reads.join_next().await { result.unwrap(); }
-    assert_eq!(recorder.totals()["completed_download_content_bytes"].as_u64(),Some(small_count as u64 * 1024 + large_sizes.iter().sum::<u64>()));
+    let changed = files.iter().find(|file| file.name == "file-00000.bin").unwrap().clone();
+    let local_path = mount.join(&dirs[0].name).join(&changed.name);
+    let prime = local_path.clone();
+    tokio::task::spawn_blocking(move || read_verified(&prime,1024,0x5a)).await.unwrap();
+    assert_eq!(recorder.totals()["completed_download_content_bytes"],1024);
     report(&recorder,"explicit_downloads",start,None,valid);
     // Stop only transfer completion at the adapter. Discovery must already have
     // published the durable pending save; neither upload success nor Sync now
     // is the local discovery endpoint.
-    let changed = files.iter().find(|file| file.name == "file-00000.bin").unwrap().clone();
-    let local_path = mount.join(&dirs[0].name).join(&changed.name);
+    recorder.event(json!({"kind":"transfer_scope", "primed_files":1, "bulk_downloads_requested":bulk, "inventory_files":files.len()}));
     // Two full sampler periods plus scheduling margin, outside target latency.
     // This bounded transfer settle is not an idle claim: host qualification still
     // rejects overlapping busy/load/pressure intervals, including concurrent builds.
@@ -318,8 +401,23 @@ async fn discovery_workload() {
     report(&recorder,"remote_discovery",start,Some(30000.),valid);
     assert!(discovered,"remote discovery deadline exceeded; timing and conditions retained");
     recorder.begin("remote_read"); let start = Instant::now();
-    tokio::task::spawn_blocking(move || read_verified(&local_path,1024,0x52)).await.unwrap();
+    let remote_path = local_path.clone();
+    tokio::task::spawn_blocking(move || read_verified(&remote_path,1024,0x52)).await.unwrap();
     report(&recorder,"remote_read",start,None,valid);
+    if bulk {
+        recorder.begin("bulk_downloads"); let start = Instant::now();
+        let mut reads = tokio::task::JoinSet::new();
+        for file in &files {
+            if file.id == changed.id { continue; }
+            let parent = if file.parents[0] == root_id { mount.clone() } else { mount.join(&dirs.iter().find(|folder| folder.id == file.parents[0]).unwrap().name) };
+            let path = parent.join(&file.name);
+            let size = file.size.as_ref().unwrap().parse::<u64>().unwrap();
+            reads.spawn_blocking(move || read_verified(&path,size,0x5a));
+            if reads.len() >= 8 { reads.join_next().await.unwrap().unwrap(); }
+        }
+        while let Some(result) = reads.join_next().await { result.unwrap(); }
+        report(&recorder,"bulk_downloads",start,None,valid);
+    }
     recorder.begin("unavailable_check");
     drive.unavailable.store(true,Ordering::SeqCst);
     let unavailable = check(&engine,&identity.id).await;

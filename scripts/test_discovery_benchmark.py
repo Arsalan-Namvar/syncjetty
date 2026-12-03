@@ -2,6 +2,7 @@
 """Bounded harness regressions; no Cargo, FUSE, provider or real load required."""
 import contextlib
 import io
+import socket
 import json
 from pathlib import Path
 import tempfile
@@ -12,7 +13,7 @@ import discovery_benchmark as benchmark
 
 
 class BenchmarkCliTests(unittest.TestCase):
-    def run_cli(self, *, pressure=0.0, load=0.0, busy=False, declared_invalid=False, failed_upload=False):
+    def run_cli(self, *, pressure=0.0, load=0.0, busy=False, declared_invalid=False, failed_upload=False, bulk=False, resume=False):
         # The child protocol is the external Engine/Cargo seam, not the clock or
         # host qualification under test. Exercise the real CLI and summary writer.
         with tempfile.TemporaryDirectory() as directory:
@@ -21,6 +22,25 @@ class BenchmarkCliTests(unittest.TestCase):
             argv = ["discovery_benchmark.py", "--run", str(run), "--online", "yes",
                     "--idle", "no" if declared_invalid else "yes", "--unthrottled", "yes",
                     "--load", "idle", "--network", "controlled", "--storage", "temporary"]
+            if bulk:
+                argv.append("--bulk-downloads")
+            source = ResumeTests().fixture(directory) if resume else None
+            if resume:
+                profile = Path(directory) / "profile"
+                (profile / "run").mkdir(parents=True)
+                argv.extend(["--provider", "real-provider", "--size", "full", "--resume-fixture", str(source), "--profile", str(profile)])
+                identity = json.loads((source / "identity.json").read_text())
+                class Session:
+                    data = {"kind": "real-provider", "id": "retained"}
+                    def __init__(self, root):
+                        pass
+                    def require(self, gates):
+                        if gates != ["original-account", "upload"]:
+                            raise AssertionError("authorization gates bypassed")
+                    def owned(self, role):
+                        return role == "daemon"
+                    def env(self):
+                        return {"KEYRING_NAMESPACE": "retained"}
             original_read = Path.read_text
             cpu = iter(["cpu 100 0 0 900 0 0 0 0\n",
                         "cpu 190 0 0 910 0 0 0 0\n" if busy else "cpu 110 0 0 990 0 0 0 0\n"])
@@ -34,6 +54,21 @@ class BenchmarkCliTests(unittest.TestCase):
 
             class Child:
                 def __init__(self, *args, **kwargs):
+                    self_env = kwargs["env"]
+                    if self_env.get("SYNCJETTY_BENCH_BULK_DOWNLOADS") != ("yes" if bulk else "no"):
+                        raise AssertionError("incorrect bulk environment")
+                    if self_env.get("SYNCJETTY_BENCH_RESUME") != (str(source) if resume else None):
+                        raise AssertionError("incorrect resume environment")
+                    if resume:
+                        if self_env.get("KEYRING_NAMESPACE") != "retained":
+                            raise AssertionError("changed keyring namespace")
+                        with contextlib.ExitStack() as other:
+                            try:
+                                benchmark.resume_fixture(source, "real-provider", "full", other)
+                            except BlockingIOError:
+                                pass
+                            else:
+                                raise AssertionError("source lock released during benchmark")
                     phase = {"kind": "phase", "phase": "local_discovery", "target_ms": 2000,
                              "elapsed_ms": 10.0, "finished_unix": unix + 1.5,
                              "conditions_valid": not declared_invalid,
@@ -49,6 +84,12 @@ class BenchmarkCliTests(unittest.TestCase):
                     return 101 if failed_upload else 0
 
             with contextlib.ExitStack() as stack:
+                if resume:
+                    stack.enter_context(patch.object(benchmark.live_acceptance, "Session", Session))
+                    stack.enter_context(patch.object(benchmark, "snapshot", return_value={"accounts": [{"identity": identity, "needs_reconnect": False, "paused": True}]}))
+                    stack.enter_context(patch.object(benchmark.dev_live, "validate", return_value={}))
+                    original_private_read = benchmark.dev_live.private_read
+                    stack.enter_context(patch.object(benchmark.dev_live, "private_read", side_effect=lambda path: "{}" if path.name == "publisher.json" else original_private_read(path)))
                 stack.enter_context(patch("sys.argv", argv))
                 stack.enter_context(patch.object(benchmark.platform, "platform", return_value="controlled Linux"))
                 stack.enter_context(patch.object(benchmark.os, "umask"))
@@ -100,6 +141,110 @@ class BenchmarkCliTests(unittest.TestCase):
         failure, = summary["provider_failures"]
         self.assertEqual(failure["operation"],"upload")
         self.assertEqual(failure["http"]["transport_failures"],1)
+
+
+class ResumeTests(unittest.TestCase):
+    def fixture(self, directory):
+        source = Path(directory) / "source"
+        source.mkdir(mode=0o700)
+        artifacts = {
+            "conditions.json": {"provider": "real-provider", "size": "full"},
+            "identity.json": {"id": "account", "email": "syncjetty@gmail.com", "root_id": "drive-root"},
+            "root-intent.json": {"id": "fixture-root"},
+        }
+        for name, value in artifacts.items():
+            benchmark.save(source / name, value)
+        for name, values in {
+            "owned-identities.jsonl": [{"id": "fixture-root"}],
+            "events.jsonl": [{"kind": "phase", "phase": phase, "outcome": "measured", "conditions_valid": True}
+                             for phase in ("provisioning", "metadata_activation")],
+        }.items():
+            (source / name).write_text("".join(json.dumps(value) + "\n" for value in values))
+        for path in source.iterdir():
+            path.chmod(0o600)
+        return source
+
+    def test_source_is_read_only_and_exclusively_locked_until_scope_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self.fixture(directory)
+            before = {path.name: path.read_bytes() for path in source.iterdir()}
+            with contextlib.ExitStack() as stack:
+                actual, identity, provenance = benchmark.resume_fixture(source, "real-provider", "full", stack)
+                self.assertEqual(actual, source)
+                self.assertEqual(identity["id"], "account")
+                self.assertEqual(provenance["root_id"], "fixture-root")
+                with contextlib.ExitStack() as other, self.assertRaises(BlockingIOError):
+                    benchmark.resume_fixture(source, "real-provider", "full", other)
+            with contextlib.ExitStack() as stack:
+                benchmark.resume_fixture(source, "real-provider", "full", stack)
+            self.assertEqual(before, {path.name: path.read_bytes() for path in source.iterdir()})
+
+    def test_rejects_unsafe_sources(self):
+        for mutation in ("public-directory", "public-file", "symlink-directory", "symlink-file", "provider", "size", "account", "missing-phase", "invalid-phase", "malformed"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                source = self.fixture(directory)
+                provider, size = "real-provider", "full"
+                if mutation == "public-directory":
+                    source.chmod(0o755)
+                elif mutation == "public-file":
+                    (source / "identity.json").chmod(0o644)
+                elif mutation == "symlink-directory":
+                    link = Path(directory) / "link"
+                    link.symlink_to(source, target_is_directory=True)
+                    source = link
+                elif mutation == "symlink-file":
+                    (source / "identity.json").rename(source / "original.json")
+                    (source / "identity.json").symlink_to(source / "original.json")
+                elif mutation == "provider":
+                    provider = "controlled-adapter"
+                elif mutation == "size":
+                    size = "micro"
+                elif mutation == "account":
+                    (source / "identity.json").write_text('{"id":"other","email":"other@example.test","root_id":"root"}')
+                elif mutation == "missing-phase":
+                    (source / "events.jsonl").write_text('{"kind":"phase","phase":"provisioning","outcome":"measured","conditions_valid":true}\n')
+                elif mutation == "invalid-phase":
+                    events = [{"kind": "phase", "phase": phase, "outcome": "measured", "conditions_valid": False}
+                              for phase in ("provisioning", "metadata_activation")]
+                    (source / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+                else:
+                    (source / "root-intent.json").write_text("not json")
+                with contextlib.ExitStack() as stack, self.assertRaises((ValueError, OSError)):
+                    benchmark.resume_fixture(source, provider, size, stack)
+
+    def test_rejects_live_runtime_socket_and_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self.fixture(directory)
+            with socket.socket(socket.AF_UNIX) as runtime:
+                runtime.bind(str(source / "control.sock"))
+                with contextlib.ExitStack() as stack, self.assertRaisesRegex(ValueError, "runtime"):
+                    benchmark.resume_fixture(source, "real-provider", "full", stack)
+            original = Path.read_text
+            def read(path, *args, **kwargs):
+                if str(path) == "/proc/self/mountinfo":
+                    return f"1 2 0:1 / {source}/mount rw - fuse syncjetty rw\n"
+                return original(path, *args, **kwargs)
+            with patch.object(Path, "read_text", read), contextlib.ExitStack() as stack, self.assertRaisesRegex(ValueError, "unmount"):
+                benchmark.resume_fixture(source, "real-provider", "full", stack)
+
+    def test_cleanup_resume_refused_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = self.fixture(directory)
+            run = Path(directory) / "new"
+            argv = ["benchmark", "--run", str(run), "--resume-fixture", str(source), "--cleanup-ordinary-files",
+                    "--provider", "real-provider", "--online", "yes", "--idle", "yes", "--unthrottled", "yes",
+                    "--load", "idle", "--network", "test", "--storage", "test"]
+            with patch("sys.argv", argv), self.assertRaisesRegex(ValueError, "clean up"):
+                benchmark.main()
+            self.assertFalse(run.exists())
+
+    def test_bulk_flag_environment(self):
+        BenchmarkCliTests().run_cli(bulk=True)
+
+    def test_resume_propagates_source_and_keeps_authorized_namespace(self):
+        code, summary = BenchmarkCliTests().run_cli(resume=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["scenario_completed"])
 
 
 class IntervalTests(unittest.TestCase):

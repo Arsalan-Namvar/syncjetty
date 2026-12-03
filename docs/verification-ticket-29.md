@@ -14,7 +14,7 @@ The authorized real-provider micro at
 remote discovery **145.30 ms**, with qualified idle observations and zero
 throttles. This establishes only the micro workload, not the 10,000-file target.
 
-The single full attempt at `/tmp/sj-perf-live-full-20261203-e` failed during
+The initial full attempt at `/tmp/sj-perf-live-full-20261203-e` failed during
 provisioning: exit 101 after **92.5649 s**, no completed phase observations, and
 325 journaled identity records reported by the orchestrator. Inspection of the
 private operation log shows a failed **upload**, elapsed **30,355.20 ms**, two
@@ -24,6 +24,22 @@ completed discovery measurement or a measured target miss. The evidence cannot
 establish whether the underlying transport failure was transient, nor authorize
 a retry. The full fixture and journals remain retained; no automatic retry,
 new-root creation or cleanup is authorized by this failure.
+
+A separately authorized second full attempt at
+`/tmp/sj-perf-live-full-20261203-f` also failed during provisioning: exit 101
+after **605.4948 s including compilation**, no completed phase observations,
+and **3,279 journaled identity intents** (not a count of successful uploads).
+The failing upload returned the adapter's `Conflict` error after **5,854.86 ms**,
+with four Drive requests and zero recorded transport failures, throttled,
+denied or unavailable responses. These counters do not establish the underlying
+cause of `Conflict`; it must not be relabeled a network failure or performance
+target miss. The final summary records `scenario_completed=false` and
+`performance_outcome=invalid-conditions`. This attempt used tmpfs for its run
+directory; physical backing and power state were unobserved, and bandwidth/rate
+limits were unmeasured. Both interrupted fixtures remain retained. The second
+authorization covered one new root and no cleanup; no further live retry or
+cleanup is authorized. Full-scale discovery targets and measured full-workload
+bottleneck attribution remain unproven.
 
 The summary now explicitly records `scenario_completed`, `performance_outcome`
 and safe provider failure counters even when provisioning aborts before any

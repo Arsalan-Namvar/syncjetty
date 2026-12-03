@@ -20,10 +20,10 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           rustup override set 1.100.0
-      - name: Install FUSE and desktop integration runtimes
+      - name: Install GTK build dependencies and desktop integration runtimes
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 desktop-file-utils shared-mime-info xdg-utils libglib2.0-bin
+          sudo apt-get install -y pkg-config libgtk-4-dev fuse3 desktop-file-utils shared-mime-info xdg-utils libglib2.0-bin
           sudo modprobe fuse
           test -r /dev/fuse && test -w /dev/fuse
       - name: Check all targets

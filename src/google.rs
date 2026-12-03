@@ -51,6 +51,32 @@ const FILE_FIELDS: &str = "id,name,mimeType,parents,modifiedTime,size,version,tr
 const REMOTE_FIELDS: &str = FILE_FIELDS;
 const REMOTE_V2_FIELDS: &str = "id,title,mimeType,parents(id),modifiedDate,fileSize,version,labels(trashed),etag,sha256Checksum,md5Checksum,shortcutDetails(targetId,targetMimeType,targetResourceKey),driveId,capabilities(canEdit,canModifyContent,canAddChildren,canRename,canDelete,canMoveItemWithinDrive,canMoveItemOutOfDrive)";
 
+/// Opt-in, task-scoped benchmark counters. No URLs, identities or credentials
+/// are retained. Bytes describe HTTP payloads, never TLS/IP wire traffic.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct HttpCounters {
+    pub drive_requests: u64,
+    pub token_requests: u64,
+    pub request_known_payload_bytes: u64,
+    pub request_streaming_bodies: u64,
+    pub response_consumed_payload_bytes: u64,
+    pub transport_failures: u64,
+    pub throttled_responses: u64,
+    pub denied_responses: u64,
+    pub unavailable_responses: u64,
+}
+tokio::task_local! { static HTTP_COUNTERS: std::sync::Arc<Mutex<HttpCounters>>; }
+fn count_http(update: impl FnOnce(&mut HttpCounters)) {
+    let _ = HTTP_COUNTERS.try_with(|counters| update(&mut counters.lock().unwrap()));
+}
+/// Measure requests in this future; spawned tasks require their own scope.
+pub async fn measured_http<T>(future: impl Future<Output = T>) -> (T, HttpCounters) {
+    let counters = std::sync::Arc::new(Mutex::new(HttpCounters::default()));
+    let result = HTTP_COUNTERS.scope(counters.clone(), future).await;
+    let measured = counters.lock().unwrap().clone();
+    (result, measured)
+}
+
 trait PolicySend {
     async fn policy_send(self) -> Result<Response, ProviderError>;
 }
@@ -58,7 +84,27 @@ trait PolicySend {
 impl PolicySend for reqwest::RequestBuilder {
     async fn policy_send(self) -> Result<Response, ProviderError> {
         crate::engine::provider_request_allowed().await?;
-        self.send().await.map_err(|_| ProviderError::Unavailable)
+        // Build once: inspecting the request does not copy a streaming body.
+        let (client, request) = self.build_split();
+        let request = request.map_err(|_| ProviderError::InvalidResponse)?;
+        count_http(|counters| {
+            if request.url().host_str() == Some("oauth2.googleapis.com") { counters.token_requests += 1; }
+            else { counters.drive_requests += 1; }
+            if let Some(body) = request.body() {
+                if let Some(bytes) = body.as_bytes() { counters.request_known_payload_bytes += bytes.len() as u64; }
+                else { counters.request_streaming_bodies += 1; }
+            }
+        });
+        let response = client.execute(request).await.map_err(|_| {
+            count_http(|counters| counters.transport_failures += 1);
+            ProviderError::Unavailable
+        })?;
+        count_http(|counters| {
+            if response.status() == StatusCode::TOO_MANY_REQUESTS { counters.throttled_responses += 1; }
+            if matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) { counters.denied_responses += 1; }
+            if response.status().is_server_error() { counters.unavailable_responses += 1; }
+        });
+        Ok(response)
     }
 }
 
@@ -793,7 +839,7 @@ impl Drive for Google {
         if let Some(page) = page {
             request = request.query(&[("pageToken", page)]);
         }
-        let response = request.send().await.map_err(|_| ProviderError::Unavailable)?;
+        let response = request.policy_send().await?;
         let listing: FileList = metadata_json(response).await?;
         if listing.files.len() > 1000 || listing.files.iter().any(|file| {
             !file.valid() || file.trashed || file.mime_type != "application/vnd.google-apps.folder"
@@ -1170,6 +1216,7 @@ async fn bounded_body(mut response: Response, max: usize) -> Result<Zeroizing<Ve
     let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, response.chunk()).await
         .map_err(|_| ProviderError::Unavailable)?.map_err(|_| ProviderError::Unavailable)? {
+        count_http(|counters| counters.response_consumed_payload_bytes += chunk.len() as u64);
         if chunk.len() > max - body.len() { return Err(ProviderError::InvalidResponse); }
         body.extend_from_slice(&chunk);
     }
@@ -1205,6 +1252,7 @@ async fn check_drive_response(response: Response) -> Result<Response, ProviderEr
             if insufficient_scope || reasons.iter().any(|error| error.reason == "insufficientPermissions") {
                 Err(ProviderError::Unauthorized)
             } else if reasons.iter().any(|error| matches!(error.reason.as_str(), "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded")) {
+                count_http(|counters| counters.throttled_responses += 1);
                 Err(ProviderError::Unavailable)
             } else {
                 Err(ProviderError::PermissionDenied("Google denied this operation. Check file/folder sharing, content restrictions and account storage limits.".into()))
@@ -1511,6 +1559,7 @@ async fn stream_content(response: Response, metadata: &ContentMetadata, destinat
     let mut bytes = 0u64;
     let mut checksum = metadata.sha256_checksum.as_ref().map(|_| Sha256::new());
     while let Some(chunk) = response.chunk().await.map_err(|_| ProviderError::Unavailable)? {
+        count_http(|counters| counters.response_consumed_payload_bytes += chunk.len() as u64);
         bytes = bytes.checked_add(chunk.len() as u64).filter(|bytes| *bytes <= expected)
             .ok_or(ProviderError::InvalidResponse)?;
         if let Some(checksum) = &mut checksum {

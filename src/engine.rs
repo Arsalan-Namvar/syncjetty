@@ -895,13 +895,16 @@ impl Engine {
                     else { Discovery::Complete };
                 if listing.state == Discovery::Complete && account.discovery_holds.is_empty() { listing.retry_cursor = None; }
             }
+            // Publish completed inventory once; rebuilding it again below used
+            // to duplicate all name-index allocations on every changes page.
             if finished && !listing.incomplete {
                 let result = listing.state.clone();
                 listing.state = Discovery::Complete;
                 listing.refresh_namespace();
                 listing.state = result;
+            } else {
+                listing.refresh_namespace();
             }
-            listing.refresh_namespace();
             let publication_state = listing.state.clone();
             // Keep freshness behind kernel invalidation, without blocking lookups
             // against the namespace_verified publication they need to drain.
@@ -948,6 +951,12 @@ fn persist_discovery(state: &mut State) -> Result<(), ProviderError> {
 }
 
 fn merge_entries(known: &mut Vec<Entry>, entries: Vec<Entry>) {
+    if entries.len() == 1 {
+        let entry = entries.into_iter().next().expect("one observed entry");
+        if let Some(known) = known.iter_mut().find(|known| known.id == entry.id) { *known = entry; }
+        else { known.push(entry); }
+        return;
+    }
     let mut positions: std::collections::HashMap<String, usize> = known.iter().enumerate().map(|(index, entry)| (entry.id.clone(), index)).collect();
     for entry in entries {
         if let Some(&index) = positions.get(&entry.id) { known[index] = entry; }

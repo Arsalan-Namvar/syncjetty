@@ -1,0 +1,290 @@
+# Ticket #29: incremental discovery performance
+
+## Evidence status
+
+**Full-workload acceptance remains incomplete.** Orchestrator-reported final
+scoped safety gates passed: 15 Rust discovery/performance checks and seven Python
+clock/host-interval and failure-classification regressions (seven in 0.014 s).
+The final Python run was reported by the orchestrator after the latest edits.
+A deliberately invalid controlled micro returned
+exit 4 as required; controlled observations are not Google Drive evidence.
+
+The authorized real-provider micro at
+`/tmp/sj-perf-live-micro-20261203-d` returned exit 0: local discovery **633.37 ms**,
+remote discovery **145.30 ms**, with qualified idle observations and zero
+throttles. This establishes only the micro workload, not the 10,000-file target.
+
+The single full attempt at `/tmp/sj-perf-live-full-20261203-e` failed during
+provisioning: exit 101 after **92.5649 s**, no completed phase observations, and
+325 journaled identity records reported by the orchestrator. Inspection of the
+private operation log shows a failed **upload**, elapsed **30,355.20 ms**, two
+Drive requests, **one transport failure**, zero throttled/denied/unavailable HTTP
+responses. Thus this was observed transport unavailability during upload, not a
+completed discovery measurement or a measured target miss. The evidence cannot
+establish whether the underlying transport failure was transient, nor authorize
+a retry. The full fixture and journals remain retained; no automatic retry,
+new-root creation or cleanup is authorized by this failure.
+
+The summary now explicitly records `scenario_completed`, `performance_outcome`
+and safe provider failure counters even when provisioning aborts before any
+timing phase completes. Failed/unavailable runs are `invalid-conditions`, never
+compliance evidence. The new bounded Python failure-classification regression
+passed in the final seven-test orchestrator run.
+No native-versus-rclone comparison has been performed or claimed.
+
+## Exact workload
+
+The full fixture has a new uniquely named `syncjetty-benchmark-<random UUID>` root,
+ten child folders `small-00` through `small-09`, and three direct root files:
+
+- `file-00000.bin` through `file-09999.bin`, exactly 1,024 bytes each. File index
+  modulo ten selects its folder: each child folder has exactly 1,000 files.
+- `large-0.bin`: 8,388,608 bytes; `large-1.bin`: 16,777,216 bytes;
+  `large-2.bin`: 33,554,432 bytes.
+- Initial bytes are all `0x5a`, generated with bounded 64 KiB buffers. Every
+  explicit mounted read checks all bytes and exact EOF, not only file sizes.
+- Exactly **10,003 ordinary files, 11 folders including the root**, depth two
+  below the root (file paths). The root has thirteen fixture children.
+- Initial ordinary content: **68,960,256 bytes**. Initial upload plus explicit
+  download: **137,920,512 bytes**, excluding HTTP metadata, protocol overhead,
+  retries and later edits. Two 1,024-byte uploads (local then independent remote
+  edit) and the final 1,024-byte read add 3,072 completed content bytes, for
+  **137,923,584 bytes** if each happens exactly once. Counters report reality,
+  including additional provider operations; there is no absolute transfer-speed
+  guarantee. Cleanup adds metadata requests, not content transfer.
+
+Micro mode follows the same Engine/FUSE/provider paths with twenty 1,024-byte
+files across two folders and large files of 8,192, 16,384 and 32,768 bytes:
+77,824 initial content bytes, 23 ordinary files, three folders including the root.
+It is intended for seconds once artifacts are built. It is not representative
+full-scale or live performance evidence. Full mode is explicitly opt-in; run the
+final real-provider full fixture **once**, after the micro and safety checks.
+
+## Phases and endpoints
+
+The public Engine control/state seam and actual FUSE mount are exercised, with
+SQLite FULL durability unchanged. The production Google adapter remains the live
+transport. No alternate HTTP implementation or simulated live timings are used.
+
+1. **Provisioning** creates a fresh remote root and immutable owned-identity
+   journal; uploads with at most eight concurrent small-file tasks. This is
+   explicit transfer preparation, excluded from activation timing.
+2. **Metadata activation** starts at activation approval, waits for real mount and
+   complete root/child inventories, and verifies exact per-folder counts, no
+   partial page/replay/incompleteness, no download operations or upload queue.
+   No content read occurs during activation.
+3. **Idle check** measures explicit metadata checking separately, including its
+   actual provider calls and global changes-log traffic.
+4. **Explicit downloads** read/validate every fixture file through real FUSE,
+   separate from metadata discovery. This intentionally exercises real cache and
+   transfer paths, not a bulk file-copy stand-in.
+5. **Local discovery** starts before one mounted truncate/write/fsync and stops
+   at public durable pending-upload publication, with upload completion held at
+   the adapter. Target: **2,000 ms**. It includes local save latency, not remote
+   transfer completion. The upload hold does not suppress permissions, conflict
+   checks, durable commits, or cache protection.
+6. **Explicit upload** releases the hold and observes uploaded state separately.
+7. **Independent remote mutation** conditionally updates that same owned identity
+   through Google, outside the Engine; its request counters are separate.
+8. **Remote discovery** starts at acknowledged remote commit and waits for the
+   new public content revision through the real background scheduler, without
+   requesting Browse/Sync now. Target: **30,000 ms**. It does not open the file or
+   wait for transfer. Final mounted read separately verifies `0x52` bytes.
+9. **Unavailable/offline invalidation and restart** first injects a controlled
+   adapter outage without changing system networking, retains known identity and
+   requires an explained failed check; Work offline then refuses Sync now without
+   advancing the successful check. Offline state and known entry survive isolated
+   DB reopen.
+10. Optional cleanup permanently deletes only benchmark-created ordinary files
+    after current parent/type/revision validation. **All remote folders remain**,
+    including empty folders, per ADR-0005.
+
+## Conditions and measurements
+
+The harness requires explicit declarations for online, idle, unthrottled, load,
+network (link type, latency/bandwidth, VPN/proxy/rate limit) and storage/power
+conditions. Unknown is invalid, never silently equivalent to idle/online.
+`conditions.json` records those declarations, CPU model/count, RAM, kernel/OS,
+architecture, Rust/Cargo/FUSE/Python versions, source revision and initial load
+average. `summary.json` records final load average. Operator declarations are
+not proof of physical network availability or absence of other host activity;
+review host load/network observations before treating a timing as valid.
+
+`events.jsonl` records every counted operation (name, success, elapsed, no provider
+body), phase elapsed time and totals, target and explicit outcome. Targets apply
+**only** to online, idle, unthrottled declared conditions with no provider errors
+or out-of-fixture changes during the measured phase. Any observed transport
+failure, 429, server failure, permission/authorization denial, quota/rate-limit
+403, active-load declaration, outage or unknown condition invalidates that
+sample. Background user-log events outside the fixture are counted and invalidate
+the sample; filtering them from the isolated namespace does not hide their HTTP
+traffic. Offline checking is explicitly recorded `invalid-conditions`.
+
+The harness additionally samples `/proc/stat`, load average and CPU/memory/I/O
+pressure every second into `host-samples.json`. CPU deltas explicitly cover
+`interval_start_unix` to `interval_end_unix`; qualification uses strict interval
+overlap, not a sample timestamp plus one-second padding. All overlapping intervals
+must cover the entire target and have CPU busy fraction at most 25%, one-minute
+load at most half the logical CPUs (minimum one), and CPU pressure `some avg10`
+at most 1%. Load and pressure use the worse of each interval's two endpoints.
+Missing coverage is invalid. The summary records selected interval boundaries,
+specific `host_invalid_reasons`, and the raw timing verdict before qualification.
+Operator/provider invalidations remain binding even on an idle host.
+
+A bounded 2.2-second settle follows downloads and precedes the independent
+remote mutation, outside measured target latency. There is no settle after
+acknowledged remote commit: all subsequent scheduler latency is measured. This
+allows transfer load to drain, but does not assert idle or mask concurrent load;
+overlapping busy intervals and lingering pressure still invalidate the sample.
+These thresholds do not certify WAN availability. Phase logs are raw observations;
+the host-qualified summary is the final timing classification. Process duration
+uses only monotonic timestamps and includes Cargo startup/compilation.
+
+For retained `/tmp/sj-perf-micro-20261203-a` evidence, local discovery completed
+in 34.028446 ms and remote discovery in 2,227.76589 ms, both raw `within-target`
+but host-invalid. Local discovery overlaps the CPU interval
+`1796286135.7622669–1796286136.763614`; CPU pressure at its endpoints was
+2.77% and 2.26%, above 1%. Remote discovery also overlaps the final interval
+`1796286137.7646701–1796286138.4809976`, with 44.8521% CPU busy and pressure
+2.26%/2.03%. Thus corrected overlap handling does not turn this run into an idle
+pass. Another ticket build ran concurrently (orchestrator observation); the
+recorded host contention is legitimate invalidation, not evidence to discard.
+
+Counters distinguish:
+
+- logical Drive-adapter operations (refresh/list/changes/inspect/upload/etc.);
+- actual HTTP Drive requests and token requests, including multiple requests per
+  logical operation and attempts made by the adapter;
+- known in-memory HTTP request-body payload bytes, number of streaming request
+  bodies, and consumed HTTP response-body payload bytes;
+- successfully completed ordinary upload/download content bytes.
+
+These are **not TLS/IP wire bytes**. Conditional streaming upload body bytes are
+not included in known request-body bytes; completed content bytes provide their
+successful size separately. Early discarded responses/unconsumed error bodies,
+headers, transport retransmission and partial streaming-upload progress are not
+wire-accounted. HTTP instrumentation is task-scoped: the wrapper scopes every
+Google operation, including Engine-spawned work, independently. Concurrent
+phase-boundary operations are attributed when they complete; the JSON operation
+records expose that limitation. No retries are added. Request failures preserve
+evidence and invalidate outcomes, not turn into artificial successes.
+
+`process.log` and identity/owned-ID journals are private account metadata. Never
+publish them without review/redaction. Credentials remain in Secret Service or
+process memory, not JSON or command arguments. No source/control-state telemetry
+fields are added and normal runs allocate no counter storage.
+
+## Commands: orchestrator reruns
+
+From the ticket checkout, use the shared existing target directory:
+
+```sh
+export CARGO_TARGET_DIR=/home/arsalan/Projects/syncjetty/target
+cargo test --locked --test discovery_performance -- --nocapture
+cargo test --locked --test discovery -- --nocapture
+SYNCJETTY_TEST_FUSE=1 cargo test --locked --test discovery \
+  mounted_content_edits_refresh_bytes_and_metadata_only_rename_and_move_retain_cached_bytes -- --exact --nocapture
+```
+
+Deterministic CLI/summary and interval regressions (no Cargo/FUSE/provider):
+
+```sh
+python3 scripts/test_discovery_benchmark.py
+```
+
+Controlled micro (requires accessible `/dev/fuse` and `fusermount3`; no credentials):
+
+```sh
+python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-micro-20261203-b \
+  --provider controlled-adapter --size micro --online yes --idle yes \
+  --unthrottled yes --load idle --network 'controlled in-process adapter; no WAN' \
+  --storage 'RECORD device/filesystem and power mode' --cleanup-ordinary-files
+```
+
+A declared-invalid micro exercises reports without poisoning user networking:
+
+```sh
+python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-invalid-20261203-b \
+  --provider controlled-adapter --size micro --online unknown --idle no \
+  --unthrottled unknown --load active --network 'controlled; conditions invalid' \
+  --storage 'RECORD device/filesystem and power mode'
+```
+
+Use a new private run directory if either rerun path already exists. Run these
+serially with other builds/transfers stopped; never reinterpret an exit 4 as
+idle. Inspect `summary.json` host reasons and retained interval samples. The
+deterministic regression uses fixture clocks and child events at the external
+Cargo seam, exercising the real CLI, host sampling and summary classification;
+it is correctness coverage, not measured Engine/provider performance evidence.
+
+### Retained authorized real-provider workflow
+
+Read [durable local workflow](publisher-oauth.md#durable-local-workflow) first.
+Use existing retained publisher provisioning/authorization; do not request new
+credentials when that workflow already supports it. The designated account is
+`syncjetty@gmail.com`. Explicit authorization for a **new disposable benchmark
+root** is required; the CLI flag records that decision, never grants it.
+
+The retained daemon must be running for a read-only public IPC identity snapshot.
+Pause retained accounts in the actual TUI first, to avoid concurrent production
+load. The benchmark refuses an unpaused/online retained account, missing recorded
+original-account/upload gates, reconnect requirement or wrong designated account.
+It reuses the retained keyring helper and publisher build values but creates a
+**new private Engine DB and mount rooted at the newly created benchmark folder**.
+It never commands the retained daemon or edits its database/settings/mounts. The
+separate benchmark CLI does not use `live_acceptance step`, whose general-purpose
+remote-write prohibition remains intact.
+
+After controlled micro/safety checks, a live micro can establish provider
+compatibility. Choose new private run paths for every invocation:
+
+```sh
+python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-live-micro-UNIQUE \
+  --provider real-provider --size micro --authorize-new-disposable-root \
+  --online yes --idle yes --unthrottled yes --load idle \
+  --network 'RECORD actual link, RTT, bandwidth, VPN/proxy/rate limiting' \
+  --storage 'RECORD device/filesystem and power mode' --cleanup-ordinary-files
+```
+
+Final full fixture, **once** (default retained profile/publisher paths are reused;
+pass `--profile PATH --publisher PATH` only if already provisioned elsewhere):
+
+```sh
+python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-live-full-UNIQUE \
+  --provider real-provider --size full --authorize-new-disposable-root \
+  --online yes --idle yes --unthrottled yes --load idle \
+  --network 'RECORD actual link, RTT, bandwidth, VPN/proxy/rate limiting' \
+  --storage 'RECORD device/filesystem and power mode' --cleanup-ordinary-files \
+  --timeout 10800
+```
+
+CLI result `0` means both target samples completed under qualified conditions;
+inspect the recorded timing outcomes. A valid target miss returns `2`, missing
+completion `3`, and an invalid target sample `4`. These are not live evidence
+unless `provider` is `real-provider`.
+Provider/unmount/assertion/timeouts return failure and preserve all evidence;
+never rerun a failed full fixture automatically. Each provisioning identity is
+journaled before upload; partial fixture roots remain retained on failure. Cleanup
+is only at successful scenario end when requested, not in panic/finally handlers.
+Interrupted work is not permission for broad cleanup. Review `root-intent.json`
+and `owned-identities.jsonl` before any separately authorized recovery operation;
+never delete by name/prefix, recursively delete folders, or touch unrelated data.
+
+## Candidate paths and remaining acceptance evidence
+
+Static inspection identified depth-times-inventory traversal in descendant scope
+classification, per-entry hash-map reconstruction for one-file metadata merge,
+and whole-namespace index rebuilding on empty changes pages. These are reduced
+without removing uncertainty, conflict, permission or durability checks. Candidate
+measurable phases: deep-scope classification safety regression, one-file remote
+discovery, idle checks, and full metadata activation. No before/after speedup is
+claimed without measurements. Per-folder change cursors still make whole-account
+checks issue repeated user-log requests; this is intentionally visible rather
+than coalesced by weakening root/scope verification or deletion authority.
+
+Pending evidence: targeted Rust checks, controlled micro real-FUSE outcomes,
+explicit invalid-condition outcomes, retained authorized live micro and final
+full fixture timings/counters, hardware/network declarations reviewed against
+actual conditions, and surface observations. The main release acceptance still
+owns actual TUI/GTK and provider-uncertainty/conflict/permission/cache-protection
+coverage; neither this benchmark nor its fake proves those full surfaces passed.

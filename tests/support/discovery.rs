@@ -164,17 +164,29 @@ impl Drive for Cloud {
         let mut s = self.0.lock().unwrap();
         if request.expected_revision.is_none() {
             if s.items.contains_key(&request.entry.id) { return Err(ProviderError::Conflict); }
-            let metadata = RemoteFile { entry: request.entry.clone(), revision: "etag-created".into(), can_edit: true, can_add_children: false };
+            let metadata = RemoteFile { entry: request.entry.clone(), revision: "etag-created".into(), can_edit: true, can_add_children: request.entry.is_folder() };
             s.items.insert(request.entry.id.clone(), Item { metadata, bytes: vec![] });
         }
+        let serial = s.events.len() + 1;
         let item = s.items.get_mut(&request.entry.id).ok_or(ProviderError::NotFound)?;
         if request.expected_revision.as_deref().is_some_and(|expected| expected != item.metadata.revision) { return Err(ProviderError::Conflict); }
         item.bytes = bytes;
         item.metadata.entry = request.entry.clone();
-        item.metadata.entry.content_revision = Some("checksum-upload".into());
-        item.metadata.entry.version = Some("uploaded".into());
-        item.metadata.revision = "etag-upload".into();
-        Ok(item.metadata.clone())
+        item.metadata.entry.content_revision = (!item.metadata.entry.is_folder()).then(|| format!("checksum-upload-{serial}"));
+        item.metadata.entry.version = Some(format!("uploaded-{serial}"));
+        item.metadata.revision = format!("etag-upload-{serial}");
+        let result = item.metadata.clone();
+        s.events.push(Event { id: request.entry.id.clone(), removed: false, confirmed: None });
+        Ok(result)
+    }
+    async fn mutate_namespace(&self, _: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        let mut state = self.0.lock().unwrap();
+        let item = state.items.get(&expected.entry.id).ok_or(ProviderError::NotFound)?;
+        if item.metadata.revision != expected.revision { return Err(ProviderError::Conflict); }
+        if desired.is_some() || expected.entry.is_folder() { return Err(ProviderError::Conflict); }
+        state.items.remove(&expected.entry.id);
+        state.events.push(Event { id: expected.entry.id.clone(), removed: true, confirmed: Some(expected.entry.clone()) });
+        Ok(None)
     }
 }
 

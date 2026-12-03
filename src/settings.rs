@@ -1,25 +1,35 @@
 //! Native GTK settings adapter. All durable decisions remain in the daemon.
-use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Entry, MountState, RemoteFile, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Entry, MountState, PinState, RemoteFile, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result};
 use gtk::{glib, prelude::*};
-use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
+use std::{cell::{Cell, Ref, RefCell}, collections::HashMap, fmt::Write, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
 enum Request { Control(Command), Retry }
-enum Update { State(Snapshot, bool), Error(String) }
+enum Update { State(Snapshot, Vec<String>, Option<u64>), Error(String, Option<u64>) }
 
 struct Window {
     snapshot: RefCell<Snapshot>,
+    summaries: RefCell<Vec<String>>,
     selected: RefCell<Option<String>>,
     identities: RefCell<Vec<(String, String, String)>>,
     updating: Cell<bool>,
     busy: Cell<bool>,
     ready: Cell<bool>,
-    sender: tokio::sync::mpsc::Sender<Request>,
+    sender: tokio::sync::mpsc::Sender<(u64, Request)>,
     accounts: gtk::ListBox,
     detail: gtk::Box,
     cache_budget: Cell<Option<u64>>,
+    cache_dirty: Cell<bool>,
+    cache_submitted: Cell<Option<u64>>,
+    cache_edit_status: gtk::Label,
+    sync_status: gtk::Label,
+    control_result: gtk::Label,
+    pending_result: RefCell<Option<String>>,
+    control_serial: Cell<u64>,
+    inventory: OfflinePanel,
+    durable: DurablePanel,
     heading: gtk::Label,
     status: gtk::TextView,
     notice: gtk::Label,
@@ -53,6 +63,94 @@ struct Window {
     dismiss: gtk::Button,
     decision: RefCell<Option<Command>>,
     name_edits: RefCell<std::collections::HashMap<(String, String, bool), String>>,
+}
+
+// Bounded pages keep both widget work and accessibility trees independent of
+// total inventory size. Refresh never recreates controls or the selected row.
+const INVENTORY_PAGE: usize = 100;
+struct OfflinePanel {
+    folders: RefCell<HashMap<String, Vec<(String, String)>>>,
+    page: Cell<usize>,
+    exception_page: Cell<usize>,
+    rows: RefCell<Vec<(String, String)>>,
+    selected: RefCell<Option<String>>,
+    list: gtk::ListBox,
+    location: gtk::Label,
+    status: gtk::Label,
+    home: gtk::Button,
+    shared: gtk::Button,
+    drives: gtk::Button,
+    parent: gtk::Button,
+    browse: gtk::Button,
+    refresh: gtk::Button,
+    more: gtk::Button,
+    previous: gtk::Button,
+    next: gtk::Button,
+    previous_exception: gtk::Button,
+    next_exception: gtk::Button,
+    pin: gtk::Button,
+    unpin: gtk::Button,
+}
+
+impl OfflinePanel {
+    fn new(container: &gtk::Box) -> Self {
+        container.append(&label("Offline availability"));
+        container.append(&label("Choose an ordinary file, folder, or Drive shortcut. Folder intent includes future ordinary-file descendants; shortcut targets use only the originating account. Native Google documents remain browser-only. Unpinning permits cache eviction, never cloud deletion."));
+        let locations = buttons(container, &["My Drive", "Shared with you", "Shared Drives", "Parent folder", "Refresh folder", "Load more remote entries"]);
+        let location = label(""); container.append(&location);
+        location.update_property(&[gtk::accessible::Property::Description("Offline folder status")]);
+        let list = gtk::ListBox::new(); list.set_selection_mode(gtk::SelectionMode::Single);
+        list.update_property(&[gtk::accessible::Property::Label("Offline inventory")]);
+        let scroll = gtk::ScrolledWindow::builder().min_content_height(180).max_content_height(260).propagate_natural_height(true).hscrollbar_policy(gtk::PolicyType::Never).child(&list).build();
+        container.append(&scroll);
+        let pages = buttons(container, &["Previous inventory page", "Next inventory page"]);
+        let status = label("Select an item to see offline availability and exceptions.");
+        status.update_property(&[gtk::accessible::Property::Description("Offline item status")]);
+        container.append(&status);
+        let exceptions = buttons(container, &["Previous pin exceptions", "Next pin exceptions"]);
+        let actions = buttons(container, &["Browse selected folder", "Make available offline", "Remove offline pin"]);
+        Self { folders: RefCell::new(HashMap::new()), page: Cell::new(0), exception_page: Cell::new(0), rows: RefCell::new(Vec::new()), selected: RefCell::new(None),
+            list, location, status, home: locations[0].clone(), shared: locations[1].clone(), drives: locations[2].clone(), parent: locations[3].clone(), refresh: locations[4].clone(), more: locations[5].clone(),
+            previous: pages[0].clone(), next: pages[1].clone(), previous_exception: exceptions[0].clone(), next_exception: exceptions[1].clone(), browse: actions[0].clone(), pin: actions[1].clone(), unpin: actions[2].clone() }
+    }
+}
+
+const DURABLE_PAGE: usize = 20;
+struct DurablePanel {
+    pending_page: Cell<usize>,
+    pending_status: gtk::Label,
+    pending_previous: gtk::Button,
+    pending_next: gtk::Button,
+    pin_page: Cell<usize>,
+    pin_rows: RefCell<Vec<(String, String)>>,
+    pin_selected: RefCell<Option<String>>,
+    pins: gtk::ListBox,
+    pin_status: gtk::Label,
+    pin_previous: gtk::Button,
+    pin_next: gtk::Button,
+    unpin: gtk::Button,
+}
+
+impl DurablePanel {
+    fn new(container: &gtk::Box) -> Self {
+        container.append(&label("Pending operations — including items no longer in the mounted namespace"));
+        let pending_status = label("");
+        pending_status.update_property(&[gtk::accessible::Property::Description("Pending operation details")]);
+        container.append(&pending_status);
+        let pending = buttons(container, &["Previous pending operations", "Next pending operations"]);
+        container.append(&label("Retained offline pins — intent remains manageable when access or discovery is lost"));
+        let pins = gtk::ListBox::new(); pins.set_selection_mode(gtk::SelectionMode::Single);
+        pins.update_property(&[gtk::accessible::Property::Label("Retained offline pins")]);
+        let scroll = gtk::ScrolledWindow::builder().min_content_height(120).max_content_height(220).propagate_natural_height(true).hscrollbar_policy(gtk::PolicyType::Never).child(&pins).build();
+        container.append(&scroll);
+        let pin_status = label("Select a retained pin to inspect or remove its offline intent.");
+        pin_status.update_property(&[gtk::accessible::Property::Description("Retained pin status")]);
+        container.append(&pin_status);
+        let controls = buttons(container, &["Previous retained pins", "Next retained pins", "Remove retained offline pin"]);
+        Self { pending_page: Cell::new(0), pending_status, pending_previous: pending[0].clone(), pending_next: pending[1].clone(),
+            pin_page: Cell::new(0), pin_rows: RefCell::new(Vec::new()), pin_selected: RefCell::new(None), pins, pin_status,
+            pin_previous: controls[0].clone(), pin_next: controls[1].clone(), unpin: controls[2].clone() }
+    }
 }
 
 fn label(text: &str) -> gtk::Label {
@@ -126,15 +224,30 @@ fn deletion_review(review: &DeletionReview) -> String {
 }
 
 impl Window {
-    fn account(&self) -> Option<Account> {
+    fn account(&self) -> Option<Ref<'_, Account>> {
         let selected = self.selected.borrow();
-        self.snapshot.borrow().accounts.iter().find(|account| Some(&account.identity.id) == selected.as_ref()).cloned()
+        Ref::filter_map(self.snapshot.borrow(), |snapshot| snapshot.accounts.iter().find(|account| Some(&account.identity.id) == selected.as_ref())).ok()
     }
 
     fn send(self: &Rc<Self>, request: Request) {
         if self.busy.get() { return; }
-        match self.sender.try_send(request) {
-            Ok(()) => { self.busy.set(true); self.error.set_text(""); self.refresh(false); }
+        let result = match &request {
+            Request::Control(Command::PinFile { account_id, entry_id, pinned }) | Request::Control(Command::PinShortcut { account_id, entry_id, pinned }) => {
+                let retry = self.snapshot.borrow().accounts.iter().find(|account| &account.identity.id == account_id)
+                    .is_some_and(|account| account.pins.iter().any(|pin| &pin.entry_id == entry_id && matches!(pin.state, PinState::Error(_))));
+                Some(format!("{} for {entry_id}. This acknowledges offline intent only; completed availability is reported separately.",
+                    if !pinned { "Offline unpin accepted" } else if retry { "Offline retry accepted" } else { "Offline pin accepted" }))
+            }
+            _ => None,
+        };
+        let serial = self.control_serial.get() + 1;
+        match self.sender.try_send((serial, request)) {
+            Ok(()) => {
+                self.control_serial.set(serial);
+                *self.pending_result.borrow_mut() = result;
+                self.control_result.set_text(&format!("Applying control {}…", self.control_serial.get()));
+                self.busy.set(true); self.error.set_text(""); self.refresh(false);
+            }
             Err(_) => self.error.set_text("Engine control queue unavailable. Retry the engine connection."),
         }
     }
@@ -157,19 +270,83 @@ impl Window {
         self.bind(&self.retry, |ui| ui.send(Request::Retry));
         self.bind(&self.activate, |ui| {
             if let (Some(account), Some(cache_bytes)) = (ui.account(), ui.cache_bytes()) {
-                ui.send(Request::Control(Command::Activate { account_id: account.identity.id,
+                ui.cache_submitted.set(Some(cache_bytes));
+                ui.send(Request::Control(Command::Activate { account_id: account.identity.id.clone(),
                     mount_path: PathBuf::from(ui.mount.text().as_str()), cache_bytes, accept_deletion: ui.accept.is_active() }));
             }
         });
-        self.bind(&self.reconnect, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Connect { reconnect: Some(account.identity.id) })); } });
-        self.bind(&self.open, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::OpenStorage { account_id: account.identity.id })); } });
-        self.bind(&self.mount_drive, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Mount { account_id: account.identity.id })); } });
-        self.bind(&self.unmount, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Unmount { account_id: account.identity.id })); } });
-        self.bind(&self.sync, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::SyncNow { account_id: account.identity.id })); } });
+        self.bind(&self.reconnect, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Connect { reconnect: Some(account.identity.id.clone()) })); } });
+        self.bind(&self.open, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::OpenStorage { account_id: account.identity.id.clone() })); } });
+        self.bind(&self.mount_drive, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Mount { account_id: account.identity.id.clone() })); } });
+        self.bind(&self.unmount, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Unmount { account_id: account.identity.id.clone() })); } });
+        self.bind(&self.sync, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::SyncNow { account_id: account.identity.id.clone() })); } });
         self.bind(&self.save_cache, |ui| {
-            if let (Some(account), Some(cache_bytes)) = (ui.account(), ui.cache_bytes()) { ui.send(Request::Control(Command::SetCacheBudget { account_id: account.identity.id, cache_bytes })); }
+            if let (Some(account), Some(cache_bytes)) = (ui.account(), ui.cache_bytes()) {
+                ui.cache_submitted.set(Some(cache_bytes));
+                ui.send(Request::Control(Command::SetCacheBudget { account_id: account.identity.id.clone(), cache_bytes }));
+            }
         });
-        self.bind(&self.clean, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::CleanCache { account_id: account.identity.id })); } });
+        self.bind(&self.clean, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::CleanCache { account_id: account.identity.id.clone() })); } });
+        let weak = Rc::downgrade(self);
+        self.cache.connect_changed(move |_| {
+            if let Some(ui) = weak.upgrade() { if !ui.updating.get() {
+                ui.cache_dirty.set(true); ui.cache_submitted.set(None);
+                ui.cache_edit_status.set_text("Unsaved cache budget. Save to apply to this account; refresh will preserve this edit.");
+            } }
+        });
+        self.bind(&self.inventory.home, |ui| ui.navigate_root(None));
+        self.bind(&self.inventory.shared, |ui| ui.navigate_root(Some((SHARED_FOLDER_ID, "Shared with you"))));
+        self.bind(&self.inventory.drives, |ui| ui.navigate_root(Some((SHARED_DRIVES_ROOT, "Shared Drives"))));
+        self.bind(&self.inventory.parent, |ui| {
+            if let Some(account) = ui.account() {
+                if let Some(stack) = ui.inventory.folders.borrow_mut().get_mut(&account.identity.id) { stack.pop(); }
+            }
+            ui.inventory.page.set(0); *ui.inventory.selected.borrow_mut() = None;
+            ui.browse_folder(false); ui.refresh(false);
+        });
+        self.bind(&self.inventory.refresh, |ui| ui.browse_folder(false));
+        self.bind(&self.inventory.more, |ui| ui.browse_folder(true));
+        self.bind(&self.inventory.browse, |ui| {
+            if let Some(account) = ui.account() {
+                if let Some(entry) = ui.selected_entry(&account).filter(|entry| entry.is_folder()) {
+                    ui.inventory.folders.borrow_mut().entry(account.identity.id.clone()).or_default().push((entry.id.clone(), entry.name.clone()));
+                }
+            }
+            ui.inventory.page.set(0); *ui.inventory.selected.borrow_mut() = None;
+            ui.browse_folder(false); ui.refresh(false);
+        });
+        self.bind(&self.inventory.previous, |ui| { ui.inventory.page.set(ui.inventory.page.get().saturating_sub(1)); *ui.inventory.selected.borrow_mut() = None; ui.refresh(false); });
+        self.bind(&self.inventory.next, |ui| { ui.inventory.page.set(ui.inventory.page.get() + 1); *ui.inventory.selected.borrow_mut() = None; ui.refresh(false); });
+        self.bind(&self.inventory.previous_exception, |ui| { ui.inventory.exception_page.set(ui.inventory.exception_page.get().saturating_sub(1)); ui.refresh(false); });
+        self.bind(&self.inventory.next_exception, |ui| { ui.inventory.exception_page.set(ui.inventory.exception_page.get() + 1); ui.refresh(false); });
+        self.bind(&self.inventory.pin, |ui| ui.set_pin(true));
+        self.bind(&self.inventory.unpin, |ui| ui.set_pin(false));
+        self.bind(&self.durable.pending_previous, |ui| { ui.durable.pending_page.set(ui.durable.pending_page.get().saturating_sub(1)); ui.refresh(false); });
+        self.bind(&self.durable.pending_next, |ui| { ui.durable.pending_page.set(ui.durable.pending_page.get() + 1); ui.refresh(false); });
+        self.bind(&self.durable.pin_previous, |ui| { ui.durable.pin_page.set(ui.durable.pin_page.get().saturating_sub(1)); *ui.durable.pin_selected.borrow_mut() = None; ui.refresh(false); });
+        self.bind(&self.durable.pin_next, |ui| { ui.durable.pin_page.set(ui.durable.pin_page.get() + 1); *ui.durable.pin_selected.borrow_mut() = None; ui.refresh(false); });
+        self.bind(&self.durable.unpin, |ui| {
+            if let Some(account) = ui.account() {
+                if let Some(entry_id) = ui.durable.pin_selected.borrow().as_ref() {
+                    ui.send(Request::Control(Command::PinFile { account_id: account.identity.id.clone(), entry_id: entry_id.clone(), pinned: false }));
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.durable.pins.connect_row_selected(move |_, row| {
+            if let Some(ui) = weak.upgrade() { if !ui.updating.get() {
+                *ui.durable.pin_selected.borrow_mut() = row.and_then(|row| ui.durable.pin_rows.borrow().get(row.index() as usize).map(|row| row.0.clone()));
+                ui.refresh(false);
+            } }
+        });
+        let weak = Rc::downgrade(self);
+        self.inventory.list.connect_row_selected(move |_, row| {
+            if let Some(ui) = weak.upgrade() { if !ui.updating.get() {
+                *ui.inventory.selected.borrow_mut() = row.and_then(|row| ui.inventory.rows.borrow().get(row.index() as usize).map(|row| row.0.clone()));
+                ui.inventory.exception_page.set(0);
+                ui.refresh(false);
+            } }
+        });
         self.bind(&self.confirm, |ui| {
             let decision = ui.decision.borrow_mut().take();
             ui.confirmation.set_visible(false);
@@ -187,17 +364,148 @@ impl Window {
         let weak = Rc::downgrade(self);
         self.pause.connect_toggled(move |button| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.updating.get() && let Some(account) = ui.account() { ui.send(Request::Control(Command::SetPaused { account_id: account.identity.id, paused: button.is_active() })); }
+                if !ui.updating.get() && let Some(account) = ui.account() { ui.send(Request::Control(Command::SetPaused { account_id: account.identity.id.clone(), paused: button.is_active() })); }
             }
         });
         let weak = Rc::downgrade(self);
         self.offline.connect_toggled(move |button| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.updating.get() && let Some(account) = ui.account() { ui.send(Request::Control(Command::SetOffline { account_id: account.identity.id, offline: button.is_active() })); }
+                if !ui.updating.get() && let Some(account) = ui.account() { ui.send(Request::Control(Command::SetOffline { account_id: account.identity.id.clone(), offline: button.is_active() })); }
             }
         });
         let weak = Rc::downgrade(self);
         self.accept.connect_toggled(move |_| { if let Some(ui) = weak.upgrade() { if !ui.updating.get() { ui.refresh(false); } } });
+    }
+
+    fn folder(&self, account: &Account) -> (String, String) {
+        self.inventory.folders.borrow().get(&account.identity.id).and_then(|stack| stack.last()).cloned()
+            .unwrap_or_else(|| (account.identity.root_id.clone(), "My Drive".into()))
+    }
+
+    fn selected_entry<'a>(&self, account: &'a Account) -> Option<&'a Entry> {
+        let selected = self.inventory.selected.borrow();
+        let (folder, _) = self.folder(account);
+        account.listings.iter().find(|listing| listing.folder_id == folder)?.entries.iter().find(|entry| Some(&entry.id) == selected.as_ref())
+    }
+
+    fn navigate_root(self: &Rc<Self>, root: Option<(&str, &str)>) {
+        if let Some(account) = self.account() {
+            let stack = root.map(|(id, name)| vec![(id.into(), name.into())]).unwrap_or_default();
+            self.inventory.folders.borrow_mut().insert(account.identity.id.clone(), stack);
+        }
+        self.inventory.page.set(0); *self.inventory.selected.borrow_mut() = None;
+        self.browse_folder(false); self.refresh(false);
+    }
+
+    fn browse_folder(self: &Rc<Self>, more: bool) {
+        if let Some(account) = self.account() {
+            let (folder_id, _) = self.folder(&account);
+            self.send(Request::Control(Command::Browse { account_id: account.identity.id.clone(), folder_id, more }));
+        }
+    }
+
+    fn set_pin(self: &Rc<Self>, pinned: bool) {
+        if let Some(account) = self.account() {
+            if let Some(entry) = self.selected_entry(&account) {
+                let account_id = account.identity.id.clone(); let entry_id = entry.id.clone();
+                self.send(Request::Control(if entry.is_shortcut() { Command::PinShortcut { account_id, entry_id, pinned } }
+                    else { Command::PinFile { account_id, entry_id, pinned } }));
+            }
+        }
+    }
+
+    fn refresh_inventory(&self, account: &Account, selection_changed: bool, enabled: bool) {
+        let panel = &self.inventory;
+        if selection_changed { panel.page.set(0); *panel.selected.borrow_mut() = None; panel.rows.borrow_mut().clear(); }
+        let (folder, name) = self.folder(account);
+        let listing = account.listings.iter().find(|listing| listing.folder_id == folder);
+        let count = listing.map_or(0, |listing| listing.entries.len());
+        let page = panel.page.get().min(count.saturating_sub(1) / INVENTORY_PAGE); panel.page.set(page);
+        let start = page * INVENTORY_PAGE;
+        let entries = listing.map_or(&[][..], |listing| &listing.entries[start..(start + INVENTORY_PAGE).min(count)]);
+        let rows: Vec<_> = entries.iter().map(|entry| (entry.id.clone(), format!("{}\n{}", entry.name,
+            if entry.is_shortcut() { "Drive shortcut — target in this account" } else if entry.is_folder() { "Folder" }
+            else if entry.mime_type.starts_with("application/vnd.google-apps.") { "Google document — browser only" } else { "Ordinary file" }))).collect();
+        if selection_changed || rows != *panel.rows.borrow() {
+            while let Some(row) = panel.list.first_child() { panel.list.remove(&row); }
+            for (_, text) in &rows { let row = label(text); row.set_margin_top(6); row.set_margin_bottom(6); panel.list.append(&row); }
+            let selected = rows.iter().position(|row| Some(&row.0) == panel.selected.borrow().as_ref());
+            *panel.rows.borrow_mut() = rows;
+            if let Some(index) = selected { panel.list.select_row(panel.list.row_at_index(index as i32).as_ref()); }
+            else { *panel.selected.borrow_mut() = None; }
+        }
+        // Same-root navigation clears logical selection without changing rows.
+        if panel.selected.borrow().is_none() { panel.list.unselect_all(); }
+        panel.location.set_text(&format!("{name} — {} — entries {}–{} of {count}. Only this page is displayed.",
+            listing.map_or_else(|| "Not discovered; Refresh folder to load metadata".into(), |listing| format!("{:?}", listing.state)),
+            if count == 0 { 0 } else { start + 1 }, (start + INVENTORY_PAGE).min(count)));
+        let can_browse = enabled && account.activated;
+        for button in [&panel.home, &panel.shared, &panel.drives, &panel.refresh] { button.set_sensitive(can_browse); }
+        panel.parent.set_sensitive(can_browse && panel.folders.borrow().get(&account.identity.id).is_some_and(|stack| !stack.is_empty()));
+        panel.more.set_sensitive(can_browse && !account.work_offline && !account.needs_reconnect && listing.is_some_and(|listing| listing.next_page.is_some() || listing.replay_pending));
+        panel.previous.set_sensitive(page > 0);
+        panel.next.set_sensitive(start + INVENTORY_PAGE < count);
+        let entry = self.selected_entry(account);
+        panel.browse.set_sensitive(can_browse && entry.is_some_and(Entry::is_folder));
+        let pin = entry.and_then(|entry| account.pins.iter().find(|pin| pin.entry_id == entry.id));
+        let pinned = pin.is_some() || entry.is_some_and(|entry| account.pinned_shortcuts.contains(&entry.id));
+        let exception_count = pin.and_then(|pin| pin.progress.as_ref()).map_or(0, |progress| progress.exceptions.len());
+        let exception_page = panel.exception_page.get().min(exception_count.saturating_sub(1) / 40);
+        panel.exception_page.set(exception_page);
+        panel.previous_exception.set_sensitive(exception_page > 0);
+        panel.next_exception.set_sensitive((exception_page + 1) * 40 < exception_count);
+        let failed = pin.is_some_and(|pin| matches!(pin.state, PinState::Error(_)));
+        panel.pin.set_label(if failed { "Retry offline download" } else { "Make available offline" });
+        panel.pin.set_sensitive(can_browse && entry.is_some_and(|entry| entry.is_folder() || entry.is_shortcut() || !entry.mime_type.starts_with("application/vnd.google-apps.")) && (!pinned || failed));
+        panel.unpin.set_sensitive(can_browse && pinned);
+        let text = entry.map(|entry| offline_status(account, entry, exception_page)).unwrap_or_else(|| "Select an item to see offline availability and exceptions.".into());
+        if panel.status.text().as_str() != text { panel.status.set_text(&text); }
+    }
+
+    fn refresh_durable(&self, account: &Account, selection_changed: bool, enabled: bool) {
+        let panel = &self.durable;
+        if selection_changed {
+            panel.pending_page.set(0); panel.pin_page.set(0); *panel.pin_selected.borrow_mut() = None;
+        }
+        let count = account.namespace_changes.len();
+        let page = panel.pending_page.get().min(count.saturating_sub(1) / DURABLE_PAGE); panel.pending_page.set(page);
+        let first = page * DURABLE_PAGE;
+        let mut text = format!("Pending operations {}–{} of {count}. All remain pending until confirmed complete.\n", if count == 0 { 0 } else { first + 1 }, (first + DURABLE_PAGE).min(count));
+        for change in account.namespace_changes.iter().skip(first).take(DURABLE_PAGE) {
+            let _ = writeln!(text, "{} — {} — {}\n{}", change.entry_id, change.original.name,
+                match &change.desired { None => "Permanent deletion pending", Some(desired) if desired.is_folder() => "Folder rename/move pending", Some(_) => "File rename/move pending" },
+                change.error.as_deref().unwrap_or("Awaiting synchronization; not cloud completion"));
+        }
+        if panel.pending_status.text().as_str() != text { panel.pending_status.set_text(&text); }
+        panel.pending_previous.set_sensitive(page > 0);
+        panel.pending_next.set_sensitive(first + DURABLE_PAGE < count);
+        let count = account.pins.len();
+        let page = panel.pin_page.get().min(count.saturating_sub(1) / DURABLE_PAGE); panel.pin_page.set(page);
+        let first = page * DURABLE_PAGE;
+        let rows: Vec<_> = account.pins.iter().skip(first).take(DURABLE_PAGE).map(|pin| {
+            let metadata = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.cached_entries).chain(&account.shortcut_targets)
+                .chain(account.remote_files.iter().map(|file| &file.entry)).find(|entry| entry.id == pin.entry_id);
+            let kind = if account.pinned_shortcuts.contains(&pin.entry_id) { "Shortcut target" }
+                else if metadata.is_some_and(Entry::is_folder) || pin.progress.is_some() { "Folder" } else { "Ordinary file" };
+            (pin.entry_id.clone(), format!("{}\n{kind} — {}", pin.entry_id, metadata.map_or("Metadata unavailable; retained identity", |entry| entry.name.as_str())))
+        }).collect();
+        if selection_changed || rows != *panel.pin_rows.borrow() {
+            while let Some(row) = panel.pins.first_child() { panel.pins.remove(&row); }
+            for (_, text) in &rows { panel.pins.append(&label(text)); }
+            let selected = rows.iter().position(|row| Some(&row.0) == panel.pin_selected.borrow().as_ref());
+            *panel.pin_rows.borrow_mut() = rows;
+            if let Some(index) = selected { panel.pins.select_row(panel.pins.row_at_index(index as i32).as_ref()); }
+            else { *panel.pin_selected.borrow_mut() = None; }
+        }
+        if panel.pin_selected.borrow().is_none() { panel.pins.unselect_all(); }
+        panel.pin_previous.set_sensitive(page > 0);
+        panel.pin_next.set_sensitive(first + DURABLE_PAGE < count);
+        let selected = panel.pin_selected.borrow();
+        let pin = account.pins.iter().find(|pin| Some(&pin.entry_id) == selected.as_ref());
+        let text = pin.map(|pin| format!("{}\nAccount: {}\n{}\nRemoving offline intent permits eviction only; it never deletes cloud content or pending uploads. This action does not require current metadata, network access or permission to download.", pin.entry_id, account.identity.email, pin_state(&pin.state)))
+            .unwrap_or_else(|| format!("Retained pins {}–{} of {count}. Select a pin to inspect or remove its intent.", if count == 0 { 0 } else { first + 1 }, (first + DURABLE_PAGE).min(count)));
+        if panel.pin_status.text().as_str() != text { panel.pin_status.set_text(&text); }
+        panel.unpin.set_sensitive(enabled && pin.is_some());
     }
 
     fn refresh(self: &Rc<Self>, mut selection_changed: bool) {
@@ -232,7 +540,8 @@ impl Window {
         self.detail.set_visible(account.is_some());
         if let Some(account) = account {
             self.heading.set_text(&format!("{} — {}", account.identity.email, account.identity.name));
-            let status = account_status(account);
+            let summaries = self.summaries.borrow();
+            let status = snapshot.accounts.iter().position(|item| item.identity.id == account.identity.id).and_then(|index| summaries.get(index)).map(String::as_str).unwrap_or("");
             let buffer = self.status.buffer();
             if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).as_str() != status {
                 buffer.set_text(&status);
@@ -242,13 +551,17 @@ impl Window {
             self.actions.set_visible(account.activated);
             if selection_changed {
                 self.mount.set_text(&account.mount_path.to_string_lossy());
-                self.cache_budget.set(None);
+                self.cache_budget.set(None); self.cache_dirty.set(false); self.cache_submitted.set(None);
                 self.accept.set_active(false);
             }
+            if self.cache_submitted.get() == Some(account.cache_bytes) { self.cache_dirty.set(false); self.cache_submitted.set(None); }
             if self.cache_budget.get() != Some(account.cache_bytes) {
-                self.cache.set_text(&((account.cache_bytes.saturating_add(GIB - 1)) / GIB).to_string());
+                if !self.cache_dirty.get() { self.cache.set_text(&((account.cache_bytes.saturating_add(GIB - 1)) / GIB).to_string()); }
                 self.cache_budget.set(Some(account.cache_bytes));
             }
+            self.cache_edit_status.set_text(&if self.cache_dirty.get() {
+                format!("Unsaved cache budget; currently applied: {} bytes. Save to apply your edit. External changes do not replace this edit.", account.cache_bytes)
+            } else { format!("Applied to this account: {} bytes. Default for new accounts: 10 GiB.", account.cache_bytes) });
             self.activate.set_sensitive(enabled && self.accept.is_active());
             self.mount.set_sensitive(enabled);
             self.cache.set_sensitive(enabled);
@@ -259,7 +572,13 @@ impl Window {
             self.mount_drive.set_sensitive(enabled && !matches!(account.mount, MountState::Mounted | MountState::Mounting));
             self.unmount.set_sensitive(enabled && matches!(account.mount, MountState::Mounted));
             self.sync.set_sensitive(enabled && !account.work_offline && !account.needs_reconnect && !account.checking);
+            self.sync_status.set_text(if account.work_offline { "Sync now blocked: Work offline prohibits all new network access. Cached reads and durable local saves remain available." }
+                else if account.needs_reconnect { "Sync now blocked: reconnect this account. Pending work and cached contents are preserved." }
+                else if account.checking { "Sync now: checking remote metadata; pending uploads and pin requests are not proof of completion." }
+                else if account.paused { "Background paused: uploads, automatic checks and pin downloads are held. Explicit on-demand opens and Sync now metadata checks remain available." }
+                else { "Background running. Sync now requests a remote metadata check; completed uploads and offline availability are reported separately." });
             self.pause.set_active(account.paused);
+            self.pause.set_label(if account.paused { "Resume background work" } else { "Pause background work" });
             self.offline.set_active(account.work_offline);
             self.pause.set_sensitive(enabled);
             self.conflicts.set_sensitive(enabled && !account.work_offline && !account.needs_reconnect);
@@ -271,6 +590,8 @@ impl Window {
             self.save_cache.set_visible(account.activated);
             self.save_cache.set_sensitive(enabled);
             self.clean.set_sensitive(enabled);
+            self.refresh_inventory(account, selection_changed, enabled);
+            self.refresh_durable(account, selection_changed, enabled);
         }
         self.updating.set(false);
     }
@@ -424,31 +745,77 @@ fn account_status(account: &Account) -> String {
         glib::DateTime::from_unix_local(seconds as i64).and_then(|date| date.format("%Y-%m-%d %H:%M:%S %Z")).map(|date| date.to_string()).unwrap_or_else(|_| format!("Unix time {seconds}"))
     }).unwrap_or_else(|| "Not yet checked".into());
     let pending = account.uploads.iter().filter(|upload| upload.state != UploadState::Uploaded).count();
-    let mut text = format!("{}\nAuthentication: {}\n{}; {}\nRemote check: {}\nLast successful check: {last}\nMount location: {}\nCache budget: {} bytes; evictable: {} bytes; protected: {} bytes\nPending uploads: {pending}; namespace changes: {}; conflicts: {}\nDownloads: {}; cached: {}\n",
+    let mut text = format!("{}\nAuthentication: {}\n{}; {}\nRemote check: {}\nLast successful check: {last}\nMount location: {}\nCache budget: {} bytes; evictable: {} bytes; protected: {} bytes; reclaimable now: {} bytes\nPending uploads: {pending}; namespace changes: {}; conflicts: {}\nDownloads: {}; cached: {}; offline pins: {}\n",
         if account.activated { mount } else { "Pending activation review".into() },
         if account.needs_reconnect { "Reconnect Google required" } else { "Connected" },
         if account.paused { "Background paused" } else { "Background running" },
         if account.work_offline { "Work offline" } else { "Online" },
         if account.checking { "Checking…" } else { "Idle" }, account.mount_path.display(), account.cache_bytes,
-        account.cache_usage.evictable_bytes, account.cache_usage.protected_bytes, account.namespace_changes.len(), account.conflicts.len(),
+        account.cache_usage.evictable_bytes, account.cache_usage.protected_bytes, account.cache_usage.reclaimable_bytes,
+        account.namespace_changes.len(), account.conflicts.len(),
         account.downloads.iter().filter(|download| download.state == ContentState::Downloading).count(),
-        account.downloads.iter().filter(|download| matches!(download.state, ContentState::Cached { .. })).count());
-    if let Some(error) = &account.check_error { text.push_str(&format!("Check error: {error}\n")); }
-    if let Some(error) = &account.shared_drive_error { text.push_str(&format!("Shared Drives: {error}\n")); }
-    for listing in &account.listings { text.push_str(&format!("Discovery {}: {:?}; {} entries\n", listing.folder_id, listing.state, listing.entries.len())); }
-    for upload in &account.uploads {
-        if upload.state != UploadState::Uploaded { text.push_str(&format!("Upload {} ({} bytes): {:?}\n", upload.entry.name, upload.entry.size.as_deref().unwrap_or("unknown"), upload.state)); }
+        account.downloads.iter().filter(|download| matches!(download.state, ContentState::Cached { .. })).count(), account.pins.len());
+    if let Some(error) = &account.check_error { let _ = writeln!(text, "Check error: {error}"); }
+    if let Some(error) = &account.shared_drive_error { let _ = writeln!(text, "Shared Drives: {error}"); }
+    // Keep layout bounded, not just string construction: complete inventories and
+    // individual pin exceptions remain navigable in the metadata browser below.
+    let _ = writeln!(text, "Discovered folders: {}. Up to 20 current items per category are shown below; select an item for offline details.", account.listings.len());
+    for listing in account.listings.iter().filter(|listing| listing.state != crate::Discovery::Complete).take(20) { let _ = writeln!(text, "Discovery {}: {:?}; {} entries", listing.folder_id, listing.state, listing.entries.len()); }
+    for upload in account.uploads.iter().filter(|upload| upload.state != UploadState::Uploaded).take(20) {
+        let _ = writeln!(text, "Upload {} ({} bytes): {:?}", upload.entry.name, upload.entry.size.as_deref().unwrap_or("unknown"), upload.state);
     }
-    for change in &account.namespace_changes { if let Some(error) = &change.error { text.push_str(&format!("Pending {}: {error}\n", change.original.name)); } }
-    for conflict in &account.conflicts { text.push_str(&format!("Conflict {}: {} — preserved pending explicit resolution\n", conflict.entry_id, conflict.reason)); }
-    for (scope, error) in &account.discovery_holds { text.push_str(&format!("Held scope {scope}: {error}\n")); }
-    for download in &account.downloads { if let ContentState::Failed(error) = &download.state { text.push_str(&format!("Download {}: {error}\n", download.entry_id)); } }
-    for pin in &account.pins {
-        text.push_str(&format!("Offline pin {}: {:?}\n", pin.entry_id, pin.state));
+    if !account.namespace_changes.is_empty() { text.push_str("All namespace changes and their current errors are navigable in Pending operations below.\n"); }
+    for conflict in account.conflicts.iter().take(20) { let _ = writeln!(text, "Conflict {}: {} — preserved pending explicit resolution", conflict.entry_id, conflict.reason); }
+    for (scope, error) in account.discovery_holds.iter().take(20) { let _ = writeln!(text, "Held scope {scope}: {error}"); }
+    for download in account.downloads.iter().filter(|download| matches!(download.state, ContentState::Failed(_))).take(20) { if let ContentState::Failed(error) = &download.state { let _ = writeln!(text, "Download {}: {error}", download.entry_id); } }
+    for pin in account.pins.iter().filter(|pin| matches!(pin.state, PinState::Error(_))).take(20) { let _ = writeln!(text, "Offline pin {}: {}", pin.entry_id, pin_state(&pin.state)); }
+    text
+}
+
+fn pin_state(state: &PinState) -> String {
+    match state {
+        PinState::Queued => "Queued — offline intent saved, contents not yet available".into(),
+        PinState::Downloading { bytes, total } => format!("Downloading {bytes}/{total} bytes — partial contents are not available offline"),
+        PinState::Available { bytes } => format!("Available offline — {bytes} completed bytes"),
+        PinState::Error(error) => format!("Offline availability incomplete: {error}"),
+    }
+}
+
+fn offline_status(account: &Account, entry: &Entry, exception_page: usize) -> String {
+    let mut text = format!("{}\nAccount: {}\n", entry.name, account.identity.email);
+    if entry.is_folder() { text.push_str("Folder pin intent includes future ordinary-file descendants.\n"); }
+    if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == entry.id || upload.remote_id.as_deref() == Some(entry.id.as_str())) {
+        let _ = writeln!(text, "Upload: {:?}. Acknowledged local saves are durable pending work, not cloud completion.", upload.state);
+    }
+    if let Some(conflict) = account.conflicts.iter().find(|conflict| conflict.entry_id == entry.id) {
+        let _ = writeln!(text, "Conflict held: {}. Cached local contents are preserved pending explicit resolution.", conflict.reason);
+    }
+    if entry.is_shortcut() { text.push_str("Shortcut target uses only the originating account; no account switching.\n"); }
+    if !entry.is_folder() && !entry.is_shortcut() && entry.mime_type.starts_with("application/vnd.google-apps.") {
+        text.push_str("Native Google document: browser only; offline file pinning and editing are unsupported.\n");
+    }
+    if let Some(pin) = account.pins.iter().find(|pin| pin.entry_id == entry.id) {
+        let _ = writeln!(text, "{}", pin_state(&pin.state));
         if let Some(progress) = &pin.progress {
-            for exception in &progress.exceptions { text.push_str(&format!("Pin exception {}: {}\n", exception.entry_id, exception.reason)); }
+            let available = progress.entries.iter().filter(|entry| matches!(entry.state, PinState::Available { .. })).count();
+            let bytes = progress.entries.iter().fold(0u64, |sum, entry| sum.saturating_add(match entry.state { PinState::Available { bytes } | PinState::Downloading { bytes, .. } => bytes, _ => 0 }));
+            let _ = writeln!(text, "{available}/{} ordinary files available; {bytes} bytes downloaded; discovery {}; {} exceptions.", progress.entries.len(), if progress.discovery_complete { "complete" } else { "incomplete" }, progress.exceptions.len());
+            let first = exception_page * 40;
+            for exception in progress.exceptions.iter().skip(first).take(40) { let _ = writeln!(text, "Exception {}: {}", exception.entry_id, exception.reason); }
+            if progress.exceptions.len() > 40 { let _ = writeln!(text, "Showing exceptions {}–{} of {}. Previous/Next pin exceptions reads every retained exception.", first + 1, (first + 40).min(progress.exceptions.len()), progress.exceptions.len()); }
+        }
+        if account.work_offline { text.push_str("Work offline: further downloads blocked; existing availability above is unchanged.\n"); }
+        else if account.paused { text.push_str("Background paused: pin downloads held; explicit on-demand opens are allowed.\n"); }
+        else if account.needs_reconnect { text.push_str("Authentication required: reconnect to continue downloads.\n"); }
+    } else {
+        if let Some((parent, state)) = account.pins.iter().find_map(|pin| pin.progress.as_ref().and_then(|progress| progress.entries.iter().find(|item| item.entry_id == entry.id)).map(|item| (&pin.entry_id, &item.state))) {
+            let _ = writeln!(text, "Covered by folder/shortcut pin {parent}: {}. Unpin the parent to remove inherited protection, or add an independent pin here.", pin_state(state));
+        } else { text.push_str("Not pinned. Cached copies may be evicted; no continued offline guarantee.\n"); }
+        if let Some(download) = account.downloads.iter().find(|download| download.entry_id == entry.id && download.version == entry.version) {
+            let _ = writeln!(text, "Content: {:?}", download.state);
         }
     }
+    if let Some(error) = account.shortcut_errors.get(&entry.id) { let _ = writeln!(text, "Shortcut exception: {error}"); }
     text
 }
 
@@ -466,6 +833,7 @@ pub fn run(client: Client) -> Result<()> {
     root.append(&label("Up to four accounts. Closing this window leaves synchronization and pending work running.\nDisconnect is unavailable until pending-work-aware removal is implemented; no credentials or cached work are removed here."));
     let notice = label("Connecting to the background engine…"); root.append(&notice);
     let error = label(""); error.add_css_class("error"); root.append(&error);
+    let control_result = label(""); control_result.update_property(&[gtk::accessible::Property::Description("Control result")]); root.append(&control_result);
     let scroll = gtk::ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let accounts = gtk::ListBox::new(); accounts.set_selection_mode(gtk::SelectionMode::Single);
@@ -476,6 +844,7 @@ pub fn run(client: Client) -> Result<()> {
     heading.update_property(&[gtk::accessible::Property::Description("Selected account")]);
     let show_conflicts = gtk::Button::with_label("Show conflicts and naming"); detail.append(&show_conflicts);
     let navigation = described("", "Conflict navigation"); detail.append(&navigation);
+    let show_offline = gtk::Button::with_label("Show offline availability"); detail.append(&show_offline);
     let status = gtk::TextView::builder().editable(false).cursor_visible(false).wrap_mode(gtk::WrapMode::WordChar).build();
     let status_scroll = gtk::ScrolledWindow::builder().min_content_height(220).hscrollbar_policy(gtk::PolicyType::Never).child(&status).build();
     detail.append(&status_scroll);
@@ -496,6 +865,7 @@ pub fn run(client: Client) -> Result<()> {
     let cache = entry("Cache budget (GiB)"); field(&detail, "Cache budget (GiB)", &cache);
     detail.append(&label("The evictable budget excludes protected pins and pending uploads. Cache eviction never deletes cloud content."));
     let save_cache = gtk::Button::with_label("Save cache budget"); detail.append(&save_cache);
+    let cache_edit_status = label(""); cache_edit_status.update_property(&[gtk::accessible::Property::Description("Cache budget edit status")]); detail.append(&cache_edit_status);
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let reconnect = gtk::Button::with_label("Reconnect Google"); detail.append(&reconnect);
     let mut controls = vec![reconnect];
@@ -519,6 +889,21 @@ pub fn run(client: Client) -> Result<()> {
             }
         }
     });
+    let sync_status = label(""); sync_status.update_property(&[gtk::accessible::Property::Description("Sync availability")]); actions.append(&sync_status);
+    let inventory = OfflinePanel::new(&actions);
+    let durable = DurablePanel::new(&actions);
+    let target = inventory.status.downgrade();
+    let viewport = scroll.downgrade();
+    let contents = content.downgrade();
+    let navigation_result = control_result.downgrade();
+    show_offline.connect_clicked(move |_| {
+        if let (Some(target), Some(viewport), Some(contents)) = (target.upgrade(), viewport.upgrade(), contents.upgrade()) {
+            if let Some(bounds) = target.compute_bounds(&contents) {
+                viewport.vadjustment().set_value(f64::from(bounds.y()));
+                if let Some(result) = navigation_result.upgrade() { result.set_text("Offline availability shown. Selected item status and exceptions are below."); }
+            }
+        }
+    });
     detail.append(&actions); content.append(&detail); scroll.set_child(Some(&content)); root.append(&scroll);
     window.set_child(Some(&root));
     let close = gtk::Button::with_label("Close settings");
@@ -533,33 +918,39 @@ pub fn run(client: Client) -> Result<()> {
     let worker = tokio::spawn(async move {
         let initial = client.ensure_running().await;
         let mut connected = initial.is_ok();
-        let send = |result: Result<Snapshot>, action| updates.send(match result { Ok(state) => Update::State(state, action), Err(error) => Update::Error(format!("{error:#}")) });
-        if send(initial, true).is_err() { return; }
+        // Build unbounded-inventory summaries off the GTK thread. Widgets only
+        // render bounded text and the currently visible metadata page.
+        let send = |result: Result<Snapshot>, action| updates.send(match result { Ok(state) => {
+            let summaries = state.accounts.iter().map(account_status).collect(); Update::State(state, summaries, action)
+        }, Err(error) => Update::Error(format!("{error:#}"), action) });
+        if send(initial, None).is_err() { return; }
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
                 request = requests.recv() => {
-                    let Some(request) = request else { break; };
+                    let Some((serial, request)) = request else { break; };
                     let result = match request { Request::Control(command) => client.request(command).await, Request::Retry => client.ensure_running().await };
                     connected = result.is_ok() || connected;
                     let failed = result.is_err();
-                    if send(result, true).is_err() { break; }
+                    if send(result, Some(serial)).is_err() { break; }
                     if failed {
                         let current = client.request(Command::Snapshot).await;
                         connected = current.is_ok();
-                        if let Ok(snapshot) = current { if send(Ok(snapshot), false).is_err() { break; } }
+                        if let Ok(snapshot) = current { if send(Ok(snapshot), None).is_err() { break; } }
                     }
                 }
                 _ = interval.tick(), if connected => {
                     let result = client.request(Command::Snapshot).await;
                     connected = result.is_ok();
-                    if send(result, false).is_err() { break; }
+                    if send(result, None).is_err() { break; }
                 }
             }
         }
     });
     let ui = Rc::new(Window {
-        snapshot: RefCell::new(Snapshot::default()), selected: RefCell::new(None), identities: RefCell::new(Vec::new()), updating: Cell::new(false), busy: Cell::new(false), ready: Cell::new(false), cache_budget: Cell::new(None), sender,
+        snapshot: RefCell::new(Snapshot::default()), summaries: RefCell::new(Vec::new()), selected: RefCell::new(None), identities: RefCell::new(Vec::new()), updating: Cell::new(false), busy: Cell::new(false), ready: Cell::new(false), cache_budget: Cell::new(None), cache_dirty: Cell::new(false), cache_submitted: Cell::new(None), cache_edit_status, sync_status, inventory, sender,
+        durable,
+        control_result, pending_result: RefCell::new(None), control_serial: Cell::new(0),
         accounts, detail, heading, status, notice, error,
         connect: toolbar[0].clone(), cancel: toolbar[1].clone(), retry: toolbar[2].clone(), review, mount, cache, accept, activate, actions,
         conflicts, names, blocked, conflict_state: RefCell::new(Vec::new()), name_state: RefCell::new(Vec::new()), confirmation, confirmation_text,
@@ -571,8 +962,21 @@ pub fn run(client: Client) -> Result<()> {
     let updater = glib::timeout_add_local(Duration::from_millis(50), move || {
         while let Ok(update) = receiver.try_recv() {
             match update {
-                Update::State(snapshot, action) => { *ui.snapshot.borrow_mut() = snapshot; ui.ready.set(true); if action { ui.busy.set(false); ui.error.set_text(""); } }
-                Update::Error(error) => { ui.busy.set(false); ui.decision.borrow_mut().take(); ui.confirmation.set_visible(false); ui.error.set_text(&format!("Action/engine error: {error}. Nothing is retried automatically. Review the current states or refresh the folder after correcting the cause.")); }
+                Update::State(snapshot, summaries, action) => {
+                    *ui.snapshot.borrow_mut() = snapshot; *ui.summaries.borrow_mut() = summaries; ui.ready.set(true);
+                    if let Some(serial) = action.filter(|serial| *serial == ui.control_serial.get()) {
+                        ui.busy.set(false); ui.error.set_text("");
+                        ui.control_result.set_text(&format!("Control {serial}: {}", ui.pending_result.borrow_mut().take().unwrap_or_else(|| "Control applied; remote completion and offline availability are reported separately.".into())));
+                    }
+                }
+                Update::Error(error, action) => {
+                    if let Some(serial) = action.filter(|serial| *serial == ui.control_serial.get()) {
+                        ui.busy.set(false); ui.pending_result.borrow_mut().take();
+                        ui.control_result.set_text(&format!("Control {serial} failed; inspect the action error and retry after correcting its cause."));
+                    }
+                    ui.decision.borrow_mut().take(); ui.confirmation.set_visible(false);
+                    ui.error.set_text(&format!("Action/engine error: {error}. Nothing is retried automatically. Review the current states or refresh the folder after correcting the cause."));
+                }
             }
             ui.refresh(false);
         }

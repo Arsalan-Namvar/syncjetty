@@ -43,6 +43,7 @@ drop(engine);let restored=Engine::open(&temp.path().join("state"),Dependencies{d
 let temp=tempfile::tempdir().unwrap();let provider=Arc::new(Provider(Mutex::new(vec![entry("a","same","text/plain"),entry("b","same","text/plain")])));let engine=Engine::open(&temp.path().join("state"),Dependencies{drive:provider.clone(),credentials:Arc::new(Vault::default())}).unwrap();
 engine.command(Command::Connect{reconnect:None}).await.unwrap();support::settled(&engine).await;engine.command(Command::Activate{account_id:"account".into(),mount_path:temp.path().join("mount"),cache_bytes:DEFAULT_CACHE_BYTES,accept_deletion:true}).await.unwrap();support::settled(&engine).await;
 for _ in 0..200{if matches!(engine.command(Command::Snapshot).await.unwrap().accounts[0].mount,MountState::Mounted){break}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}support::settled(&engine).await;
+engine.command(Command::Browse{account_id:"account".into(),folder_id:"root".into(),more:false}).await.unwrap();support::settled(&engine).await;
 let reviewed=engine.command(Command::Snapshot).await.unwrap().accounts[0].listings[0].entries.iter().find(|entry|entry.id=="a").unwrap().clone();
 provider.0.lock().unwrap().iter_mut().find(|entry|entry.id=="a").unwrap().version=Some("2".into());
 engine.command(Command::Browse{account_id:"account".into(),folder_id:"root".into(),more:false}).await.unwrap();support::settled(&engine).await;

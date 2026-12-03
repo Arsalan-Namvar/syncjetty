@@ -11,8 +11,8 @@ import os
 import pathlib
 import pty
 import select
-import signal
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -99,8 +99,9 @@ def text(node):
 
 
 class Window:
-    def __init__(self, process):
+    def __init__(self, process, capture_dir):
         self.process = process
+        self.capture_dir = capture_dir
         self.root = until("Syncjetty Settings accessible window", self.locate)
 
     def locate(self):
@@ -119,12 +120,32 @@ class Window:
              and node.get_role() != Atspi.Role.TABLE_CELL
              and (name not in ("Mount location", "Cache budget (GiB)") or node.get_editable_text_iface())), None))
 
-    def click(self, name):
+    def click(self, name, already_completed=None):
+        # AT-SPI do_action only queues GTK activation. Serialize actual daemon
+        # controls on their numbered response acknowledgement, not persistence
+        # observed through a separate IPC client or a transient toggle state.
+        engine_control = name in {
+            "Connect Google", "Cancel sign-in", "Retry engine connection", "Activate account", "Reconnect Google",
+            "Open streamed storage", "Mount drive", "Safely unmount", "Sync now", "Clean evictable cache", "Save cache budget",
+            "Pause background work", "Resume background work", "Work offline", "My Drive", "Shared with you", "Shared Drives",
+            "Parent folder", "Refresh folder", "Load more remote entries", "Browse selected folder",
+            "Make available offline", "Retry offline download", "Remove offline pin", "Remove retained offline pin",
+        }
+        previous = text(self.find("Control result")) if engine_control else None
+        previous_error = text(self.find("Action error")) if engine_control else None
+        completed_without_action = False
         def activate():
+            nonlocal completed_without_action
+            if already_completed is not None and already_completed():
+                completed_without_action = True
+                return True
             node = self.find(name)
             ancestor = node
             while ancestor is not None:
                 states = ancestor.get_state_set()
+                # GTK4 exposes ENABLED=false even for operable widgets. Its
+                # SENSITIVE state reflects each widget's own sensitivity, so
+                # include widget ancestors but stop before application/root.
                 if not states.contains(Atspi.StateType.SENSITIVE):
                     return False
                 if ancestor == self.root:
@@ -135,6 +156,20 @@ class Window:
             assert action.do_action(0), f"Accessible action failed: {name!r}"
             return True
         until(f"enabled action {name!r}", activate)
+        if engine_control and not completed_without_action:
+            def completed():
+                if already_completed is not None and already_completed():
+                    return True
+                # Cache-budget validation can reject before any daemon request.
+                # A newly displayed local error is an actual completed action,
+                # not a successful command; the scenario still asserts its
+                # exact error and unchanged durable state.
+                error = text(self.find("Action error"))
+                if name in {"Save cache budget", "Activate account"} and error != previous_error and error.startswith("Cache budget must be positive"):
+                    return True
+                current = text(self.find("Control result"))
+                return current != previous and current.startswith("Control ") and not current.startswith("Applying control")
+            until(f"GTK control completion or local rejection for {name!r}", completed)
 
     def fill(self, name, value):
         node = self.find(name)
@@ -173,6 +208,56 @@ class Window:
         until(f"selected detail heading {email}", lambda:
               email in text(self.find("Selected account")))
 
+    def select_item(self, name, inventory="Offline inventory", status="Offline item status"):
+        def select_row():
+            inventory_node = self.find(inventory)
+            for node in walk(inventory_node):
+                if node.get_name().split("\n", 1)[0] != name:
+                    continue
+                row = node
+                while row and row != inventory_node:
+                    parent = row.get_parent()
+                    if row.get_role() == Atspi.Role.LIST_ITEM:
+                        return parent.get_selection_iface().select_child(row.get_index_in_parent())
+                    row = parent
+            return False
+        until(f"select offline item {name!r}", select_row)
+        self.label_contains(status, name)
+
+    def paused(self, paused):
+        self.click("Pause background work" if paused else "Resume background work")
+        until("background mode label", lambda: self.find(
+            "Resume background work" if paused else "Pause background work").get_state_set().contains(
+                Atspi.StateType.PRESSED) == paused)
+
+    def capture(self, backend, name):
+        output = os.environ.get("SYNCJETTY_SETTINGS_SCREENSHOTS")
+        if not output:
+            return
+        path = pathlib.Path(output).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        # GTK's AT-SPI backend does not implement Component.scroll_to. Use the
+        # application's real section navigation and wait for its callback.
+        self.click("Show offline availability")
+        self.label_contains("Control result", "Offline availability shown")
+        # Render the fixture's own GTK tree, never pixels from the user's desktop.
+        name = f"ticket-23-{backend}-{name}.png"
+        destination = self.capture_dir / name
+        error = self.capture_dir / "error"
+        error.unlink(missing_ok=True)
+        temporary = self.capture_dir / ".request-pending"
+        temporary.write_text(name)
+        temporary.replace(self.capture_dir / "request")
+
+        def captured():
+            assert self.process.poll() is None, "GTK exited during surface capture"
+            assert not error.exists(), error.read_text() if error.exists() else ""
+            return destination.exists() and destination.stat().st_size > 0
+
+        until("fixture GTK surface rendered", captured)
+        destination = pathlib.Path(shutil.copyfile(destination, path / name))
+        print(f"SCREENSHOT {destination}", flush=True)
+
 
     def label_contains(self, label, fragment):
         return until(f"{label!r} contains {fragment!r}", lambda:
@@ -190,7 +275,9 @@ class Window:
 
 def launch(env, role, log, terminal=False):
     command = [EXE, "--exact", "graphical_settings_on_real_desktop", "--nocapture"]
-    child_env = dict(env, SYNCJETTY_SETTINGS_CHILD=role)
+    child_env = dict(env, SYNCJETTY_SETTINGS_CHILD=role, RUST_BACKTRACE="1")
+    log.write(f"\n--- launching {role} child ---\n".encode())
+    log.flush()
     if terminal:
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 180, 0, 0))
@@ -274,6 +361,238 @@ def terminal_conflict(env, log):
         os.close(master)
 
 
+def terminal_pin(env, log):
+    process, master = launch(env, "tui", log, terminal=True)
+    buffer = bytearray()
+
+    def expect(needle):
+        def received():
+            if select.select([master], [], [], 0.02)[0]:
+                try:
+                    buffer.extend(os.read(master, 65536))
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+            assert process.poll() is None, repr(buffer)
+            if needle.encode() in buffer:
+                target = needle.encode()
+                del buffer[:buffer.index(target) + len(target)]
+                return True
+            return False
+        until(f"TUI pin state {needle!r}", received)
+
+    try:
+        expect("alice@example.test")
+        expect("available offline")
+        os.write(master, b"u")
+        until("TUI unpins GTK file", lambda: not any(p["entry_id"] == "file" for p in account(pathlib.Path(env["SYNCJETTY_SETTINGS_ROOT"]), "alice")["pins"]))
+        # Engine persistence precedes the TUI response/render. Its p key toggles
+        # based on the displayed snapshot; wait until that surface has consumed
+        # the unpin before asking it to pin again.
+        expect("file.bin | cached:")
+        os.write(master, b"p")
+        expect("available offline")
+        until("TUI repins completed ordinary file", lambda: available(pathlib.Path(env["SYNCJETTY_SETTINGS_ROOT"]), "file"))
+        os.write(master, b"b")
+        root = pathlib.Path(env["SYNCJETTY_SETTINGS_ROOT"])
+        wait_account(root, "alice", lambda a: a["paused"])
+        expect("Paused - b Resume")
+        os.write(master, b"o")
+        wait_account(root, "alice", lambda a: a["work_offline"])
+        expect("Work offline - o reconnects network")
+        os.write(master, b"q")
+        # A PTY is bounded: the TUI redraws periodically and synchronously
+        # flushes stdout before polling keys. Keep consuming real output while
+        # awaiting shutdown, as a terminal emulator would, rather than blocking
+        # on wait() with an unread output queue.
+        def exited():
+            if select.select([master], [], [], 0.02)[0]:
+                try:
+                    log.write(os.read(master, 65536))
+                    log.flush()
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+            return process.poll() is not None
+        until("TUI exits after q", exited)
+        assert process.returncode == 0
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=TIMEOUT)
+        os.close(master)
+
+
+def pin(root, identity, entry):
+    return next((value for value in account(root, identity)["pins"] if value["entry_id"] == entry), None)
+
+
+def available(root, entry):
+    value = pin(root, "alice", entry)
+    return value and isinstance(value["state"], dict) and "Available" in value["state"]
+
+
+def network(root, identity="alice"):
+    path = root / "network"
+    return [line for line in path.read_text().splitlines() if line.startswith(identity + " ")] if path.exists() else []
+
+
+def exercise_offline(window, root, env, log, backend, mount):
+    # Real mounted reads must be possible while background downloads are held.
+    window.paused(True)
+    wait_account(root, "alice", lambda a: a["paused"] and not a["checking"])
+    window.select_item("on-demand.bin")
+    window.click("Make available offline")
+    until("paused pin stays queued", lambda: pin(root, "alice", "demand"))
+    checks = len([line for line in network(root) if " changes " in line])
+    window.click("Sync now")
+    wait_account(root, "alice", lambda a: not a["checking"] and a["last_successful_check"] is not None)
+    until("explicit paused check reaches provider", lambda: len([line for line in network(root) if " changes " in line]) > checks)
+    assert not any("download demand" in line for line in network(root)), "Paused background pin downloaded contents"
+    window.label_contains("Account status", "Last successful check")
+    before = len([line for line in network(root) if " download demand" in line])
+    assert (mount / "on-demand.bin").read_bytes() == b"alice/demand: offline bytes\0\xc3\xbf\n"
+    assert len([line for line in network(root) if " download demand" in line]) == before + 1
+    window.label_contains("Offline item status", "available offline")
+    assert account(root, "alice")["paused"], "On-demand open resumed background work"
+    window.click("Remove offline pin")
+    until("on-demand file unpinned", lambda: pin(root, "alice", "demand") is None)
+
+    window.select_item("Archive")
+    window.click("Make available offline")
+    window.label_contains("Offline item status", "future ordinary-file descendants")
+    assert not available(root, "archive"), "Queued folder intent claimed offline completion"
+    window.paused(False)
+    until("folder pinned with exact completed contents", lambda: available(root, "archive"))
+    assert (mount / "Archive/leaf.bin").read_bytes() == b"alice/leaf: offline bytes\0\xc3\xbf\n"
+    window.label_contains("Offline item status", "1/1 ordinary files available")
+    (root / "future").touch()
+    window.click("Sync now")
+    until("future descendant automatically protected and downloaded", lambda:
+          any(e["entry_id"] == "future" and "Available" in e["state"] for e in pin(root, "alice", "archive")["progress"]["entries"]))
+    assert (mount / "Archive/future.bin").read_bytes() == b"alice/future: offline bytes\0\xc3\xbf\n"
+    window.label_contains("Offline item status", "2/2 ordinary files available")
+
+    window.select_item("Target shortcut")
+    window.click("Make available offline")
+    until("shortcut target pinned", lambda: available(root, "link"))
+    assert (mount / "Target shortcut").read_bytes() == b"alice/target: offline bytes\0\xc3\xbf\n"
+    assert any("alice shortcut link" == line for line in network(root))
+    window.label_contains("Offline item status", "originating account")
+
+    window.select_item("Mixed exceptions")
+    window.click("Make available offline")
+    until("recursive pin records native, permission and cycle exceptions", lambda:
+          (value := pin(root, "alice", "mixed")) and value["progress"] and
+          {"doc", "denied", "cycle"}.issubset({e["entry_id"] for e in value["progress"]["exceptions"]}))
+    window.label_contains("Offline item status", "browser only")
+    window.label_contains("Offline item status", "permission")
+    window.label_contains("Offline item status", "cycle")
+    assert not available(root, "mixed")
+    assert not any("download doc" in line for line in network(root)), "Native document exported as offline file"
+    window.click("Browse selected folder")
+    window.select_item("Browser document")
+    window.label_contains("Offline item status", "browser only")
+    assert not window.find("Make available offline").get_state_set().contains(Atspi.StateType.SENSITIVE)
+    window.click("Parent folder")
+
+    (root / "low-space").touch()
+    window.select_item("low-space.bin")
+    window.click("Make available offline")
+    until("low space retained as pin failure", lambda:
+          (value := pin(root, "alice", "space")) and "Error" in value["state"])
+    window.label_contains("Offline item status", "space")
+    window.label_contains("Account status", "space")
+    assert not any("download space" in line for line in network(root)), "Low-space download was admitted"
+    window.paused(True)
+    (root / "low-space").unlink()
+    window.click("Retry offline download")
+    # A paused retry acknowledges intent but retains the previous download error
+    # until actual work resumes. Wait for this GTK control's daemon response,
+    # not a transient Queued state or AT-SPI's asynchronous action submission.
+    window.label_contains("Control result", "Offline retry accepted for space")
+    window.paused(False)
+    until("space-recovered pin completed", lambda: available(root, "space"))
+
+    (root / "hold-download").touch()
+    window.select_item("slow.bin")
+    window.click("Make available offline")
+    window.label_contains("Offline item status", "downloading")
+    window.label_contains("Offline item status", "5/")
+    assert not available(root, "slow")
+    # GTK remains usable, and an external budget update cannot replace an edit.
+    window.fill("Cache budget (GiB)", "7")
+    request(root, {"SetCacheBudget": {"account_id": "alice", "cache_bytes": 5 * GIB}})
+    window.label_contains("Cache budget edit status", "unsaved")
+    assert text(window.find("Cache budget (GiB)")) == "7", "Refresh erased the user's active edit"
+    (root / "hold-download").unlink()
+    until("slow transfer completed", lambda: available(root, "slow"))
+    window.label_contains("Offline item status", "available offline")
+    window.click("Save cache budget")
+    wait_account(root, "alice", lambda a: a["cache_bytes"] == 7 * GIB)
+
+    window.select_item("file.bin")
+    window.click("Make available offline")
+    until("ordinary pin complete", lambda: available(root, "file"))
+    terminal_pin(env, log)
+    # External TUI mode changes must reach the GTK snapshot before reading or
+    # conditionally toggling its native controls.
+    window.label_contains("Account status", "Work offline")
+    until("GTK reflects external pause", lambda:
+          window.find("Resume background work").get_state_set().contains(Atspi.StateType.PRESSED))
+    window.label_contains("Offline item status", "available offline")
+    assert window.find("Resume background work").get_state_set().contains(Atspi.StateType.PRESSED)
+    window.check("Work offline", True)
+    wait_account(root, "alice", lambda a: a["work_offline"] and not a["checking"])
+    assert not window.find("Sync now").get_state_set().contains(Atspi.StateType.SENSITIVE)
+    window.label_contains("Sync availability", "Work offline")
+    # Allow already-started requests to settle; then prove exact local reads and
+    # no provider calls, including from the shortcut's mount path.
+    observed = [None, time.monotonic()]
+    def settled():
+        current = network(root)
+        if current != observed[0]:
+            observed[:] = [current, time.monotonic()]
+        return time.monotonic() - observed[1] > 0.6
+    until("already-started provider calls settled", settled)
+    before = network(root)
+    window.click("Clean evictable cache")
+    assert (mount / "file.bin").read_bytes() == b"alice: streamed bytes\0\xc3\xbf\n"
+    assert (mount / "Archive/future.bin").read_bytes() == b"alice/future: offline bytes\0\xc3\xbf\n"
+    assert (mount / "Target shortcut").read_bytes() == b"alice/target: offline bytes\0\xc3\xbf\n"
+    # Unpinning both kinds is retention-only. Repinning completed cached targets
+    # while offline must preserve exact bytes without any provider operation.
+    window.select_item("Target shortcut")
+    window.click("Remove offline pin")
+    until("shortcut unpinned", lambda: pin(root, "alice", "link") is None)
+    assert (mount / "Target shortcut").read_bytes() == b"alice/target: offline bytes\0\xc3\xbf\n"
+    window.click("Make available offline")
+    until("cached shortcut repinned offline", lambda: available(root, "link"))
+    window.select_item("Archive")
+    window.click("Remove offline pin")
+    until("folder unpinned", lambda: pin(root, "alice", "archive") is None)
+    window.click("Make available offline")
+    until("cached folder repinned offline", lambda: available(root, "archive"))
+    try:
+        (mount / "on-demand.bin").read_bytes()
+        raise AssertionError("Evicted uncached offline open returned contents")
+    except OSError:
+        pass
+    assert network(root) == before, "Work offline allowed new provider access"
+    assert not any("MUTATION" in line for line in network(root)), "Cache eviction mutated remote contents"
+    state = account(root, "alice")
+    assert state["cache_usage"]["protected_bytes"] > 0
+    window.label_contains("Account status", "protected")
+    window.select_item("Mixed exceptions")
+    window.capture(backend, "offline-pins")
+    window.check("Work offline", False)
+    wait_account(root, "alice", lambda a: not a["work_offline"])
+    window.paused(False)
+    window.fill("Cache budget (GiB)", "4")
+    window.click("Save cache budget")
+    wait_account(root, "alice", lambda a: a["cache_bytes"] == 4 * GIB)
+
+
 def exercise(backend):
     root = BASE / backend
     root.mkdir()
@@ -290,11 +609,16 @@ def exercise(backend):
     env = dict(os.environ, GDK_BACKEND=backend, GTK_A11Y="atspi", NO_AT_BRIDGE="0",
                XDG_RUNTIME_DIR=str(root / "runtime"), XDG_STATE_HOME=str(root / "state"),
                SYNCJETTY_SETTINGS_ROOT=str(root), PATH=str(binary) + os.pathsep + os.environ["PATH"])
+    capture_dir = root / "captures"
+    capture_dir.mkdir(mode=0o700)
+    env["SYNCJETTY_SETTINGS_CAPTURE_DIR"] = str(capture_dir)
     if backend == "wayland":
         display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
         env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
     processes = []
     log_path = root / "desktop.log"
+    window = None
+    failed = False
     try:
         with log_path.open("wb") as log:
             daemon = launch(env, "daemon", log)
@@ -302,7 +626,7 @@ def exercise(backend):
             until("isolated IPC daemon", lambda: request(root))
             window_process = launch(env, "window", log)
             processes.append(window_process)
-            window = Window(window_process)
+            window = Window(window_process, capture_dir)
 
             def authorize(identity):
                 (root / "next-identity").write_text(identity)
@@ -326,6 +650,7 @@ def exercise(backend):
                 if node.get_text_iface()))
             window.fill("Mount location", populated)
             window.fill("Cache budget (GiB)", "2")
+            (root / "large-inventory").touch()
             activation = window.find("Activate account")
             if activation.get_state_set().contains(Atspi.StateType.SENSITIVE):
                 window.click("Activate account")
@@ -342,6 +667,18 @@ def exercise(backend):
             wait_account(root, "alice", lambda a: a["mount"] == "Mounted")
             assert account(root, "alice")["cache_bytes"] == 2 * GIB
             window.label_contains("Account status", "mounted")
+            until("large controlled inventory discovered", lambda: any(len(listing["entries"]) >= 2000 for listing in account(root, "alice")["listings"]))
+            window.click("Show offline availability")
+            assert window.find("Offline inventory").get_child_count() <= 100, "GTK materialized the entire inventory"
+            window.click("Next inventory page")
+            window.label_contains("Offline folder status", "101–200")
+            window.fill("Cache budget (GiB)", "6")
+            window.click("Previous inventory page")
+            assert text(window.find("Cache budget (GiB)")) == "6", "Inventory refresh reset an active edit"
+            window.fill("Cache budget (GiB)", "2")
+            window.click("Save cache budget")
+            wait_account(root, "alice", lambda a: a["cache_bytes"] == 2 * GIB)
+            (root / "large-inventory").unlink()
             mounted_file = alice_mount / "file.bin"
             assert until("actual alice streamed bytes", lambda: mounted_file.read_bytes()) == "alice: streamed bytes\0ÿ\n".encode()
             window.click("Open streamed storage")
@@ -359,6 +696,7 @@ def exercise(backend):
             terminal_cache(env, log, 3 * GIB)
             wait_account(root, "alice", lambda a: a["cache_bytes"] == 4 * GIB)
             until("GTK reflects TUI cache edit", lambda: text(window.find("Cache budget (GiB)")) == "4")
+            exercise_offline(window, root, env, log, backend, alice_mount)
 
             for identity in ("bob", "carol", "dave"):
                 authorize(identity)
@@ -372,24 +710,35 @@ def exercise(backend):
             assert (root / "authorizations").read_bytes() == authorization_log, "Fifth sign-in reached Google"
             window.select_account("bob")
             bob_mount = root / "bob-drive"
+            assert text(window.find("Cache budget (GiB)")) == "10", "New account lost the 10 GiB default"
             window.fill("Mount location", bob_mount)
             window.fill("Cache budget (GiB)", "1")
             window.check("I understand permanent automatic deletion", True)
             window.click("Activate account")
             wait_account(root, "bob", lambda a: a["mount"] == "Mounted")
             assert until("actual bob streamed bytes", lambda: (bob_mount / "file.bin").read_bytes()) == b"bob: streamed bytes\0\xc3\xbf\n"
-            window.check("Pause background work", True)
+            window.paused(True)
             wait_account(root, "bob", lambda a: a["paused"])
             assert not account(root, "alice")["paused"]
             assert account(root, "alice")["cache_bytes"] == 4 * GIB
             assert account(root, "bob")["cache_bytes"] == GIB
             assert not account(root, "carol")["activated"]
+            assert not account(root, "bob")["pins"], "Alice's pin intent leaked to another native identity"
+            assert not account(root, "bob")["pinned_shortcuts"]
 
             window.select_account("alice")
             (root / "revoked-alice").touch()
-            window.click("Sync now")
+            # Automatic synchronization can discover revoked authorization
+            # before GTK dispatches Sync now. In that case the real operation
+            # is already blocked and Reconnect is the correct next control;
+            # do not wait forever for a button correctly made insensitive.
+            window.click("Sync now", already_completed=lambda: account(root, "alice")["needs_reconnect"])
             wait_account(root, "alice", lambda a: a["needs_reconnect"])
             window.label_contains("Account status", "reconnect")
+            assert not account(root, "alice")["work_offline"]
+            assert not account(root, "bob")["needs_reconnect"], "Alice authorization failure leaked to Bob"
+            assert not window.find("Sync now").get_state_set().contains(Atspi.StateType.SENSITIVE)
+            window.label_contains("Sync availability", "reconnect")
             (root / "next-identity").write_text("alice")
             window.click("Reconnect Google")
             wait_account(root, "alice", lambda a: not a["needs_reconnect"] and not request(root)["authorizing"])
@@ -421,12 +770,31 @@ def exercise(backend):
             window.check("Work offline", True)
             wait_account(root, "alice", lambda a: a["work_offline"])
             assert not account(root, "bob")["work_offline"]
+            assert (alice_mount / "Archive/leaf.bin").read_bytes() == b"alice/leaf: offline bytes\0\xc3\xbf\n"
+            (root / "low-space").touch()
+            try:
+                with mounted_file.open("r+b", buffering=0) as blocked:
+                    blocked.write(b"must not be acknowledged")
+                    os.fsync(blocked.fileno())
+                raise AssertionError("Low-space write was acknowledged")
+            except OSError as error:
+                assert error.errno == errno.ENOSPC, error
+            finally:
+                (root / "low-space").unlink()
+            assert mounted_file.read_bytes() == b"alice: streamed bytes\0\xc3\xbf\n", "Rejected write replaced protected bytes"
             pending = b"durable settings-close pending bytes\0\xff"
             with mounted_file.open("wb") as saved:
                 saved.write(pending)
                 saved.flush()
                 os.fsync(saved.fileno())
             wait_account(root, "alice", lambda a: any(u["state"] != "Uploaded" for u in a["uploads"]))
+            window.check("Work offline", False)
+            window.click("Sync now")
+            wait_account(root, "alice", lambda a: any(isinstance(u["state"], dict) and "Failed" in u["state"] for u in a["uploads"]))
+            window.label_contains("Account status", "unavailable")
+            assert any(" upload file" in line for line in network(root)), "Pending upload never reached controlled Drive"
+            window.check("Work offline", True)
+            wait_account(root, "alice", lambda a: a["work_offline"])
             window.label_contains("Account status", "Pending uploads: 1")
             window.click("Clean evictable cache")
             assert mounted_file.read_bytes() == pending, "Cache cleanup discarded pending bytes"
@@ -437,36 +805,145 @@ def exercise(backend):
             assert any(u["state"] != "Uploaded" for u in account(root, "alice")["uploads"])
             window_process = launch(env, "window", log)
             processes.append(window_process)
-            window = Window(window_process)
+            window = Window(window_process, capture_dir)
             window.select_account("alice")
             window.label_contains("Account status", "Pending uploads: 1")
             assert window.find("Work offline").get_state_set().contains(Atspi.StateType.PRESSED)
             assert mounted_file.read_bytes() == pending
+            window.select_item("Archive")
+            window.label_contains("Offline item status", "2/2 ordinary files available")
+            assert (alice_mount / "Archive/future.bin").read_bytes() == b"alice/future: offline bytes\0\xc3\xbf\n"
             window.close()
             # Shutdown is test cleanup, never an action attributed to closing GTK.
             daemon.send_signal(signal.SIGTERM)
             assert daemon.wait(timeout=TIMEOUT) == 0
-        print(f"PASS {backend}: real GTK accessibility, cancellation/recovery, four identities, activation, FUSE bytes, shared TUI/IPC settings, reconnect, close preserves pending bytes")
+            # The daemon, not just the adapter window, restarts from durable state.
+            daemon = launch(env, "daemon", log)
+            processes.append(daemon)
+            until("daemon restarted", lambda: request(root))
+            window_process = launch(env, "window", log)
+            processes.append(window_process)
+            window = Window(window_process, capture_dir)
+            window.select_account("alice")
+            wait_account(root, "alice", lambda a: a["mount"] == "Mounted" and a["work_offline"])
+            window.select_item("Archive")
+            window.label_contains("Offline item status", "2/2 ordinary files available")
+            assert mounted_file.read_bytes() == pending
+            assert (alice_mount / "Archive/future.bin").read_bytes() == b"alice/future: offline bytes\0\xc3\xbf\n"
+            assert account(root, "alice")["cache_bytes"] == 4 * GIB
+            window.select_item("Mixed exceptions")
+            window.label_contains("Offline item status", "browser only")
+            window.label_contains("Offline item status", "permission")
+            window.label_contains("Offline item status", "cycle")
+            assert account(root, "bob")["paused"]
+            assert available(root, "file") and available(root, "link")
+            assert (alice_mount / "Target shortcut").read_bytes() == b"alice/target: offline bytes\0\xc3\xbf\n"
+            # Returning to the same folder must clear GTK's row selection as
+            # well as the model, so selecting the same row emits a real change.
+            window.select_item("file.bin")
+            window.click("My Drive")
+            window.label_contains("Offline item status", "Select an item")
+            window.select_item("file.bin")
+            window.click("Remove offline pin")
+            until("same-row reselect unpins file", lambda: pin(root, "alice", "file") is None)
+            window.click("Make available offline")
+            until("same-row reselect repins cached file", lambda: available(root, "file"))
+            window.select_item("on-demand.bin")
+            window.click("Make available offline")
+            until("ordinary retained-pin fixture saved", lambda: pin(root, "alice", "demand") is not None)
+
+            # Real FUSE deletes become hidden durable work, including errors
+            # past the first bounded page; no engine state is injected.
+            (root / "pending-deletes").touch()
+            window.check("Work offline", False)
+            wait_account(root, "alice", lambda a: not a["work_offline"])
+            window.click("Sync now")
+            until("permission-delete fixtures discovered", lambda:
+                  all((alice_mount / f"held-delete-{index:02}").exists() for index in range(25)))
+            window.check("Work offline", True)
+            wait_account(root, "alice", lambda a: a["work_offline"] and not a["checking"])
+            for index in range(25):
+                (alice_mount / f"held-delete-{index:02}").unlink()
+            window.check("Work offline", False)
+            wait_account(root, "alice", lambda a: not a["work_offline"])
+            window.click("Sync now")
+            wait_account(root, "alice", lambda a: sum(
+                change["entry_id"].startswith("held-delete-") and change["desired"] is None and
+                "permission" in (change["error"] or "").lower() for change in a["namespace_changes"]) == 25)
+            window.label_contains("Pending operation details", "held-delete-00")
+            window.click("Next pending operations")
+            window.label_contains("Pending operation details", "held-delete-20")
+            window.label_contains("Pending operation details", "permission")
+            assert all(not (alice_mount / f"held-delete-{index:02}").exists() for index in range(25))
+
+            # Positive removal metadata must not strand retained intent: all
+            # three kinds remain discoverable and unpinnable without a listing.
+            (root / "remove-pinned-scope").touch()
+            window.click("Sync now")
+            wait_account(root, "alice", lambda a: not any(
+                entry["id"] in {"demand", "archive", "link"} for listing in a["listings"] for entry in listing["entries"]))
+            assert all(pin(root, "alice", identity) is not None for identity in ("demand", "archive", "link"))
+            window.check("Work offline", True)
+            wait_account(root, "alice", lambda a: a["work_offline"] and not a["checking"])
+            for identity in ("demand", "archive", "link"):
+                window.select_item(identity, "Retained offline pins", "Retained pin status")
+                window.click("Remove retained offline pin")
+                until(f"removed-scope {identity} intent cleared", lambda: pin(root, "alice", identity) is None)
+            assert "link" not in account(root, "alice")["pinned_shortcuts"]
+            window.close()
+            daemon.send_signal(signal.SIGTERM)
+            assert daemon.wait(timeout=TIMEOUT) == 0
+        print(f"PASS {backend}: real GTK/AT-SPI, FUSE exact offline bytes, paused demand, folder future descendants, shortcut isolation, native/permission/cycle exceptions, low space/retry, durable pins/uploads/settings, TUI roundtrip, restart, and onboarding preserved")
     except BaseException:
-        print("Failure snapshot:", json.dumps(request(root), ensure_ascii=False), file=sys.stderr)
-        for name in ("Selected account", "Mount location", "Cache budget (GiB)", "Action error"):
-            print("Failure widget:", name, repr(text(window.find(name))), file=sys.stderr)
-        if log_path.exists():
-            print(log_path.read_text(errors="replace"), file=sys.stderr)
+        failed = True
+        # Diagnostics must not replace the triggering exception. In particular,
+        # account detail widgets are deliberately absent before first sign-in.
+        try:
+            print("Failure snapshot:", json.dumps(request(root), ensure_ascii=False), file=sys.stderr)
+        except Exception as error:
+            print("Failure snapshot unavailable:", repr(error), file=sys.stderr)
+        for process in processes:
+            print("Failure child:", process.pid, "exit status:", process.poll(), file=sys.stderr)
+        if window is not None:
+            try:
+                nodes = list(walk(window.root))
+                for name in ("Notice", "Selected account", "Mount location", "Cache budget (GiB)", "Action error"):
+                    node = next((node for node in nodes if node.get_name() == name or node.get_description() == name), None)
+                    print("Failure widget:", name, repr(text(node)) if node else "<absent>", file=sys.stderr)
+            except Exception as error:
+                print("Failure widgets unavailable:", repr(error), file=sys.stderr)
         raise
     finally:
+        cleanup_errors = []
         for process in reversed(processes):
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=3)
+            try:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=3)
+            except Exception as error:
+                cleanup_errors.append(f"child {process.pid}: {error!r}")
         # A failed assertion must not leave the test's real mounts behind.
         for mount in (root / "名前-é-alice-drive", root / "alice-reapproved-drive", root / "bob-drive"):
-            if os.path.ismount(mount):
-                subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)
+            try:
+                if os.path.ismount(mount):
+                    subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)
+            except Exception as error:
+                cleanup_errors.append(f"unmount {mount}: {error!r}")
+        for error in cleanup_errors:
+            print("Cleanup failed:", error, file=sys.stderr)
+        if failed or cleanup_errors:
+            # Read after child shutdown so panic backtraces and final daemon
+            # output are included. Rust retains this private directory on failure.
+            try:
+                print(f"Child log: {log_path}\n{log_path.read_text(errors='replace')}", file=sys.stderr)
+            except Exception as error:
+                print("Child log unavailable:", repr(error), file=sys.stderr)
+        if cleanup_errors and not failed:
+            raise AssertionError("Desktop cleanup failed: " + "; ".join(cleanup_errors))
 
 
 def conflict_exercise(backend):
@@ -592,7 +1069,7 @@ def conflict_exercise(backend):
             daemon = launch(env, "daemon", log); processes.append(daemon)
             until("conflict daemon", lambda: request(root))
             process = launch(env, "window", log); processes.append(process)
-            window = Window(process)
+            window = Window(process, capture_directory)
             (root / "next-identity").write_text("alice")
             window.click("Connect Google")
             until("conflict account", lambda: request(root)["accounts"])
@@ -634,7 +1111,7 @@ def conflict_exercise(backend):
             daemon = launch(env, "daemon", log); processes.append(daemon)
             until("restarted conflict daemon", lambda: request(root))
             process = launch(env, "window", log); processes.append(process)
-            window = Window(process); window.select_account("alice")
+            window = Window(process, capture_directory); window.select_account("alice")
             window.label_contains("Pending resolution — both", "KeepBoth")
             if account(root, "alice")["mount"] != "Mounted":
                 window.click("Mount drive")
@@ -832,7 +1309,7 @@ def conflict_exercise(backend):
             assert (mount / "restart.txt").read_bytes() == b"DRIVE restart"
             # Leave a new unresolved conflict for persistence after a complete restart.
             process = launch(env, "window", log); processes.append(process)
-            window = Window(process); window.select_account("alice")
+            window = Window(process, capture_directory); window.select_account("alice")
             window.check("Work offline", True); wait_account(root, "alice", lambda a: a["work_offline"])
             local_save("restart", b"SECOND LOCAL restart")
             edit_remote("restart", b"SECOND DRIVE restart")
@@ -844,7 +1321,7 @@ def conflict_exercise(backend):
             daemon = launch(env, "daemon", log); processes.append(daemon)
             until("durable unresolved conflict", lambda: pending("restart"))
             process = launch(env, "window", log); processes.append(process)
-            window = Window(process); window.select_account("alice")
+            window = Window(process, capture_directory); window.select_account("alice")
             window.label_contains("Conflict — restart", "restart")
             window.close()
             daemon.send_signal(signal.SIGTERM); assert daemon.wait(timeout=TIMEOUT) == 0

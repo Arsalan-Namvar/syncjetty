@@ -361,9 +361,7 @@ impl Engine {
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(BACKGROUND_WORK.scope(true, async move {
             let locks = self.account_locks(account_id);
-            let Ok(_pins) = locks.pins.try_lock() else {
-                return;
-            };
+            let _pins = locks.pins.lock().await;
             let roots = {
                 let mut state = self.0.state.lock().await;
                 let Some(account) = state

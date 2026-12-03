@@ -6,7 +6,7 @@ Native GTK4 settings uses the existing public IPC controls and persistent engine
 
 ## Commands and observed results
 
-After the final source and acceptance-harness edits:
+Initial implementation verification (before the live-acceptance correction below):
 
 ```sh
 cargo check --locked --all-targets
@@ -47,8 +47,47 @@ Preparation succeeded. Startup exceeded the 15-second harness deadline; subseque
 
 **Spec:** both implementation findings were corrected: mount-location reapproval remains reachable after activation, and outstanding storage openers protect their account against concurrent unmount. Correction review found no remaining actionable implementation finding.
 
-Relevant existing authorization, account-isolation, transport, mounted-filesystem, TUI, and default-open caller regressions passed in the scoped command above. Provider mutation protocols were not changed. Constrained-window/long-content usability and recovery after a running GUI loses its daemon connection remain coverage gaps.
+Relevant existing authorization, account-isolation, transport, mounted-filesystem, TUI, and default-open caller regressions passed in the scoped command above. Provider mutation protocols were not changed. Recovery after a running GUI loses its daemon connection remains a coverage gap.
 
-## Outstanding acceptance blockers
+## Completed live acceptance
 
-The controlled Google/credential adapters and replacement folder opener do not prove live Google browser consent or the user's default Linux file manager. Actual browser flow and observed default-folder contents on both Wayland and X11 remain unverified. Keep the PR draft until those ticket acceptance observations are recorded; no claim of complete live/provider acceptance is made.
+The earlier desktop/provider blockers above were resolved using the retained real-provider session, the publisher-provisioned binary, real Secret Service credentials, the actual system browser (Zen), the installed `xdg-open`, Strata, and real FUSE mounts. No replacement provider or opener was used for these observations.
+
+Preparation and startup:
+
+```sh
+python scripts/dev_live.py prepare
+python scripts/dev_live.py run start --timeout 45
+```
+
+Both succeeded. Background work was paused for both retained accounts through actual GTK controls; already-started checks were allowed to settle. Settled state included explicit unavailable-entry/check errors and preserved conflicts, not an assertion that all remote discovery succeeded. No new file saves, fixture uploads, deletion, or revocation actions were requested; retained background work could run before pausing.
+
+### Browser and folder observations
+
+- Launched `syncjetty settings` with `GDK_BACKEND=wayland` and `GDK_BACKEND=x11`, using the retained session's isolated environment and desktop session bus. Compositor observations confirmed native Wayland and Xwayland settings windows respectively.
+- On Wayland, clicked **Reconnect Google**, observed the real Google account chooser for the test publisher, then **Cancel sign-in**. Public state ended authorization without adding/replacing either account. Repeated cancellation on X11 also acknowledged completion without removing accounts.
+- Completed real browser reconnection for the designated test account from X11 and Wayland settings. The browser displayed `syncjetty live test`; Google explicitly identified it as an unverified testing app, not a production-verified publisher. Existing signed-in consent returned successfully. Public state reported authorization completed; the same two identities, activation, mounts and pending work remained. An expired browser attempt showed a sign-in timeout; a fresh settings reconnect recovered successfully. No credentials, callback URLs, codes, or tokens were recorded.
+- The first actual default-folder action exposed a malformed user-local Strata desktop entry: its shell quoting failed even though `xdg-open` returned zero. With explicit user approval, backed up that entry and repaired only its `Exec=` line to invoke the existing `eclipse-strata` wrapper. This desktop-only repair is outside the PR. `desktop-file-validate` exited zero (one category hint).
+- Repeated **Open streamed storage** from both settings backends. Visually observed Strata at the primary account's approved `drive` mount, including `Shared Drives`, `Shared with you`, and retained test folders/files. Selecting the second account opened its separate `drive-account-2` mount with distinct real folder contents. Correct-folder acceptance is based on those displayed paths/entries, not merely an opener exit status.
+
+### Large-account correction and durability
+
+Live selection of the second account initially stalled GTK with 304 discovered folders. A native debugger sample caught the main thread in HarfBuzz/Pango layout measurement of the wrapping status label. Replaced that label with a read-only wrapped TextView in a scrollable viewport, preserving complete status and avoiding unchanged-buffer replacement.
+
+After the source correction:
+
+```sh
+cargo check --locked --all-targets
+SYNCJETTY_TEST_DESKTOP=1 SYNCJETTY_REQUIRE_FUSE=1 cargo test --locked \
+  --test settings -- --nocapture
+```
+
+Both exited zero. The GTK target passed, with separate Wayland and X11 PASS records covering actual controls, cancellation/error recovery, activation, real mounted bytes, TUI consistency, reconnect and close/reopen preservation. Existing unused test-helper warnings remain.
+
+Also launched the corrected binary against the retained live engine on both backends: selected the large second account, read its full status (587 discovery lines after continued enumeration), and operated its open-storage action without the earlier accessibility timeout. Both Standards and Spec correction reviews reported no actionable findings.
+
+Read three existing pending fixture files through the primary real mount, closed settings using its actual close action, then verified the engine remained reachable, both accounts remained mounted, upload/conflict state was unchanged, and all three files retained exact bytes. No new save was needed for this check.
+
+Closed acceptance-created file-manager windows, then `python scripts/dev_live.py run stop --timeout 20` stopped the owned engine successfully. `python scripts/dev_live.py prepare` succeeded afterward and published the corrected binary without restarting the engine. Retained accounts remain paused; private state, credentials, and pending contents are preserved.
+
+Private screenshots and public-state snapshots remain under the retained session's `evidence/issue22-live/`; they are not committed because folder contents include account data. The user browser is left intact. Testing-mode OAuth is not production certification, and daemon-loss recovery remains untested. These limits do not substitute for the live observations above.

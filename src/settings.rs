@@ -21,7 +21,7 @@ struct Window {
     detail: gtk::Box,
     cache_budget: Cell<Option<u64>>,
     heading: gtk::Label,
-    status: gtk::Label,
+    status: gtk::TextView,
     notice: gtk::Label,
     error: gtk::Label,
     connect: gtk::Button,
@@ -184,7 +184,11 @@ impl Window {
         self.detail.set_visible(account.is_some());
         if let Some(account) = account {
             self.heading.set_text(&format!("{} — {}", account.identity.email, account.identity.name));
-            self.status.set_text(&account_status(account));
+            let status = account_status(account);
+            let buffer = self.status.buffer();
+            if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).as_str() != status {
+                buffer.set_text(&status);
+            }
             let can_review = !matches!(account.mount, MountState::Mounted | MountState::Mounting);
             self.review.set_visible(can_review);
             self.actions.set_visible(account.activated);
@@ -280,7 +284,9 @@ pub fn run(client: Client) -> Result<()> {
     let detail = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let heading = label(""); heading.add_css_class("title-3"); detail.append(&heading);
     heading.update_property(&[gtk::accessible::Property::Description("Selected account")]);
-    let status = label(""); detail.append(&status);
+    let status = gtk::TextView::builder().editable(false).cursor_visible(false).wrap_mode(gtk::WrapMode::WordChar).build();
+    let status_scroll = gtk::ScrolledWindow::builder().min_content_height(220).hscrollbar_policy(gtk::PolicyType::Never).child(&status).build();
+    detail.append(&status_scroll);
     let review = gtk::Box::new(gtk::Orientation::Vertical, 8);
     review.append(&label("Activation review\nStorage: My Drive, Shared Drives and Shared with you. Metadata discovery does not upload, delete or bulk-download file contents.\nChoose a dedicated empty mount directory; existing contents cannot be adopted. Parent directories must already exist."));
     let mount = entry("Mount location"); field(&review, "Mount location", &mount);

@@ -37,7 +37,7 @@ async fn provision(drive: &ScopedDrive, c: &Credentials, parent: &str, name: &st
     let item = entry(id, name.into(), parent.into(), folder, if folder { 0 } else { std::fs::metadata(source).unwrap().len() });
     // Persist the reserved identity BEFORE the network mutation, including failures.
     drive.remember(&item);
-    drive.upload(c, &UploadRequest { entry:item, expected_revision:None }, source).await.unwrap()
+    drive.provision(c, &UploadRequest { entry:item, expected_revision:None }, source).await.unwrap()
 }
 fn source(path: &Path, bytes: u64) {
     let mut output = std::fs::OpenOptions::new().create_new(true).write(true).open(path).unwrap();
@@ -89,6 +89,87 @@ fn concurrent_fixture_intents_remain_complete_before_mutation() {
             assert_eq!(matching[0]["name"],format!("quoted-\"-\\-{}-{worker}-{index}","x".repeat(128)));
             assert!(drive.owned.lock().unwrap().contains(&id));
             assert!(!cloud.0.lock().unwrap().items.contains_key(&id),"intent must exist before provider mutation");
+        }
+    }
+}
+
+struct InterruptedCreate {
+    cloud: Arc<discovery_support::Cloud>,
+    missing: bool,
+    race: bool,
+    mutations: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl Drive for InterruptedCreate {
+    async fn authorize(&self, cancel: tokio_util::sync::CancellationToken) -> Result<(Identity, Credentials), ProviderError> { self.cloud.authorize(cancel).await }
+    async fn refresh(&self, c: &Credentials) -> Result<Credentials, ProviderError> { self.cloud.refresh(c).await }
+    async fn verify_scope(&self, c: &Credentials, folder: &str) -> Result<(), ProviderError> { self.cloud.verify_scope(c, folder).await }
+    async fn list(&self, c: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list(c, folder, page).await }
+    async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.cloud.start_changes(c).await }
+    async fn changes(&self, c: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> { self.cloud.changes(c, cursor).await }
+    async fn upload(&self, _: &Credentials, _: &UploadRequest, _: &Path) -> Result<RemoteFile, ProviderError> {
+        self.mutations.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::Conflict)
+    }
+    async fn inspect(&self, c: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+        if self.missing { return Err(ProviderError::NotFound); }
+        self.cloud.inspect(c, id).await
+    }
+    async fn download(&self, c: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
+        self.cloud.download(c, entry, destination).await?;
+        if self.race { self.cloud.move_to(&entry.id, "renamed-during-verification.bin", "root"); }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn provisioning_conflict_requires_exact_committed_identity_metadata_and_bytes() {
+    for changed in ["none", "bytes", "name", "parent", "missing", "race", "size", "mime", "validator", "unowned"] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::write(&source, b"expected\0bytes").unwrap();
+        let cloud = discovery_support::Cloud::new();
+        let c = Credentials { access_token:"alice".into(), refresh_token:"alice-refresh".into() };
+        let expected = entry("reserved-1".into(), "fixture.bin".into(), "root".into(), false, 14);
+        let request = UploadRequest { entry:expected.clone(), expected_revision:None };
+        cloud.upload(&c, &request, &source).await.unwrap();
+        {
+            let mut state = cloud.0.lock().unwrap();
+            let item = state.items.get_mut("reserved-1").unwrap();
+            match changed {
+                "bytes" => item.bytes = b"differentbytes".to_vec(),
+                "name" => item.metadata.entry.name = "other.bin".into(),
+                "parent" => item.metadata.entry.parents = vec!["elsewhere".into()],
+                "size" => item.metadata.entry.size = Some("15".into()),
+                "mime" => item.metadata.entry.mime_type = "text/plain".into(),
+                "validator" => item.metadata.revision.clear(),
+                _ => {},
+            }
+        }
+        let interrupted = Arc::new(InterruptedCreate { cloud:cloud.clone(), missing:changed == "missing", race:changed == "race", mutations:std::sync::atomic::AtomicUsize::new(0) });
+        let drive = ScopedDrive {
+            inner:interrupted.clone(), identity:Identity { id:"alice".into(), name:"Alice".into(), email:"alice@example.test".into(), root_id:"root".into() },
+            credentials:c.clone(), root:"root".into(), owned:Mutex::new(HashSet::from(["root".into()])),
+            recorder:Recorder::new(&temp.path().join("events.jsonl")), block_uploads:AtomicBool::new(false), unavailable:AtomicBool::new(false),
+            journal:Mutex::new(std::fs::OpenOptions::new().create_new(true).append(true).open(temp.path().join("owned-identities.jsonl")).unwrap()),
+        };
+        if changed != "unowned" { drive.remember(&expected); }
+        let result = drive.provision(&c, &request, &source).await;
+        assert_eq!(interrupted.mutations.load(Ordering::SeqCst), usize::from(changed != "unowned"), "no repeated mutations for {changed}");
+        if changed == "none" {
+            let committed = result.unwrap();
+            assert_eq!(committed.entry.id, "reserved-1");
+            assert_eq!(cloud.item("reserved-1").bytes, b"expected\0bytes");
+            let totals = drive.recorder.totals();
+            assert_eq!(totals["completed_download_content_bytes"], 14);
+            assert_eq!(totals["completed_upload_content_bytes"], 14);
+            assert_eq!(totals["provider_operations"]["reconcile_download"], 1);
+            assert_eq!(totals["provider_operations"]["reconcile_inspect"], 2);
+            let events = std::fs::read_to_string(temp.path().join("events.jsonl")).unwrap();
+            assert!(events.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .any(|event| event["kind"] == "provisioning_reconciliation" && event["mutation_retried"] == false));
+        } else {
+            assert!(result.is_err(), "must not adopt {changed}");
         }
     }
 }

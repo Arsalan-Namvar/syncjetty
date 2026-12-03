@@ -91,6 +91,61 @@ impl ScopedDrive {
         journal.sync_all().unwrap();
         self.owned.lock().unwrap().insert(entry.id.clone());
     }
+    pub async fn provision(&self, c: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
+        self.allowed(&request.entry.id)?;
+        if request.expected_revision.is_some() || request.entry.parents.len() != 1 {
+            return Err(ProviderError::InvalidResponse);
+        }
+        self.allowed(&request.entry.parents[0])?;
+        let bytes = if request.entry.is_folder() { 0 } else { std::fs::metadata(source).map_err(|_| ProviderError::Unavailable)?.len() };
+        let result = self.recorder.call("upload", bytes, 0, async {
+            match self.inner.upload(c, request, source).await {
+                Err(ProviderError::Conflict) => {
+                    // A create can commit before completion validation detects a
+                    // changed version. Never repeat the mutation or adopt by name:
+                    // inspect only the durably journaled reserved identity.
+                    let current = self.recorder.call("reconcile_inspect", 0, 0, self.inner.inspect(c, &request.entry.id)).await?;
+                    let expected = &request.entry;
+                    if current.entry.id != expected.id || current.entry.name != expected.name
+                        || current.entry.parents != expected.parents || current.entry.mime_type != expected.mime_type
+                        || current.entry.size != expected.size || current.revision.is_empty()
+                    {
+                        return Err(ProviderError::Conflict);
+                    }
+                    if !expected.is_folder() {
+                        let directory = tempfile::tempdir().map_err(|_| ProviderError::Unavailable)?;
+                        let downloaded = directory.path().join("verified");
+                        self.recorder.call("reconcile_download", 0, bytes, self.inner.download(c, &current.entry, &downloaded)).await?;
+                        let source = source.to_owned();
+                        let equal = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+                            use std::io::Read;
+                            let mut local = File::open(source)?;
+                            let mut remote = File::open(downloaded)?;
+                            let mut left = [0; 64 * 1024];
+                            let mut right = [0; 64 * 1024];
+                            loop {
+                                let count = local.read(&mut left)?;
+                                if count == 0 { return Ok(remote.read(&mut right[..1])? == 0); }
+                                remote.read_exact(&mut right[..count])?;
+                                if left[..count] != right[..count] { return Ok(false); }
+                            }
+                        }).await.map_err(|_| ProviderError::Unavailable)?
+                            .map_err(|_| ProviderError::Conflict)?;
+                        if !equal { return Err(ProviderError::Conflict); }
+                    }
+                    let after = self.recorder.call("reconcile_inspect", 0, 0, self.inner.inspect(c, &expected.id)).await?;
+                    if after.entry != current.entry || after.revision != current.revision {
+                        return Err(ProviderError::Conflict);
+                    }
+                    self.recorder.event(json!({"kind":"provisioning_reconciliation", "outcome":"verified-committed-create", "mutation_retried":false, "verified_content_bytes":bytes}));
+                    Ok(after)
+                }
+                result => result,
+            }
+        }).await?;
+        self.remember(&result.entry);
+        Ok(result)
+    }
 }
 #[async_trait]
 impl Drive for ScopedDrive {

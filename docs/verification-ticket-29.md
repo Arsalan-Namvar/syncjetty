@@ -57,6 +57,62 @@ compliance evidence. The new bounded Python failure-classification regression
 passed in the final seven-test orchestrator run.
 No native-versus-rclone comparison has been performed or claimed.
 
+### Resumed conflict investigation and correction
+
+The user restored both outstanding acceptance criteria and explicitly authorized
+one new full disposable root, mounted reads and one-file local/remote edits,
+with every fixture retained and no cleanup. The historical failures above are
+preserved; their earlier authorization limits describe those attempts, not the
+new authorization.
+
+A read-only inspection of six unmatched ordinary-file intents from attempt `f`
+found five present with expected name, parent, MIME type, 1,024-byte size and
+SHA-256 checksum, all at version 2; one returned 404. This establishes committed
+contents for those five identities, not the precise original conflict stage.
+The production adapter correctly refuses to pair completion metadata with a
+different version's validator. Production upload validation remains unchanged.
+
+The benchmark now reconciles a provisioning `Conflict` by inspecting only its
+durably journaled reserved identity, checking expected metadata, downloading and
+comparing exact bytes with bounded buffers, then requiring unchanged entry and
+revision on reinspection. It never retries creation, adopts by name, or overwrites
+a mismatching item. Missing, changed or unverifiable state still fails. Separate
+reconciliation inspection/download records include HTTP calls and completed
+download bytes without double-counting nested task-local HTTP counters.
+
+Final local verification after the accounting correction:
+
+```sh
+export CARGO_TARGET_DIR=/home/arsalan/Projects/syncjetty/target
+cargo test --locked --test performance -- --skip discovery_workload
+python3 -m unittest discover -s scripts -p test_discovery_benchmark.py
+cargo test --locked --lib create_completion_cannot_borrow_a_later_versions_validator
+cargo test --locked --lib changed_contents_are_not_reported_as_successful_upload
+```
+
+Results: two performance tests passed (0.02 s), seven Python tests passed
+(0.048 s), and both production-adapter tests passed (0.02 s each). The recovery
+regression exercises exact success, changed bytes/name/parent/size/MIME type,
+missing identity after Conflict, empty validator, concurrent metadata/revision
+change, and unowned identity rejection; an independent mutation counter enforces
+one attempt, or zero for an unowned identity. Separate Standards and Spec reviews
+found no remaining actionable defects after correcting reconciliation accounting.
+
+The final controlled Engine/FUSE micro at
+`/tmp/sj-perf-reconcile-final-micro-20261203-i` completed the scenario, but returned
+exit 4: local discovery 23.943341 ms and remote discovery 1,000.090003 ms were
+both **invalid-conditions** due to observed overlapping CPU pressure. These are
+not live Google or qualified performance acceptance. The earlier controlled
+micro `g` completed with exit 0 before the accounting-only correction.
+
+The newly authorized full run is retained at
+`/tmp/sj-perf-reconcile-full-20261203-h`. Its executable includes safe committed-
+create reconciliation but predates the accounting-only correction: successful
+reconciliation events and underlying HTTP traffic are recorded, while its raw
+logical provisioning operation/download-byte totals omit verification downloads.
+Do not silently relabel those raw totals as final-source accounting.
+
+
 ## Exact workload
 
 The full fixture has a new uniquely named `syncjetty-benchmark-<random UUID>` root,
@@ -279,9 +335,13 @@ python3 scripts/discovery_benchmark.py --run /tmp/sj-perf-live-full-UNIQUE \
   --provider real-provider --size full --authorize-new-disposable-root \
   --online yes --idle yes --unthrottled yes --load idle \
   --network 'RECORD actual link, RTT, bandwidth, VPN/proxy/rate limiting' \
-  --storage 'RECORD device/filesystem and power mode' --cleanup-ordinary-files \
+  --storage 'RECORD device/filesystem and power mode' \
   --timeout 10800
 ```
+
+The full example retains all remote files and folders. Add
+`--cleanup-ordinary-files` only with separate explicit permanent-delete permission;
+creating or reading a disposable fixture does not grant cleanup permission.
 
 CLI result `0` means both target samples completed under qualified conditions;
 inspect the recorded timing outcomes. A valid target miss returns `2`, missing

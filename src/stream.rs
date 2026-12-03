@@ -71,7 +71,13 @@ impl Engine {
         if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == id) {
             if success { account.mount = MountState::Unmounted; }
         }
-        if !success { state.snapshot.notice = Some("Cannot unmount busy drive. Close files and application working directories, then U retries; drive remains mounted.".into()); }
+        if !success {
+            let reason = match &result {
+                Ok(output) => format!("fusermount3 exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
+                Err(error) => format!("Could not run fusermount3: {error}"),
+            };
+            state.snapshot.notice = Some(format!("Cannot unmount account {id}: {reason}. Close files and application working directories, then retry Unmount; the drive remains mounted."));
+        }
         let _ = state.persist();
         success
     }

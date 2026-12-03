@@ -81,7 +81,7 @@ struct View {
     requested: HashSet<(String, String)>,
     review: Option<Review>,
     cache_settings: Option<(String, Option<String>)>,
-    resolution: Option<(String, String, bool, String)>,
+    resolution: Option<(String, String, crate::Entry, bool, String)>,
     resolution_panel: bool,
     error: Option<String>,
     review_visible: bool,
@@ -427,14 +427,14 @@ impl View {
             }
             return true;
         }
-        if let Some((account, entry, inspect, text)) = self.resolution.as_mut() {
+        if let Some((account, entry, reviewed, inspect, text)) = self.resolution.as_mut() {
             match key.code {
                 KeyCode::Esc => self.resolution = None,
                 KeyCode::Backspace => { text.pop(); },
                 KeyCode::Char(c) if !c.is_control() => text.push(c),
                 KeyCode::Enter => {
-                    let command = if *inspect { Command::InspectName { account_id: account.clone(), entry_id: entry.clone(), destination: PathBuf::from(&*text) } }
-                        else { Command::RenameRemote { account_id: account.clone(), entry_id: entry.clone(), name: text.clone() } };
+                    let command = if *inspect { Command::InspectName { account_id: account.clone(), entry_id: entry.clone(), reviewed: reviewed.clone(), destination: PathBuf::from(&*text) } }
+                        else { Command::RenameRemote { account_id: account.clone(), entry_id: entry.clone(), reviewed: reviewed.clone(), name: text.clone() } };
                     self.resolution = None; self.send(sender, command);
                 },
                 _ => {},
@@ -496,7 +496,7 @@ impl View {
             KeyCode::Char('R') | KeyCode::Char('D') => {
                 if let Some(account) = self.account() {
                     if let Some(entry) = self.folder().and_then(|(id, _)| account.listings.iter().find(|l| l.folder_id == id)).and_then(|l| l.entries.get(self.selected)) {
-                        self.resolution = Some((account.identity.id.clone(), entry.id.clone(), key.code == KeyCode::Char('D'), String::new()));
+                        self.resolution = Some((account.identity.id.clone(), entry.id.clone(), entry.clone(), key.code == KeyCode::Char('D'), String::new()));
                     }
                 }
             },
@@ -1233,7 +1233,7 @@ fn draw(view: &mut View) -> Result<()> {
     if view.snapshot.authorizing { wrap(&mut lines, "Authorizing: finish sign-in in your browser. Esc cancels.", width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Status: {notice}"), width); }
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
-    if let Some((_, id, inspect, text)) = &view.resolution {
+    if let Some((_, id, _, inspect, text)) = &view.resolution {
         wrap(&mut lines, &format!("Name resolution | ID: {id} | {}: {text} | Enter confirms, Esc cancels", if *inspect { "Inspection destination (new file only)" } else { "Rename on Google Drive" }), width);
     }
     if let Some(account) = view.account() {
@@ -1363,7 +1363,7 @@ fn draw(view: &mut View) -> Result<()> {
                             lines = vec!["NAME RESOLUTION PANEL | N close | R rename | D inspection".into()];
                             // The mutation editor and its value must remain visible
                             // before optional account state and wrapped diagnostics.
-                            if let Some((_, _, inspect, text)) = &view.resolution {
+                            if let Some((_, _, _, inspect, text)) = &view.resolution {
                                 wrap(&mut lines, if *inspect { "Inspection destination:" } else { "Rename on Google Drive:" }, width);
                                 wrap(&mut lines, text, width);
                                 wrap(&mut lines, "Enter confirms | Esc cancels", width);

@@ -611,7 +611,8 @@ async fn inspection_and_cache_downloads_share_disk_reservations_in_both_orders()
         let release = Arc::new(tokio::sync::Notify::new());
         *cloud.download_gate.lock().unwrap() = Some((if inspection_first { "alpha" } else { "beta" }.into(), entered.clone(), release.clone()));
         let copy = temp.path().join("inspection");
-        let inspection = Command::InspectName { account_id: "alice".into(), entry_id: "alpha".into(), destination: copy.clone() };
+        let reviewed = engine.command(Command::Snapshot).await.unwrap().accounts.iter().find(|account| account.identity.id == "alice").unwrap().listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == "alpha").unwrap().clone();
+        let inspection = Command::InspectName { account_id: "alice".into(), entry_id: "alpha".into(), reviewed, destination: copy.clone() };
         if inspection_first {
             let first = tokio::spawn({ let engine = engine.clone(); async move { engine.command(inspection).await } });
             tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();

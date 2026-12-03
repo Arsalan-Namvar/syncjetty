@@ -12,6 +12,7 @@ import pathlib
 import pty
 import select
 import signal
+import shutil
 import socket
 import struct
 import subprocess
@@ -19,6 +20,8 @@ import sys
 import termios
 import time
 
+import datetime
+import re
 import gi
 
 gi.require_version("Atspi", "2.0")
@@ -119,8 +122,14 @@ class Window:
     def click(self, name):
         def activate():
             node = self.find(name)
-            if not node.get_state_set().contains(Atspi.StateType.SENSITIVE):
-                return False
+            ancestor = node
+            while ancestor is not None:
+                states = ancestor.get_state_set()
+                if not states.contains(Atspi.StateType.SENSITIVE):
+                    return False
+                if ancestor == self.root:
+                    break
+                ancestor = ancestor.get_parent()
             action = node.get_action_iface()
             assert action and action.get_n_actions(), f"{name!r} has no accessible action"
             assert action.do_action(0), f"Accessible action failed: {name!r}"
@@ -168,6 +177,11 @@ class Window:
     def label_contains(self, label, fragment):
         return until(f"{label!r} contains {fragment!r}", lambda:
                      fragment.lower() in text(self.find(label)).lower())
+
+    def idle(self):
+        # A provider result can be observable before the GTK action response arrives.
+        until("GTK acknowledges completed engine action", lambda:
+              self.find("Retry engine connection").get_state_set().contains(Atspi.StateType.SENSITIVE))
 
     def close(self):
         self.click("Close settings")
@@ -223,6 +237,40 @@ def terminal_cache(env, log, expected_budget):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait(timeout=TIMEOUT)
+        os.close(master)
+
+
+def terminal_conflict(env, log):
+    process, master = launch(env, "tui", log, terminal=True)
+    buffer = bytearray()
+
+    def expect(needle):
+        target = needle.encode()
+        def received():
+            if select.select([master], [], [], 0.02)[0]:
+                try: buffer.extend(os.read(master, 65536))
+                except OSError as error:
+                    if error.errno != errno.EIO: raise
+            assert process.poll() is None, f"TUI exited: {buffer!r}"
+            if target in buffer:
+                del buffer[:buffer.index(target) + len(target)]
+                return True
+            return False
+        until(f"TUI conflict shows {needle!r}", received)
+    try:
+        expect("alice@example.test")
+        os.write(master, b"C")
+        expect("SHA-256")
+        os.write(master, b"d")
+        expect("KEEP DRIVE:")
+        expect("y explicitly confirms THESE states")
+        os.write(master, b"y")
+        expect("No pending conflicts")
+        os.write(master, b"q")
+        assert process.wait(timeout=TIMEOUT) == 0
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM); process.wait(timeout=TIMEOUT)
         os.close(master)
 
 
@@ -421,6 +469,400 @@ def exercise(backend):
                 subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)
 
 
+def conflict_exercise(backend):
+    root = BASE / (backend + "-conflicts")
+    root.mkdir()
+    (root / "runtime").mkdir(mode=0o700)
+    (root / "conflict-fixture").touch()
+    capture_directory = root / "captures"
+    capture_directory.mkdir(mode=0o700)
+    mount = root / "drive"
+    env = dict(os.environ, GDK_BACKEND=backend, GTK_A11Y="atspi", NO_AT_BRIDGE="0",
+               XDG_RUNTIME_DIR=str(root / "runtime"), XDG_STATE_HOME=str(root / "state"),
+               SYNCJETTY_SETTINGS_ROOT=str(root), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(capture_directory))
+    if backend == "wayland":
+        display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
+        env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
+
+    def record(identity, name, contents=b"baseline", folder=False, rename=True):
+        return {"file": {"entry": {"id": identity, "name": name, "mime_type":
+                "application/vnd.google-apps.folder" if folder else "application/octet-stream",
+                "parents": [] if folder else ["root"], "size": None if folder else str(len(contents)),
+                "modified_time": None, "version": "1", "content_revision": None if folder else "content-1",
+                "shortcut": None, "access": {"shared_with_me": False, "owners": [], "can_edit": True, "can_add_children": folder}},
+                "revision": "etag-1", "can_edit": True, "can_add_children": folder},
+                "bytes": list(contents), "trashed": False, "can_rename": rename, "can_download": True}
+
+    remote_path = root / "remote-alice.json"
+    day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    records = {"root": record("root", "My Drive", folder=True)}
+    for identity in ("local", "drive", "both", "stale", "stale-local", "delete", "restore", "remote-delete", "permission", "unrelated", "restart", "cross"):
+        records[identity] = record(identity, identity + ".txt")
+    records["collision"] = record("collision", f"both.txt (Drive conflict {day})", b"existing sibling")
+    records["duplicate-a"] = record("duplicate-a", "duplicate.txt", b"first duplicate")
+    records["duplicate-b"] = record("duplicate-b", "duplicate.txt", b"second duplicate", rename=False)
+    records["invalid"] = record("invalid", "invalid/name", b"invalid inspection", rename=False)
+
+    def save_records(values):
+        partial = remote_path.with_suffix(".fixture-partial")
+        partial.write_text(json.dumps(values))
+        partial.replace(remote_path)
+
+    def remote():
+        return json.loads(remote_path.read_text())
+
+    def edit_remote(identity, contents, **changes):
+        values = remote()
+        item = values[identity]
+        version = int(item["file"]["entry"]["version"]) + 1
+        item["bytes"] = list(contents)
+        item["file"]["entry"].update(size=str(len(contents)), version=str(version), content_revision=f"content-{version}")
+        item["file"]["revision"] = f"etag-{version}"
+        item.update(changes)
+        save_records(values)
+
+    def local_save(identity, contents):
+        with (mount / (identity + ".txt")).open("wb") as saved:
+            saved.write(contents)
+            saved.flush()
+            os.fsync(saved.fileno())
+
+    def pending(identity):
+        return next((value for value in account(root, "alice")["conflicts"] if value["entry_id"] == identity), None)
+    def review_versions(identity, deletion=False):
+        expected_revision = remote()[identity]["file"]["revision"]
+        expected_generation = next((upload["generation"] for upload in account(root, "alice")["uploads"] if upload["entry_id"] == identity), None)
+        previous_error = text(window.find("Action error"))
+        window.click("Review versions — " + identity)
+        if previous_error:
+            until("Review request clears the preceding action error", lambda: not text(window.find("Action error")))
+        def current_review():
+            conflict = pending(identity)
+            review = conflict.get("deletion_review" if deletion else "review") if conflict else None
+            if not review:
+                return None
+            reviewed_remote = review["remote"]["file"] if deletion else review["remote"]
+            if reviewed_remote["revision"] != expected_revision:
+                return None
+            if not deletion and review["local_generation"] != expected_generation:
+                return None
+            return review
+        reviewed = until(f"current reviewed states {identity}", current_review)
+        window.label_contains("Reviewed versions — " + identity, "validator: " + expected_revision)
+        window.label_contains("Reviewed versions — " + identity, "generation: " + str(reviewed["local_generation"]))
+        if reviewed.get("local_digest"):
+            window.label_contains("Reviewed versions — " + identity, reviewed["local_digest"])
+        conflict = pending(identity)
+        window.label_contains("Conflict — " + identity, conflict["reason"])
+        until("GTK acknowledges completed Review request", lambda: window.find("Retry engine connection").get_state_set().contains(Atspi.StateType.SENSITIVE))
+
+    def reconnect_conflict(identity):
+        window.check("Work offline", False)
+        wait_account(root, "alice", lambda a: not a["work_offline"] and not a["checking"] and any(conflict["entry_id"] == identity for conflict in a["conflicts"]))
+        until("GTK acknowledges completed online check", lambda: window.find("Sync now").get_state_set().contains(Atspi.StateType.SENSITIVE))
+
+
+    def make_conflict(identity, remote_name=None):
+        assert (mount / (identity + ".txt")).read_bytes() == b"baseline"
+        window.check("Work offline", True)
+        wait_account(root, "alice", lambda a: a["work_offline"])
+        local_save(identity, b"LOCAL " + identity.encode())
+        edit_remote(identity, b"DRIVE " + identity.encode())
+        if remote_name is not None:
+            values = remote(); values[identity]["file"]["entry"]["name"] = remote_name; save_records(values)
+        reconnect_conflict(identity)
+        review_versions(identity)
+        window.label_contains("Reviewed versions — " + identity, "SHA-256")
+
+    def choose(identity, choice):
+        window.click(choice + " — " + identity)
+        window.label_contains("Resolution confirmation", identity)
+        window.click("Apply reviewed choice")
+
+    def resolved(identity):
+        until(f"resolved {identity}", lambda: not pending(identity))
+
+    save_records(records)
+    bob_records = {"root": record("root", "My Drive", folder=True), "local": record("local", "local.txt", b"BOB isolated bytes")}
+    (root / "remote-bob.json").write_text(json.dumps(bob_records))
+    processes = []
+    log_path = root / "desktop.log"
+    try:
+        with log_path.open("wb") as log:
+            daemon = launch(env, "daemon", log); processes.append(daemon)
+            until("conflict daemon", lambda: request(root))
+            process = launch(env, "window", log); processes.append(process)
+            window = Window(process)
+            (root / "next-identity").write_text("alice")
+            window.click("Connect Google")
+            until("conflict account", lambda: request(root)["accounts"])
+            window.select_account("alice")
+            window.fill("Mount location", mount)
+            window.check("I understand permanent automatic deletion", True)
+            window.click("Activate account")
+            wait_account(root, "alice", lambda a: a["mount"] == "Mounted")
+            until("baseline mount", lambda: (mount / "local.txt").read_bytes() == b"baseline")
+            (root / "next-identity").write_text("bob")
+            window.click("Connect Google")
+            until("second conflict account", lambda: len(request(root)["accounts"]) == 2)
+            window.select_account("bob")
+            window.fill("Mount location", root / "bob-drive")
+            window.check("I understand permanent automatic deletion", True)
+            window.click("Activate account")
+            wait_account(root, "bob", lambda a: a["mount"] == "Mounted")
+            assert (root / "bob-drive/local.txt").read_bytes() == b"BOB isolated bytes"
+            window.select_account("alice")
+            for identity, choice, expected in (("local", "Keep local", b"LOCAL local"), ("drive", "Keep Drive", b"DRIVE drive")):
+                make_conflict(identity)
+                choose(identity, choice)
+                resolved(identity)
+                assert (mount / (identity + ".txt")).read_bytes() == expected
+                assert bytes(remote()[identity]["bytes"]) == expected
+                assert (root / "bob-drive/local.txt").read_bytes() == b"BOB isolated bytes"
+                assert json.loads((root / "remote-bob.json").read_text()) == bob_records
+
+            make_conflict("both", remote_name="Drive renamed both.txt")
+            (root / "fail-original-upload").touch()
+            choose("both", "Keep both")
+            window.label_contains("Action error", "unavailable")
+            assert pending("both")["journal"]["choice"] == "KeepBoth"
+            window.label_contains("Pending resolution — both", "saved")
+            # The journal and its already-created Drive copy must survive daemon restart.
+            window.close()
+            assert daemon.poll() is None
+            daemon.send_signal(signal.SIGTERM); assert daemon.wait(timeout=TIMEOUT) == 0
+            daemon = launch(env, "daemon", log); processes.append(daemon)
+            until("restarted conflict daemon", lambda: request(root))
+            process = launch(env, "window", log); processes.append(process)
+            window = Window(process); window.select_account("alice")
+            window.label_contains("Pending resolution — both", "KeepBoth")
+            if account(root, "alice")["mount"] != "Mounted":
+                window.click("Mount drive")
+                wait_account(root, "alice", lambda a: a["mount"] == "Mounted")
+            (root / "fail-original-upload").unlink()
+            review_versions("both")
+            choose("both", "Keep both"); resolved("both")
+            assert (mount / "both.txt").read_bytes() == b"LOCAL both"
+            assert remote()["both"]["file"]["entry"]["name"] == "both.txt"
+            copies = [value for value in remote().values() if bytes(value["bytes"]) == b"DRIVE both"]
+            assert len(copies) == 1, "Restart duplicated the preserved Drive version"
+            copy_name = copies[0]["file"]["entry"]["name"]
+            assert re.fullmatch(r"both\.txt \(Drive conflict \d{4}-\d{2}-\d{2} 2\)", copy_name), copy_name
+            assert (mount / copy_name).read_bytes() == b"DRIVE both"
+            assert (mount / records["collision"]["file"]["entry"]["name"]).read_bytes() == b"existing sibling"
+
+            make_conflict("stale")
+            window.click("Keep local — stale")
+            edit_remote("stale", b"NEW DRIVE")
+            window.click("Apply reviewed choice")
+            window.label_contains("Action error", "changed")
+            assert pending("stale") and bytes(remote()["stale"]["bytes"]) == b"NEW DRIVE"
+            assert (mount / "stale.txt").read_bytes() == b"LOCAL stale"
+            review_versions("stale")
+            choose("stale", "Keep Drive"); resolved("stale")
+            assert (mount / "stale.txt").read_bytes() == b"NEW DRIVE"
+            make_conflict("stale-local")
+            held_review = pending("stale-local")["review"]
+            window.click("Keep Drive — stale-local")
+            window.label_contains("Resolution confirmation", "stale-local")
+            try:
+                local_save("stale-local", b"NEW LOCAL")
+            except OSError as error:
+                assert error.errno == errno.EBUSY, error
+            else:
+                raise AssertionError("A pending conflict must reject an unacknowledged local replacement")
+            assert pending("stale-local")["review"] == held_review
+            assert (mount / "stale-local.txt").read_bytes() == b"LOCAL stale-local"
+            assert bytes(remote()["stale-local"]["bytes"]) == b"DRIVE stale-local"
+            window.label_contains("Reviewed versions — stale-local", held_review["local_digest"])
+            window.click("Cancel reviewed choice")
+            choose("stale-local", "Keep local"); resolved("stale-local")
+            assert bytes(remote()["stale-local"]["bytes"]) == b"LOCAL stale-local"
+            assert (mount / "stale-local.txt").read_bytes() == b"LOCAL stale-local"
+
+            for identity, choice in (("delete", "Delete both"), ("restore", "Keep edited on both")):
+                assert (mount / (identity + ".txt")).read_bytes() == b"baseline"
+                window.check("Work offline", True)
+                wait_account(root, "alice", lambda a: a["work_offline"])
+                (mount / (identity + ".txt")).unlink()
+                edit_remote(identity, b"edited survivor")
+                reconnect_conflict(identity)
+                review_versions(identity, deletion=True)
+                window.label_contains("Reviewed versions — " + identity, "deletion")
+                if identity == "delete":
+                    (root / "deny-delete").touch()
+                    choose(identity, choice)
+                    window.label_contains("Action error", "permission")
+                    assert identity in remote() and pending(identity)
+                    window.label_contains("Pending resolution — " + identity, "DeleteBoth")
+                    (root / "deny-delete").unlink()
+                    review_versions(identity, deletion=True)
+                choose(identity, choice); resolved(identity)
+                if choice == "Delete both":
+                    assert identity not in remote() and not (mount / (identity + ".txt")).exists()
+                else:
+                    assert (mount / "restore.txt").read_bytes() == b"edited survivor"
+                    assert bytes(remote()[identity]["bytes"]) == b"edited survivor"
+
+            # Drive deletion versus local edit restores a fresh remote identity.
+            identity = "remote-delete"
+            assert (mount / (identity + ".txt")).read_bytes() == b"baseline"
+            window.check("Work offline", True); wait_account(root, "alice", lambda a: a["work_offline"])
+            local_save(identity, b"local survivor")
+            edit_remote(identity, b"baseline", trashed=True)
+            reconnect_conflict(identity)
+            review_versions(identity, deletion=True)
+            choose(identity, "Keep edited on both"); resolved(identity)
+            assert (mount / (identity + ".txt")).read_bytes() == b"local survivor"
+            assert any(not item["trashed"] and bytes(item["bytes"]) == b"local survivor" for item in remote().values())
+
+            (root / "deny-upload").touch()
+            local_save("permission", b"permission pending")
+            wait_account(root, "alice", lambda a: any(u["entry_id"] == "permission" and isinstance(u["state"], dict) for u in a["uploads"]))
+            window.label_contains("Blocked pending work", "permission")
+            window.label_contains("Blocked pending work", "owner")
+            # Permission failure never implies an authorization reconnect repaired it.
+            assert bytes(remote()["permission"]["bytes"]) == b"baseline"
+            (root / "deny-upload").unlink()
+            window.click("Sync now")
+            until("permission restored externally", lambda: bytes(remote()["permission"]["bytes"]) == b"permission pending")
+
+            window.label_contains("Naming block — duplicate-a", "duplicate")
+            window.label_contains("Naming block — invalid", "Linux")
+            window.click("Review permissions — invalid")
+            window.label_contains("Notice", "denied")
+            window.fill("Inspection destination — invalid", root / "inspection.bin")
+            window.idle()
+            window.click("Save inspection copy — invalid")
+            window.label_contains("Resolution confirmation", "Save inspection copy of")
+            window.label_contains("Resolution confirmation", str(root / "inspection.bin"))
+            window.click("Apply reviewed choice")
+            until("inspection bytes", lambda: (root / "inspection.bin").read_bytes() == b"invalid inspection")
+            window.label_contains("Notice", "Inspection copy saved durably")
+            window.idle()
+            assert remote()["invalid"]["file"]["entry"]["name"] == "invalid/name"
+            window.fill("Remote name — invalid", "valid.txt")
+            window.click("Rename on Drive — invalid")
+            window.label_contains("Resolution confirmation", 'Rename on Drive: "invalid/name" → "valid.txt"')
+            window.click("Apply reviewed choice")
+            window.label_contains("Action error", "owner")
+            window.idle()
+            assert "invalid/name" == remote()["invalid"]["file"]["entry"]["name"]
+            window.fill("Remote name — duplicate-a", "both.txt")
+            window.click("Rename on Drive — duplicate-a")
+            window.label_contains("Resolution confirmation", 'Rename on Drive: "duplicate.txt" → "both.txt"')
+            window.click("Apply reviewed choice")
+            window.label_contains("Action error", "exists")
+            window.idle()
+            assert bytes(remote()["both"]["bytes"]) == b"LOCAL both"
+            # A confirmation is tied to displayed metadata, not a later discovery.
+            window.fill("Remote name — duplicate-a", "renamed.txt")
+            window.click("Rename on Drive — duplicate-a")
+            window.label_contains("Resolution confirmation", 'Rename on Drive: "duplicate.txt" → "renamed.txt"')
+            edit_remote("duplicate-a", b"new duplicate contents")
+            window.click("Refresh folder — duplicate-a")
+            window.label_contains("Naming block — duplicate-a", "version: 2")
+            window.idle()
+            assert text(window.find("Remote name — duplicate-a")) == "renamed.txt"
+            window.click("Apply reviewed choice")
+            window.label_contains("Action error", "changed")
+            window.idle()
+            assert remote()["duplicate-a"]["file"]["entry"]["name"] == "duplicate.txt"
+            window.fill("Inspection destination — invalid", root / "stale-inspection.bin")
+            window.click("Save inspection copy — invalid")
+            window.label_contains("Resolution confirmation", "Save inspection copy of")
+            window.label_contains("Resolution confirmation", str(root / "stale-inspection.bin"))
+            edit_remote("invalid", b"changed inspection")
+            window.click("Refresh folder — invalid")
+            window.label_contains("Naming block — invalid", "version: 2")
+            window.idle()
+            assert text(window.find("Inspection destination — invalid")) == str(root / "stale-inspection.bin")
+            window.click("Apply reviewed choice")
+            window.label_contains("Action error", "changed")
+            window.idle()
+            assert not (root / "stale-inspection.bin").exists()
+            window.fill("Remote name — duplicate-a", "renamed.txt")
+            window.click("Rename on Drive — duplicate-a")
+            window.label_contains("Resolution confirmation", 'Rename on Drive: "duplicate.txt" → "renamed.txt"')
+            window.click("Apply reviewed choice")
+            until("renamed remote", lambda: remote()["duplicate-a"]["file"]["entry"]["name"] == "renamed.txt")
+            window.label_contains("Notice", "Remote rename completed")
+            window.idle()
+            assert until("renamed mounted bytes", lambda: (mount / "renamed.txt").read_bytes()) == b"new duplicate contents"
+            assert (mount / "duplicate.txt").read_bytes() == b"second duplicate"
+            make_conflict("cross")
+            terminal_conflict(env, log)
+            resolved("cross")
+            window.label_contains("Conflict status", "No pending conflicts")
+            assert (mount / "cross.txt").read_bytes() == b"DRIVE cross"
+            assert bytes(remote()["cross"]["bytes"]) == b"DRIVE cross"
+
+            make_conflict("restart")
+            local_save("unrelated", b"unrelated continues")
+            until("unrelated upload with conflict", lambda: bytes(remote()["unrelated"]["bytes"]) == b"unrelated continues")
+            # Another engine client reviews the same persistent conflict; GTK observes it.
+            request(root, {"ReviewConflict": {"account_id": "alice", "entry_id": "restart"}})
+            window.label_contains("Reviewed versions — restart", "DRIVE")
+            window.click("Keep Drive — restart")
+            window.label_contains("Resolution confirmation", "restart")
+            window.click("Show conflicts and naming")
+            window.label_contains("Conflict navigation", "Reviewed choice shown")
+            screenshot_directory = os.environ.get("SYNCJETTY_TEST_SCREENSHOTS")
+            if screenshot_directory:
+                destination = pathlib.Path(screenshot_directory); destination.mkdir(parents=True, exist_ok=True)
+                filename = backend + "-conflict-panel.png"
+                screenshot = capture_directory / filename
+                capture_request = capture_directory / ".request-pending"
+                capture_request.write_text(filename)
+                capture_request.replace(capture_directory / "request")
+                def captured():
+                    error = capture_directory / "error"
+                    assert not error.exists(), error.read_text() if error.exists() else ""
+                    return screenshot.exists()
+                until("actual GTK settings surface PNG", captured)
+                assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), "GTK surface capture must be a PNG"
+                shutil.copyfile(screenshot, destination / filename)
+            # Closing the adapter during a provider phase does not cancel engine intent.
+            (root / "hold-resolution").touch()
+            window.click("Apply reviewed choice")
+            until("engine reached held resolution", lambda: (root / "resolution-entered").exists())
+            window.close()
+            (root / "hold-resolution").unlink()
+            resolved("restart")
+            assert (mount / "restart.txt").read_bytes() == b"DRIVE restart"
+            # Leave a new unresolved conflict for persistence after a complete restart.
+            process = launch(env, "window", log); processes.append(process)
+            window = Window(process); window.select_account("alice")
+            window.check("Work offline", True); wait_account(root, "alice", lambda a: a["work_offline"])
+            local_save("restart", b"SECOND LOCAL restart")
+            edit_remote("restart", b"SECOND DRIVE restart")
+            reconnect_conflict("restart")
+            window.close()
+            assert daemon.poll() is None and pending("restart")
+            assert (mount / "restart.txt").read_bytes() == b"SECOND LOCAL restart"
+            daemon.send_signal(signal.SIGTERM); assert daemon.wait(timeout=TIMEOUT) == 0
+            daemon = launch(env, "daemon", log); processes.append(daemon)
+            until("durable unresolved conflict", lambda: pending("restart"))
+            process = launch(env, "window", log); processes.append(process)
+            window = Window(process); window.select_account("alice")
+            window.label_contains("Conflict — restart", "restart")
+            window.close()
+            daemon.send_signal(signal.SIGTERM); assert daemon.wait(timeout=TIMEOUT) == 0
+        print(f"PASS {backend}: actual GTK conflict/deletion choices, stale rejection, journal/restart, naming/inspection, permission holds, mounted and remote bytes")
+    except BaseException:
+        if log_path.exists(): print(log_path.read_text(errors="replace"), file=sys.stderr)
+        raise
+    finally:
+        for process in reversed(processes):
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try: process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=3)
+        if os.path.ismount(mount): subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)
+        if os.path.ismount(root / "bob-drive"): subprocess.run(["fusermount3", "-u", str(root / "bob-drive")], check=True, timeout=3)
+
+
 assert os.environ.get("SYNCJETTY_TEST_DESKTOP") == "1", "Desktop acceptance requires explicit opt-in"
 assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "Desktop acceptance requires a user D-Bus session"
 assert pathlib.Path("/dev/fuse").exists(), "Desktop acceptance requires /dev/fuse and mount permission"
@@ -434,3 +876,4 @@ if os.environ.get("DISPLAY"):
 assert backends, "Desktop acceptance requires WAYLAND_DISPLAY and/or DISPLAY; no display was skipped"
 for backend in backends:
     exercise(backend)
+    conflict_exercise(backend)

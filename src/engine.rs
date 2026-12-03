@@ -335,15 +335,15 @@ impl Engine {
                 if !offline { self.enqueue_sync(account_id); }
             },
             Command::ReviewName { account_id, entry_id } => {
-                drop(state); self.resolve_name_owned(account_id, entry_id, None, None).await?;
+                drop(state); self.resolve_name_owned(account_id, entry_id, None, None, None).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
-            Command::RenameRemote { account_id, entry_id, name } => {
-                drop(state); self.resolve_name_owned(account_id, entry_id, Some(name), None).await?;
+            Command::RenameRemote { account_id, entry_id, reviewed, name } => {
+                drop(state); self.resolve_name_owned(account_id, entry_id, Some(reviewed), Some(name), None).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
-            Command::InspectName { account_id, entry_id, destination } => {
-                drop(state); self.resolve_name_owned(account_id, entry_id, None, Some(destination)).await?;
+            Command::InspectName { account_id, entry_id, reviewed, destination } => {
+                drop(state); self.resolve_name_owned(account_id, entry_id, Some(reviewed), None, Some(destination)).await?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::SyncNow { account_id } => {
@@ -507,10 +507,10 @@ impl Engine {
         Ok(state.snapshot.clone())
     }
 
-    async fn resolve_name_owned(&self, account: String, entry: String, name: Option<String>, destination: Option<PathBuf>) -> Result<()> {
+    async fn resolve_name_owned(&self, account: String, entry: String, reviewed: Option<Entry>, name: Option<String>, destination: Option<PathBuf>) -> Result<()> {
         let engine = self.clone();
         tokio::spawn(async move {
-            let result = engine.resolve_name_checked(&account, &entry, name.as_deref(), destination.as_deref()).await;
+            let result = engine.resolve_name_checked(&account, &entry, reviewed.as_ref(), name.as_deref(), destination.as_deref()).await;
             if let Err(error) = &result {
                 let mut state = engine.0.state.lock().await;
                 state.snapshot.notice = Some(format!("Name resolution failed: {error:#}")); state.persist()?;
@@ -519,8 +519,8 @@ impl Engine {
         }).await?
     }
 
-    async fn resolve_name_checked(&self, account_id: &str, entry_id: &str, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
-        let result = self.resolve_name(account_id, entry_id, name, destination).await;
+    async fn resolve_name_checked(&self, account_id: &str, entry_id: &str, reviewed: Option<&Entry>, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
+        let result = self.resolve_name(account_id, entry_id, reviewed, name, destination).await;
         if result.as_ref().err().and_then(|e| e.downcast_ref::<ProviderError>()).is_some_and(|e| matches!(e, ProviderError::Unauthorized)) {
             let mut state = self.0.state.lock().await;
             if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) { account.needs_reconnect = true; }
@@ -529,7 +529,7 @@ impl Engine {
         result
     }
 
-    async fn resolve_name(&self, account_id: &str, entry_id: &str, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
+    async fn resolve_name(&self, account_id: &str, entry_id: &str, reviewed: Option<&Entry>, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
         let (expected, parent) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
@@ -537,6 +537,7 @@ impl Engine {
             let listing = account.listings.iter().find(|l| l.entries.iter().any(|e| e.id == entry_id)).context("Entry not discovered in this account")?;
             anyhow::ensure!(listing.state == Discovery::Complete, "Refresh complete sibling discovery before resolving names");
             let entry = listing.entries.iter().find(|e| e.id == entry_id).unwrap();
+            if let Some(reviewed) = reviewed { anyhow::ensure!(reviewed == entry, "Reviewed remote metadata changed; refresh the folder and review again before resolving names"); }
             if let Some(name) = name {
                 anyhow::ensure!(!name.is_empty() && name != "." && name != ".." && name.len() <= 255 && !name.contains(['/', '\0']), "Choose a Linux-representable name");
                 anyhow::ensure!(!listing.entries.iter().any(|e| e.id != entry_id && e.name == name), "Sibling name already exists; no overwrite is permitted");

@@ -62,14 +62,14 @@ async fn large_paginated_inventory_remains_controllable_after_restart() {
     let snapshot = client.request(Command::Snapshot).await.unwrap();
     assert!(serde_json::to_vec(&snapshot).unwrap().len() > 4 * 1024 * 1024);
     assert_eq!(snapshot.accounts[0].listings[0].entries.last().unwrap().id, "14-999");
-    assert!(engine.shutdown().await);
-    task.abort(); let _ = task.await;
+    client.request(Command::Quit).await.unwrap();
+    task.await.unwrap().unwrap();
     let daemon = ipc::Daemon::acquire().unwrap();
     let engine = Engine::open(&path, deps()).unwrap();
     let task = tokio::spawn(daemon.serve(engine.clone()));
     let retained = client.request(Command::Cancel).await.unwrap();
     assert_eq!(retained.accounts[0].listings[0].entries.last().unwrap().name, format!("14-999-{}", "x".repeat(240)));
     assert_eq!(retained.accounts[0].listings[0].state, Discovery::Complete);
-    assert!(engine.shutdown().await);
-    task.abort(); let _ = task.await;
+    client.request(Command::Quit).await.unwrap();
+    task.await.unwrap().unwrap();
 }

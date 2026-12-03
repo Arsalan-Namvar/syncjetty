@@ -1,9 +1,15 @@
 [Unit]
-Description=Syncjetty Google Drive metadata engine
+Description=Syncjetty streamed-drive background engine
+After=graphical-session-pre.target
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/syncjetty daemon
+ExecStop=/usr/bin/syncjetty quit --wait
+# A busy FUSE mount is a refusal, not permission to kill its daemon.
+TimeoutStopSec=infinity
+SendSIGKILL=no
+KillMode=none
 Restart=on-failure
 RestartSec=3
 UMask=0077

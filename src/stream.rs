@@ -1,10 +1,72 @@
 use super::*;
 
+// mountinfo escapes exactly these four bytes, including in non-UTF-8 paths.
+fn mountinfo_path(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut encoded = Vec::new();
+    for byte in path.as_os_str().as_bytes() {
+        match byte {
+            b' ' => encoded.extend_from_slice(b"\\040"),
+            b'\t' => encoded.extend_from_slice(b"\\011"),
+            b'\n' => encoded.extend_from_slice(b"\\012"),
+            b'\\' => encoded.extend_from_slice(b"\\134"),
+            _ => encoded.push(*byte),
+        }
+    }
+    encoded
+}
+
+async fn recover_disconnected_mount(account: &Account) -> Result<()> {
+    let path = &account.mount_path;
+    anyhow::ensure!(account.activated && account.mount_identity.is_some(), "Only approved account mounts can be recovered");
+    anyhow::ensure!(path.is_absolute() && path.parent().is_some(), "Invalid approved mount location");
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        anyhow::ensure!(matches!(component, Component::RootDir | Component::Normal(_)), "Invalid approved mount path");
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => anyhow::ensure!(!metadata.file_type().is_symlink(), "Mount path cannot traverse symbolic links"),
+            Err(error) if current == *path && error.raw_os_error() == Some(libc::ENOTCONN) => break,
+            // Missing/replaced/unavailable roots are not disconnected FUSE
+            // ownership evidence. Normal activation validation handles them.
+            Err(_) => return Ok(()),
+        }
+        if current == *path { return Ok(()); }
+    }
+    let encoded = mountinfo_path(path);
+    let mounts = fs::read("/proc/self/mountinfo").context("Read mount ownership before disconnected-drive recovery")?;
+    let owner = format!("user_id={}", unsafe { libc::geteuid() });
+    let mut matched = false;
+    for line in mounts.split(|byte| *byte == b'\n') {
+        let mut fields = line.split(|byte| *byte == b' ');
+        let root = fields.nth(3);
+        if fields.next() != Some(encoded.as_slice()) { continue; }
+        anyhow::ensure!(!matched, "Multiple mounts occupy the approved location; refusing automatic recovery");
+        matched = true;
+        let separator = fields.find(|field| *field == b"-");
+        let kind = fields.next();
+        let source = fields.next();
+        let options = fields.next().unwrap_or_default();
+        anyhow::ensure!(root == Some(b"/") && separator.is_some()
+            && matches!(kind, Some(b"fuse") | Some(b"fuse.syncjetty"))
+            && source == Some(b"syncjetty")
+            && options.split(|byte| *byte == b',').any(|option| option == owner.as_bytes()),
+            "Disconnected mount is not this user's Syncjetty filesystem; refusing recovery");
+    }
+    anyhow::ensure!(matched, "Disconnected mount has no verified Syncjetty ownership; refusing recovery");
+    anyhow::ensure!(fs::symlink_metadata(path).is_err_and(|error| error.raw_os_error() == Some(libc::ENOTCONN)),
+        "Mount changed while recovering; refusing to unmount a live filesystem");
+    // A disconnected FUSE server cannot serve requests. Still never force or
+    // lazy-detach it: kernel busy checks protect remaining handles/directories.
+    let output = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(path).output().await?;
+    anyhow::ensure!(output.status.success(), "Cannot recover disconnected drive at {}: {}. Close remaining files/directories and retry Mount", path.display(), String::from_utf8_lossy(&output.stderr).trim());
+    Ok(())
+}
 
 impl Engine {
-    pub(super) fn enqueue_mount(&self, account_id: String) {
+    pub(super) fn enqueue_mount(&self, account_id: String, work: WorkGuard) {
         let engine = self.clone();
-        tokio::spawn(async move { engine.mount_account(&account_id).await; });
+        tokio::spawn(async move { let _work = work; engine.mount_account(&account_id).await; });
     }
     pub async fn resume_mounts(&self) -> Result<()> {
         let ids = self.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
@@ -23,6 +85,7 @@ impl Engine {
         let result = async {
             anyhow::ensure!(!self.0.mounts.lock().unwrap().contains_key(id), "Already mounted");
             let account = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).cloned().context("Unknown account")?;
+            recover_disconnected_mount(&account).await?;
             let _ = BACKGROUND_WORK.scope(true, self.write_permission(id, &account.identity.root_id, true)).await;
             let path = empty_mount(&account.mount_path)?;
             let metadata = fs::metadata(&path)?;
@@ -51,7 +114,18 @@ impl Engine {
     }
     async fn unmount_locked(&self, id: &str) -> bool {
         let path = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).map(|a| a.mount_path.clone());
-        if !self.0.mounts.lock().unwrap().contains_key(id) { return true; }
+        if !self.0.mounts.lock().unwrap().contains_key(id) {
+            let account = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == id).cloned();
+            if let Some(account) = account {
+                if let Err(error) = recover_disconnected_mount(&account).await {
+                    let mut state = self.0.state.lock().await;
+                    state.snapshot.notice = Some(format!("Cannot unmount account {id}: {error:#}"));
+                    let _ = state.persist();
+                    return false;
+                }
+            }
+            return true;
+        }
         let opening = self.0.mounts.lock().unwrap().get(id).is_some_and(|mount| mount.storage_opens.load(std::sync::atomic::Ordering::SeqCst) != 0);
         if opening {
             let mut state = self.0.state.lock().await;
@@ -61,7 +135,7 @@ impl Engine {
         }
         let Some(path) = path else { return false; };
         // Never use lazy (-z) or forced unmount. Busy applications retain their drive.
-        let result = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(path).output().await;
+        let result = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(&path).output().await;
         let success = result.as_ref().is_ok_and(|output| output.status.success());
         if success {
             let session = self.0.mounts.lock().unwrap().remove(id);
@@ -71,21 +145,80 @@ impl Engine {
         if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == id) {
             if success { account.mount = MountState::Unmounted; }
         }
-        if !success { state.snapshot.notice = Some("Cannot unmount busy drive. Close files and application working directories, then U retries; drive remains mounted.".into()); }
+        if !success {
+            let reason = match &result {
+                Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                Err(error) => error.to_string(),
+            };
+            state.snapshot.notice = Some(format!("Cannot unmount account {id} at {}: {reason}. Close files and working directories or fix the unmount error, then retry; the drive remains mounted.", path.display()));
+        }
         let _ = state.persist();
         success
     }
     pub async fn shutdown(&self) -> bool {
-        self.0.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _lifecycle = self.0.lifecycle.lock().await;
-        let ids = self.0.mounts.lock().unwrap().keys().cloned().collect::<Vec<_>>();
-        for id in ids {
-            if !self.unmount_locked(&id).await {
+        let engine = self.clone();
+        tokio::spawn(async move { engine.shutdown_checked().await.is_ok() }).await.unwrap_or(false)
+    }
+
+    pub(super) async fn shutdown_checked(&self) -> Result<()> {
+        let _quit = self.0.quit.lock().await;
+        if self.0.stopped.is_cancelled() { return Ok(()); }
+        {
+            let _active = self.0.work.lock().unwrap();
+            self.0.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let result = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            // Cancel consent, but never cancel a provider mutation or an
+            // acknowledged save. Its registered owner must finish publishing.
+            {
+                // A credential save already in publication must commit its
+                // account identity before Quit can cancel any later consent.
+                // Timing out only drops this waiter, never the publication.
+                let _publication = tokio::time::timeout_at(deadline, self.0.publication.lock()).await
+                    .context("Cannot quit while credential publication is still in flight. Let the keyring save finish and retry; the engine remains running")?;
+                let mut state = self.0.state.lock().await;
+                state.authorization.cancel();
+                state.generation += 1;
+                state.snapshot.authorizing = false;
+                state.snapshot.notice = Some("Stopping: waiting for admitted operations; pending contents and conflicts are retained.".into());
+                state.persist()?;
+            }
+            let opening = self.0.mounts.lock().unwrap().iter().filter(|(_, mount)| mount.storage_opens.load(std::sync::atomic::Ordering::SeqCst) != 0).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            anyhow::ensure!(opening.is_empty(), "Cannot quit: account(s) {} have a running storage/file opener. Close it and retry; the engine remains running.", opening.join(", "));
+            tokio::time::timeout_at(deadline, async {
+                loop {
+                    let idle = self.0.idle.notified();
+                    if *self.0.work.lock().unwrap() == 0 { break; }
+                    idle.await;
+                }
+            }).await.context("Cannot quit while operations are still in flight. Let them finish and retry; the engine remains running")?;
+            let _lifecycle = self.0.lifecycle.lock().await;
+            let ids = self.0.state.lock().await.snapshot.accounts.iter().filter(|account| account.activated).map(|account| account.identity.id.clone()).collect::<Vec<_>>();
+            let mut blocked = Vec::new();
+            for id in ids {
+                if !self.unmount_locked(&id).await {
+                    let reason = self.0.state.lock().await.snapshot.notice.clone().unwrap_or_else(|| "Unmount did not complete".into());
+                    blocked.push(format!("{id}: {reason}"));
+                }
+            }
+            anyhow::ensure!(blocked.is_empty(), "Cannot quit: account(s) {} could not be safely unmounted. Close open files, working directories and file managers, check the status notice, then retry Quit; the engine remains running.", blocked.join(", "));
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some("Quit completed: all drives safely unmounted. Pending contents and conflicts retained for restart.".into());
+            state.persist()?;
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        match result {
+            Ok(()) => { self.0.stopped.cancel(); Ok(()) }
+            Err(error) => {
                 self.0.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
-                return false;
+                let mut state = self.0.state.lock().await;
+                state.snapshot.notice = Some(format!("Quit refused: {error:#}"));
+                let _ = state.persist();
+                eprintln!("syncjetty: Quit refused: {error:#}");
+                Err(error)
             }
         }
-        true
     }
     pub(super) async fn invalidate_namespace(&self, account_id: &str) -> Result<()> {
         let mounted = self.0.mounts.lock().unwrap().get(account_id).map(|mount| (mount.session.notifier(), mount.namespace.clone()));
@@ -118,6 +251,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_listing(&self, account_id: &str, folder_id: &str) -> Result<Vec<Entry>> {
+        let _work = self.admit_work()?;
         // FUSE consumes a complete namespace, unlike the UI's paginated metadata view.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
@@ -150,6 +284,7 @@ impl Engine {
         }
     }
     pub(crate) async fn filesystem_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File, i32> {
+        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
         let lock = self.0.content.lock().unwrap().entry((account_id.to_owned(), entry_id.to_owned())).or_default().clone();
         let _content = lock.lock().await;
         let result = self.download_content(account_id, entry_id).await;
@@ -310,18 +445,24 @@ impl Engine {
         self.filesystem_entry(account_id, entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
         let path = self.mounted_entry_path(account_id, entry_id).await?;
         let parent = path.parent().context("Entry has no containing mounted directory")?;
-        Self::open_mounted_path(parent).await
+        self.open_mounted_path(account_id, parent).await
     }
 
     fn start_default_opener(path: &Path) -> Result<tokio::process::Child> {
         tokio::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install/configure xdg-utils and a default application")
     }
 
-    async fn open_mounted_path(path: &Path) -> Result<()> {
+    async fn open_mounted_path(&self, account_id: &str, path: &Path) -> Result<()> {
+        let _lifecycle = self.0.lifecycle.lock().await;
+        anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
+        let storage_opens = self.0.mounts.lock().unwrap().get(account_id).context("Account mount session is unavailable")?.storage_opens.clone();
+        storage_opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handoff = StorageOpenGuard(storage_opens);
         let mut child = Self::start_default_opener(path)?;
+        drop(_lifecycle);
         match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
             Ok(status) => anyhow::ensure!(status?.success(), "The default application rejected the entry; configure xdg-utils and its MIME association"),
-            Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
+            Err(_) => { tokio::spawn(async move { let _handoff = handoff; let _ = child.wait().await; }); }
         }
         Ok(())
     }
@@ -337,7 +478,7 @@ impl Engine {
             if !target.is_folder() { self.filesystem_content(account_id, &target.id).await.map_err(std::io::Error::from_raw_os_error)?; }
             self.mounted_entry_path(account_id, entry_id).await?;
             let path = self.shortcut_link(account_id, entry_id).await?;
-            return Self::open_mounted_path(&path).await;
+            return self.open_mounted_path(account_id, &path).await;
         }
         let native = {
             let state = self.0.state.lock().await;
@@ -364,7 +505,7 @@ impl Engine {
         let current_path = self.mounted_entry_path(account_id, entry_id).await?;
         self.desktop_access(account_id, entry_id).await?;
         anyhow::ensure!(current_path == path, "Entry moved while opening; retry");
-        Self::open_mounted_path(&path).await
+        self.open_mounted_path(account_id, &path).await
         })
     }
     pub(crate) async fn native_link_available(&self, account_id: &str, entry_id: &str) -> bool {

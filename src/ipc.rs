@@ -98,11 +98,14 @@ async fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result
 // chunks, each prefixed by a big-endian u32 byte length, ending in a zero length.
 // There is no total response cap: a full inventory may exceed MAX_FRAME. Both
 // peers use this protocol exclusively, including error responses.
-async fn read_response(stream: &mut UnixStream) -> Result<Response> {
+async fn read_response(stream: &mut UnixStream, quitting: bool) -> Result<Response> {
     let mut frame = Vec::new();
     loop {
+        // The daemon owns Quit independently of this response deadline. An
+        // interactive caller may stop waiting without cancelling safe shutdown;
+        // the user service explicitly retries with `quit --wait`.
         let length = timeout(IO_TIMEOUT, stream.read_u32()).await
-            .context("Timed out reading daemon response chunk length")?? as usize;
+            .context(if quitting { "Timed out waiting for safe Quit; the daemon still owns the request. Check syncjetty status before retrying" } else { "Timed out reading daemon response chunk length" })?? as usize;
         ensure!(length <= RESPONSE_CHUNK, "Daemon response chunk exceeds {} bytes", RESPONSE_CHUNK);
         if length == 0 { break; }
         let start = frame.len();
@@ -143,12 +146,13 @@ impl Client {
     pub fn at(socket: PathBuf) -> Self { Self { socket } }
 
     pub async fn request(&self, command: Command) -> Result<Snapshot> {
+        let quitting = matches!(command, Command::Quit);
         let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(&self.socket)).await
             .context("Timed out connecting to Syncjetty daemon")?
             .with_context(|| format!("Connect to daemon at {}", self.socket.display()))?;
         ensure!(stream.peer_cred()?.uid() == uid()?, "Refusing a daemon owned by another user");
         write_frame(&mut stream, &command).await?;
-        match read_response(&mut stream).await? {
+        match read_response(&mut stream, quitting).await? {
             Response::Ok(snapshot) => Ok(snapshot),
             Response::Error(error) => bail!("{error}"),
         }
@@ -219,21 +223,33 @@ impl Daemon {
     pub async fn serve(self, engine: Engine) -> Result<()> {
         engine.resume_mounts().await?;
         let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+        let mut clients = tokio::task::JoinSet::new();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => { if engine.shutdown().await { break; } },
-                _ = terminate.recv() => { if engine.shutdown().await { break; } },
+                _ = engine.stopped() => break,
+                Some(_) = clients.join_next(), if !clients.is_empty() => {},
+                _ = tokio::signal::ctrl_c() => {
+                    let engine = engine.clone();
+                    clients.spawn(async move { let _ = engine.command(Command::Quit).await; });
+                },
+                _ = terminate.recv() => {
+                    let engine = engine.clone();
+                    clients.spawn(async move { let _ = engine.command(Command::Quit).await; });
+                },
                 connection = self.listener.accept() => {
                     let (mut stream, _) = connection?;
                     if stream.peer_cred()?.uid() != uid()? { continue; }
                     let Ok(permit) = capacity.clone().try_acquire_owned() else { continue; };
                     let engine = engine.clone();
-                    tokio::spawn(async move {
+                    clients.spawn(async move {
                         let _permit = permit;
                         let result: Result<Snapshot> = async {
                             let command: Command = serde_json::from_slice(&read_frame(&mut stream).await?)?;
-                            timeout(IO_TIMEOUT, engine.command(command)).await.context("Daemon command timed out")?
+                            // Never cancel an admitted lifecycle request at the
+                            // control timeout; its response says whether it stopped.
+                            if matches!(command, Command::Quit) { engine.command(command).await }
+                            else { timeout(IO_TIMEOUT, engine.command(command)).await.context("Daemon command timed out")? }
                         }.await;
                         let response = match result {
                             Ok(snapshot) => Response::Ok(snapshot),
@@ -246,6 +262,8 @@ impl Daemon {
                 }
             }
         }
+        // Deliver Quit's response before releasing socket and state ownership.
+        while clients.join_next().await.is_some() {}
         Ok(())
     }
 }

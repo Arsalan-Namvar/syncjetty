@@ -74,18 +74,28 @@ pub(super) fn reconcile_observed_entry(account: &mut Account, entry: &mut Entry)
 }
 
 fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
-    let mut affected = HashSet::from([id.to_owned()]);
-    loop {
-        let mut added = false;
-        for listing in &account.listings {
-            for entry in &listing.entries {
-                if affected.contains(&listing.folder_id) || entry.parents.iter().any(|parent| affected.contains(parent)) {
-                    added |= affected.insert(entry.id.clone());
-                }
+    // Build adjacency once instead of rescanning every entry at every depth.
+    // Include both observed listing membership and explicit parents: incomplete
+    // inventories and pending moves must retain their conservative scope.
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for listing in &account.listings {
+        for entry in &listing.entries {
+            children.entry(&listing.folder_id).or_default().push(&entry.id);
+            for parent in &entry.parents {
+                if parent != &listing.folder_id { children.entry(parent).or_default().push(&entry.id); }
             }
         }
-        if !added { return affected; }
     }
+    let mut affected = HashSet::from([id.to_owned()]);
+    let mut pending = vec![id];
+    while let Some(parent) = pending.pop() {
+        if let Some(descendants) = children.get(parent) {
+            for &child in descendants {
+                if affected.insert(child.to_owned()) { pending.push(child); }
+            }
+        }
+    }
+    affected
 }
 
 pub(super) fn scope_held(account: &Account, id: &str) -> bool {
@@ -135,6 +145,9 @@ fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
 }
 
 pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataChange>, outside: &HashSet<String>) {
+    // An idle changes page cannot alter namespace or local deletion visibility.
+    // Avoid rebuilding every folder's name indexes on each idle poll.
+    if changes.is_empty() { return; }
     // A membership event anywhere in a page invalidates destructive authority
     // for its whole scope, even when file events precede it in provider order.
     for change in &changes {

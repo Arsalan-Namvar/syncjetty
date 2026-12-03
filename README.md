@@ -88,3 +88,17 @@ cargo test --locked
 The [Rust CI workflow](.github/workflows/rust.yml) runs these exact commands on Ubuntu 24.04 with Rust 1.100.0 for pull requests targeting `main` and pushes to `main`. Its stable merge-check name is `Rust checks`; either command failing fails that job. The job has a 15-minute timeout and read-only repository permissions.
 
 Deterministic engine, IPC, authorization, Python 3 PTY, and real FUSE tests use isolated external adapters without Google access or the user's Secret Service. Run `cargo test --locked --test streamed --test tui` with accessible `/dev/fuse` and `fusermount3`. On hosts without FUSE, explicitly set `SYNCJETTY_SKIP_FUSE=1`; that skips mounted-filesystem evidence, not a pass for it. These tests do not replace opt-in live Google, Secret Service, or desktop acceptance: follow [authorized live acceptance](docs/publisher-oauth.md) only with explicit authorization. Historical [ticket #2 evidence](docs/verification-ticket-2.md) does not verify the streamed-drive slice.
+
+## Discovery performance
+
+The opt-in [ticket #29 benchmark](docs/verification-ticket-29.md) measures real
+Engine controls and FUSE files with a controlled adapter or the existing retained
+authorized Google session. Micro mode is for a short isolated check; full mode
+creates exactly 10,000 1 KiB files plus 8/16/32 MiB files in a new disposable root.
+It records activation metadata separately from transfers, idle checks, local
+durable-save discovery (2-second target) and background remote discovery
+(30-second target). Targets apply only online, idle and unthrottled; invalid
+conditions are explicit, not passing measurements. Live mode requires explicit
+disposable-storage authorization, retains remote folders, and never uses private
+content as a fixture. Results are pending verification; controlled timings are
+not live Drive evidence or a native-versus-rclone performance claim.

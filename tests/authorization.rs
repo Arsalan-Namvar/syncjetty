@@ -147,6 +147,42 @@ async fn cancellation_does_not_acknowledge_while_credential_publication_is_in_fl
     assert!(engine.shutdown().await);
 }
 
+#[tokio::test]
+async fn quit_refuses_blocked_credential_publication_then_preserves_connected_identity_on_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state");
+    let provider = Arc::new(Google { identity: Mutex::new("alice".into()), wait_for_cancel: AtomicBool::new(false), revoked: AtomicBool::new(false) });
+    let vault = Arc::new(DelayedSecrets { values: Mutex::new(HashMap::new()), entered: tokio::sync::Notify::new(), release: (Mutex::new(false), std::sync::Condvar::new()), delay: AtomicBool::new(true) });
+    let engine = Engine::open(&database, Dependencies { drive: provider.clone(), credentials: vault.clone() }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap();
+    vault.entered.notified().await;
+
+    let quit = tokio::time::timeout(std::time::Duration::from_secs(4), engine.command(Command::Quit)).await;
+    let refused = engine.command(Command::Snapshot).await.unwrap();
+    // Release before assertions, even when the broken implementation cancelled
+    // publication or a regression made Quit wait beyond its refusal deadline.
+    *vault.release.0.lock().unwrap() = true;
+    vault.release.1.notify_all();
+
+    let error = quit.expect("Quit must refuse rather than wait indefinitely on a keyring save").unwrap_err();
+    assert!(format!("{error:#}").contains("credential publication"), "{error:#}");
+    assert!(refused.authorizing, "a refused Quit must not cancel an in-flight credential publication");
+    assert!(refused.accounts.is_empty());
+    let connected = settled(&engine).await;
+    assert_eq!(connected.accounts[0].identity.id, "alice");
+    assert_eq!(vault.load("alice").unwrap().refresh_token, "alice");
+    engine.command(Command::Quit).await.unwrap();
+    drop(engine);
+
+    let restarted = Engine::open(&database, Dependencies { drive: provider, credentials: vault.clone() }).unwrap();
+    let recovered = restarted.command(Command::Snapshot).await.unwrap();
+    assert!(!recovered.authorizing);
+    assert_eq!(recovered.accounts[0].identity.id, "alice");
+    assert_eq!(recovered.accounts[0].identity.email, "alice@example.test");
+    assert_eq!(vault.load(&recovered.accounts[0].identity.id).unwrap().refresh_token, "alice");
+    restarted.command(Command::Quit).await.unwrap();
+}
+
 struct IndependentGoogle {
     google: Google,
     blocked: Mutex<Option<String>>,

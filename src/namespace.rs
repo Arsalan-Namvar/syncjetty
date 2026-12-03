@@ -55,6 +55,7 @@ fn queue(account: &mut Account, entry: Entry, desired: Option<Entry>) {
 
 impl Engine {
     pub(crate) async fn filesystem_rename(&self, account_id: &str, entry_id: &str, parent_id: &str, name: &str, replace: bool) -> Result<Entry, i32> {
+        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
         if name.is_empty() || name == "." || name == ".." || name.len() > 255 || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
         // Serialize intent with uploads and conflict resolutions, including uncertain requests.
         let locks = self.account_locks(account_id);
@@ -108,6 +109,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_delete(&self, account_id: &str, entry_id: &str) -> Result<(), i32> {
+        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
         let locks = self.account_locks(account_id);
         let _sync = locks.sync.lock().await;
         let mut state = self.0.state.lock().await;

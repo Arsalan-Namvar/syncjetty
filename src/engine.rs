@@ -77,6 +77,10 @@ struct Shared {
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     transfers: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
+    work: StdMutex<usize>,
+    idle: tokio::sync::Notify,
+    quit: Mutex<()>,
+    stopped: CancellationToken,
     cache: PathBuf,
     storage: Mutex<()>,
     disk: Arc<dyn DiskSpace>,
@@ -93,6 +97,23 @@ struct MountedSession {
 struct StorageOpenGuard(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for StorageOpenGuard {
     fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+}
+
+/// Admission and shutdown share the counter lock: shutdown cannot miss work
+/// between its policy check and its registration, including queued tasks.
+struct WorkGuard(Arc<Shared>);
+impl Clone for WorkGuard {
+    fn clone(&self) -> Self {
+        *self.0.work.lock().unwrap() += 1;
+        Self(self.0.clone())
+    }
+}
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        let mut active = self.0.work.lock().unwrap();
+        *active -= 1;
+        if *active == 0 { self.0.idle.notify_one(); }
+    }
 }
 
 struct State {
@@ -127,6 +148,15 @@ impl State {
 }
 
 impl Engine {
+    fn admit_work(&self) -> Result<WorkGuard> {
+        let mut active = self.0.work.lock().unwrap();
+        anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine is stopping; no new work accepted. Pending contents and conflicts are retained.");
+        *active += 1;
+        Ok(WorkGuard(self.0.clone()))
+    }
+
+    pub(crate) async fn stopped(&self) { self.0.stopped.cancelled().await; }
+
     fn account_locks(&self, account: &str) -> Arc<AccountLocks> {
         self.0.account_locks.lock().unwrap().entry(account.to_owned()).or_default().clone()
     }
@@ -213,13 +243,20 @@ impl Engine {
         let metadata = fs::symlink_metadata(&cache)?;
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
-        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
+        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(0), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
         engine.recover_cache()?;
         Ok(engine)
     }
 
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
     pub async fn command(&self, command: Command) -> Result<Snapshot> {
+        if matches!(command, Command::Quit) {
+            // A disconnected control client must not cancel an in-flight stop.
+            let engine = self.clone();
+            tokio::spawn(async move { engine.shutdown_checked().await }).await??;
+            return Ok(self.0.state.lock().await.snapshot.clone());
+        }
+        let _work = if matches!(command, Command::Snapshot) { None } else { Some(self.admit_work()?) };
         let _publication = if matches!(command, Command::Cancel | Command::Connect { .. }) {
             Some(self.0.publication.lock().await)
         } else { None };
@@ -235,9 +272,11 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         match command {
             Command::OpenNativePath { path } => {
+                let work = _work.as_ref().unwrap().clone();
                 drop(state);
                 let engine = self.clone();
                 tokio::spawn(async move {
+                    let _work = work;
                     let result = engine.open_native_path(&path).await;
                     if let Err(error) = &result {
                         let mut state = engine.0.state.lock().await;
@@ -290,8 +329,9 @@ impl Engine {
             },
             Command::ResolveNamespace { account_id, entry_id, remote, keep_local } => {
                 drop(state);
+                let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
-                tokio::spawn(async move { engine.resolve_namespace(&account_id, &entry_id, remote, keep_local).await }).await??;
+                tokio::spawn(async move { let _work = work; engine.resolve_namespace(&account_id, &entry_id, remote, keep_local).await }).await??;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::ReviewConflict { account_id, entry_id } => {
@@ -320,7 +360,7 @@ impl Engine {
                     "Background activity resumed. Work offline, if enabled, still prohibits all network access.".into()
                 });
                 state.persist()?;
-                if !paused { self.enqueue_sync(account_id); }
+                if !paused { self.enqueue_sync(account_id, _work.as_ref().unwrap().clone()); }
             },
             Command::SetOffline { account_id, offline } => {
                 let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
@@ -332,7 +372,7 @@ impl Engine {
                     "Working online. Pending work will reconcile with current Drive state; reconnect in the browser if authorization is paused.".into()
                 });
                 state.persist()?;
-                if !offline { self.enqueue_sync(account_id); }
+                if !offline { self.enqueue_sync(account_id, _work.as_ref().unwrap().clone()); }
             },
             Command::ReviewName { account_id, entry_id } => {
                 drop(state); self.resolve_name_owned(account_id, entry_id, None, None).await?;
@@ -362,7 +402,7 @@ impl Engine {
                 account.checking = true;
                 account.check_error = None;
                 state.persist()?;
-                self.enqueue_check(account_id);
+                self.enqueue_check(account_id, _work.as_ref().unwrap().clone());
             },
             Command::Mount { account_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -371,13 +411,14 @@ impl Engine {
                 if !matches!(account.mount, MountState::Mounted | MountState::Mounting) {
                     account.mount = MountState::Mounting;
                     state.persist()?;
-                    self.enqueue_mount(account_id);
+                    self.enqueue_mount(account_id, _work.as_ref().unwrap().clone());
                 }
             },
             Command::Unmount { account_id } => {
                 anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id), "Unknown account");
+                let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
-                tokio::spawn(async move { engine.unmount_account(&account_id).await; });
+                tokio::spawn(async move { let _work = work; engine.unmount_account(&account_id).await; });
             },
             Command::OpenStorage { account_id } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -385,8 +426,10 @@ impl Engine {
                 anyhow::ensure!(account.activated, "Review and activate this account before opening storage");
                 anyhow::ensure!(matches!(account.mount, MountState::Mounted), "Mount this account before opening storage; retry its mount if it failed");
                 state.snapshot.notice = Some(format!("Open storage pending for account {account_id}"));
+                let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
                 tokio::spawn(async move {
+                    let _work = work;
                     let result = engine.open_storage_default(&account_id).await;
                     let mut state = engine.0.state.lock().await;
                     state.snapshot.notice = Some(match result {
@@ -400,8 +443,10 @@ impl Engine {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
                 anyhow::ensure!(state.snapshot.accounts.iter().any(|a| a.identity.id == account_id && a.activated && matches!(a.mount, MountState::Mounted)), "Mount this account before opening files (M)");
                 state.snapshot.notice = Some(format!("{} pending for {entry_id} in account {account_id}", if reveal { "Reveal" } else { "Open" }));
+                let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
                 tokio::spawn(async move {
+                    let _work = work;
                     let result = if reveal { engine.reveal_default(&account_id, &entry_id).await } else { engine.open_default(&account_id, &entry_id).await };
                     let action = if reveal { "Reveal" } else { "Open" };
                     let mut state = engine.0.state.lock().await;
@@ -439,8 +484,9 @@ impl Engine {
                 state.snapshot.authorizing = true;
                 state.snapshot.notice = Some("Complete authorization in the system browser; Esc cancels".into());
                 state.persist()?;
+                let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
-                tokio::spawn(async move { engine.authorize(generation, cancel, reconnect).await; });
+                tokio::spawn(async move { engine.authorize(generation, cancel, reconnect, work).await; });
             },
             Command::Activate { account_id, mount_path, cache_bytes, accept_deletion } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -459,7 +505,7 @@ impl Engine {
                 account.activated = true;
                 state.snapshot.notice = Some("Activation approved. Local saves are durable pending uploads; cloud completion is separate. Local disk failure can lose work before upload.".into());
                 state.persist()?;
-                self.enqueue_mount(account_id);
+                self.enqueue_mount(account_id, _work.as_ref().unwrap().clone());
                 self.start_sync_worker();
             },
             Command::Browse { account_id, folder_id, more } => {
@@ -499,17 +545,21 @@ impl Engine {
                 }
                 listing.state = Discovery::Loading;
                 state.persist()?;
+                let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
                 let background = BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false);
-                tokio::spawn(BACKGROUND_WORK.scope(background, async move { engine.browse(account_id, folder_id, page).await; }));
+                tokio::spawn(BACKGROUND_WORK.scope(background, async move { let _work = work; engine.browse(account_id, folder_id, page).await; }));
             },
+            Command::Quit => unreachable!("Quit is handled before admission"),
         }
         Ok(state.snapshot.clone())
     }
 
     async fn resolve_name_owned(&self, account: String, entry: String, name: Option<String>, destination: Option<PathBuf>) -> Result<()> {
+        let work = self.admit_work()?;
         let engine = self.clone();
         tokio::spawn(async move {
+            let _work = work;
             let result = engine.resolve_name_checked(&account, &entry, name.as_deref(), destination.as_deref()).await;
             if let Err(error) = &result {
                 let mut state = engine.0.state.lock().await;
@@ -632,7 +682,7 @@ impl Engine {
         Ok(())
     }
 
-    async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>) {
+    async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>, work: WorkGuard) {
         let authorization = self.0.dependencies.drive.authorize(cancel.clone());
         let authorized = match &reconnect {
             // Authorization must bypass the auth pause it is repairing, but
@@ -673,7 +723,7 @@ impl Engine {
                 account.identity = identity;
                 account.needs_reconnect = false;
                 if account.activated && !account.paused && !account.work_offline { account.checking = true; }
-                if account.activated { self.enqueue_sync(account.identity.id.clone()); }
+                if account.activated { self.enqueue_sync(account.identity.id.clone(), work.clone()); }
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
                 state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, paused: false, checking: false, last_successful_check: None, check_error: None, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });

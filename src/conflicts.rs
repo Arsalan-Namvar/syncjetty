@@ -4,8 +4,10 @@ use std::io::{Read, Write};
 
 impl Engine {
     pub(super) async fn conflict_owned(&self, account: String, entry: String, resolution: Option<(ConflictReview, ConflictChoice)>) -> Result<()> {
+        let work = self.admit_work()?;
         let engine = self.clone();
         tokio::spawn(async move {
+            let _work = work;
             let result = engine.conflict_checked(&account, &entry, resolution).await;
             if let Err(error) = &result {
                 let mut state = engine.0.state.lock().await;

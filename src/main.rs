@@ -19,6 +19,24 @@ async fn run() -> Result<()> {
         Client::new()?.request(Command::OpenNativePath { path }).await?;
         return Ok(());
     }
+    if mode == "quit" {
+        let wait = match args.next().as_deref() { None => false, Some("--wait") => true, _ => bail!("Usage: syncjetty quit [--wait]") };
+        if args.next().is_some() { bail!("Usage: syncjetty quit [--wait]"); }
+        let client = Client::new()?;
+        loop {
+            match client.request(Command::Quit).await {
+                Ok(_) => { println!("Syncjetty safely stopped; pending contents and conflicts retained."); return Ok(()); }
+                Err(error) if wait => {
+                    let absent = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                        .any(|error| matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
+                    if absent { return Ok(()); }
+                    eprintln!("syncjetty: safe stop waiting: {error:#}");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|daemon|status|quit]"); }
     match mode.as_str() {
         "daemon" => {
@@ -36,10 +54,9 @@ async fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
             Ok(())
         }
-        "quit" => bail!("Remote shutdown is unsupported. Closing the TUI with q leaves the daemon and mounts running. Press U in the TUI to safely unmount each drive, then stop the user service with `systemctl --user stop syncjetty.service` (or send SIGTERM to the daemon). Busy drives remain mounted; close their files and working directories before retrying."),
         "--help" | "-h" => {
             println!("Graphical settings: syncjetty settings (native GTK4; Wayland or X11). Closing settings leaves the engine running.");
-            println!("Usage: syncjetty [tui|daemon|status|quit]\n\n  tui     Keyboard interface (default); auto-starts the daemon\n  daemon  Run background streamed-drive engine in the foreground\n  status  Print a running daemon's snapshot as JSON\n  quit    Explain safe shutdown; remote shutdown is unsupported\n\nRequires a private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse. State: $XDG_STATE_HOME/syncjetty\nor $HOME/.local/state/syncjetty. Streamed My Drive; ordinary files download on demand.\nCreate ordinary files/folders and edit ordinary files where permitted. Saves acknowledge durable local\nwork, not cloud completion; pending uploads/failures and conflict holds appear in shared status.\nKnown permission denial rejects writes; later failures preserve pending work. C opens two-version\nconflicts: review identities and versions, choose local/Drive/both, then explicitly confirm with y.\nNewer edits reject stale choices. Existing read-only OAuth grants require reconnecting for full Drive scope.\nDrive shortcuts use only their own account: Enter follows, p pins target contents for offline use.\nRename/move/deletion acts on the shortcut, never its target. Mirrored folders, cache-budget enforcement\nand local symbolic-link creation/copying are unsupported.");
+            println!("Usage: syncjetty [tui|settings|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  Graphical controls; closing them leaves drives running\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing either control interface leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
             Ok(())
         }
         _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|daemon|status|quit]"),

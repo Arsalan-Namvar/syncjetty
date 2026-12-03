@@ -15,7 +15,28 @@ Graphical acceptance is opt-in: `SYNCJETTY_TEST_DESKTOP=1 cargo test --locked --
 
 Packaged builds require publisher-owned Google desktop OAuth configuration. A source build without it launches normally but explains that authorization is unavailable. End users are not asked to create Google projects or edit configuration. See [publisher provisioning, runtime requirements, and authorized live acceptance](docs/publisher-oauth.md).
 
-Install `fuse3`, `xdg-utils`, and the Secret Service requirements below. Activation mounts only the approved empty dedicated directory. The TUI shows mount and download failures, cloud-only/cached state, and entries held for duplicate or Linux-incompatible names. Enter opens ordinary files through the default application; `M` mounts/retries and `U` safely unmounts. Closing the TUI leaves the engine running. `syncjetty status` reports the shared state; `syncjetty daemon` starts it directly. An optional [systemd user service](packaging/syncjetty.service) supports background startup. SIGTERM requests non-forced unmount; busy drives keep the daemon alive until applications release them.
+Install `fuse3`, `xdg-utils`, and the Secret Service requirements below. Activation mounts only the approved empty dedicated directory. The TUI shows mount and download failures, cloud-only/cached state, and entries held for duplicate or Linux-incompatible names. Enter opens ordinary files through the default application; `M` mounts/retries and `U` safely unmounts. Lowercase `q`, Ctrl-C, or closing the TUI only closes controls; closing GTK settings also leaves the engine and mounted drives running. `syncjetty status` reports the shared state; `syncjetty daemon` starts it directly.
+
+## Background startup and safe Quit
+
+Run `syncjetty quit`, or press uppercase **Q — Quit app** in the TUI, to request safe shutdown of **all accounts**. Quit stops accepting new work, lets admitted operations settle, retains acknowledged pending bytes and conflicts, and unmounts without force or lazy detach. It does **not** wait for cloud completion or turn paused/offline accounts online. An open file, current working directory, file manager/opener, or unmount error refuses Quit with an account-specific explanation; the daemon remains recoverable and busy drives stay mounted. Already unmounted accounts are shown as unmounted and can be mounted again. Close those applications/directories and retry Quit. Ordinary CLI Quit returns a refusal rather than waiting indefinitely; an unusually slow stop may continue under daemon ownership after the control response times out, so check `syncjetty status` before retrying. Never delete state to resolve a refusal.
+
+For rootless start at login, build the binary and explicitly install it and the [systemd user unit](packaging/syncjetty.service):
+
+```sh
+sh packaging/install-user-service.sh "$(realpath target/debug/syncjetty)"
+# Before starting the service, safely stop any daemon auto-started by a control window:
+"$HOME/.local/bin/syncjetty" quit --wait
+systemctl --user daemon-reload
+systemctl --user enable --now syncjetty.service
+systemctl --user status syncjetty.service
+```
+
+The installer only writes `~/.local/bin/syncjetty` and `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/syncjetty.service`; it neither enables nor starts/stops a service. Add `~/.local/bin` to your normal login PATH if needed. System packages may instead install the supplied unit with `/usr/bin/syncjetty`. All control windows and the service must use the same private `XDG_RUNTIME_DIR` and state directory (`$XDG_STATE_HOME/syncjetty`, otherwise `~/.local/state/syncjetty`); existing socket/state locks reject duplicate owners, including different sockets pointed at the same state. At login, the service restores each approved account mount and durable account modes, pending work, and conflict holds. Browser reconnection remains explicit if the desktop keyring/authorization is unavailable; an offline account is never reconnected or fetched automatically.
+
+`systemctl --user stop syncjetty.service` uses **`syncjetty quit --wait`**, an intentionally unbounded, one-second retrying safe stop. While a mount is busy, the service remains **deactivating**, not stopped: close files, working directories and file managers to let it finish. The unit disables forced killing and has no stop timeout, so systemd does not turn a refusal into a killed FUSE daemon. SIGTERM/SIGINT to the daemon requests the same safe stop; a refusal leaves it running, and another signal or Quit retries. Do not use `systemctl kill`, force/lazy unmount, or delete private state. A machine power-off or session manager forcibly terminating user processes cannot guarantee retention of mounted availability; acknowledged saves are still stored locally for restart. Optional linger is a separate administrator/user policy, not enabled by this installer.
+
+To stop login startup, first `systemctl --user disable syncjetty.service`, then safely stop it as above. Removing the installed binary/unit is optional and must happen only after a successful stop; do not remove private state/cache or credentials. [Ticket #25 verification instructions](docs/verification-ticket-25.md) exercise a unique isolated transient unit without enabling or touching an existing user's service.
 
 Pending uploads and failures remain visible in shared status and the TUI across restarts. Network or later permission failures preserve acknowledged local work; known permission denial rejects new writes. Do not discard private state or treat a successful local save as a confirmed remote backup. Existing read-only OAuth grants require reconnecting for the full Drive write scope; reconnect is explicit consent, not automatic authorization.
 

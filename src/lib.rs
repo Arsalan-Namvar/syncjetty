@@ -556,6 +556,7 @@ pub enum Command {
     PinShortcut { account_id: String, entry_id: String, pinned: bool },
     PinFile { account_id: String, entry_id: String, pinned: bool },
     Snapshot,
+    Quit,
 }
 
 #[derive(Clone, Debug)]

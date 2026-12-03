@@ -450,9 +450,8 @@ async fn acknowledged_existing_and_created_file_saves_survive_process_death() {
     child.kill().unwrap();
     let status = child.wait().unwrap();
     assert!(!status.success(), "the writer must die rather than shut down gracefully");
-    // The killed FUSE server cannot unmount itself. Remove only its dead mount.
-    let unmount = std::process::Command::new("fusermount3").args(["-u", "-z"]).arg(temp.path().join("drive")).status().unwrap();
-    assert!(unmount.success());
+    // Restart must recover the disconnected approved mount itself, without
+    // the harness masking it through a force/lazy unmount.
     ready.expect("child did not acknowledge its mounted saves");
     let cloud = Arc::new(Cloud::new());
     cloud.offline.store(true, Ordering::SeqCst);
@@ -1166,8 +1165,6 @@ async fn kill_during_transfer(directory: &Path, kind: &str) {
         }
     }).await;
     child.kill().unwrap();
-    let unmount = std::process::Command::new("fusermount3").args(["-u", "-z"]).arg(directory.join("drive")).status().unwrap();
-    assert!(unmount.success());
     assert!(!child.wait().unwrap().success());
     ready.expect("child did not enter its controlled transfer");
 }

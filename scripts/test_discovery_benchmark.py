@@ -13,7 +13,7 @@ import discovery_benchmark as benchmark
 
 
 class BenchmarkCliTests(unittest.TestCase):
-    def run_cli(self, *, pressure=0.0, load=0.0, busy=False, declared_invalid=False, failed_upload=False, bulk=False, resume=False):
+    def run_cli(self, *, pressure=0.0, load=0.0, busy=False, declared_invalid=False, failed_upload=False, bulk=False, resume=False, change_index=1):
         # The child protocol is the external Engine/Cargo seam, not the clock or
         # host qualification under test. Exercise the real CLI and summary writer.
         with tempfile.TemporaryDirectory() as directory:
@@ -24,6 +24,7 @@ class BenchmarkCliTests(unittest.TestCase):
                     "--load", "idle", "--network", "controlled", "--storage", "temporary"]
             if bulk:
                 argv.append("--bulk-downloads")
+            argv.extend(["--change-file-index", str(change_index)])
             source = ResumeTests().fixture(directory) if resume else None
             if resume:
                 profile = Path(directory) / "profile"
@@ -55,6 +56,13 @@ class BenchmarkCliTests(unittest.TestCase):
             class Child:
                 def __init__(self, *args, **kwargs):
                     self_env = kwargs["env"]
+                    conditions = json.loads((run / "conditions.json").read_text())
+                    if conditions["build_profile"] != "release" or conditions["change_file_index"] != change_index:
+                        raise AssertionError("missing build or owned-file provenance")
+                    if "--release" not in args[0]:
+                        raise AssertionError("performance scenario must use optimized build")
+                    if self_env.get("SYNCJETTY_BENCH_CHANGE_FILE_INDEX") != str(change_index):
+                        raise AssertionError("incorrect owned file selection")
                     if self_env.get("SYNCJETTY_BENCH_BULK_DOWNLOADS") != ("yes" if bulk else "no"):
                         raise AssertionError("incorrect bulk environment")
                     if self_env.get("SYNCJETTY_BENCH_RESUME") != (str(source) if resume else None):
@@ -103,6 +111,20 @@ class BenchmarkCliTests(unittest.TestCase):
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 code = benchmark.main()
             return code, json.loads((run / "summary.json").read_text())
+
+    def test_change_file_selection_respects_fixture_bounds(self):
+        for resume, last in [(False, 19), (True, 9999)]:
+            for index in (-1, last + 1):
+                with self.subTest(resume=resume, index=index), self.assertRaisesRegex(ValueError, "outside the fixture"):
+                    self.run_cli(resume=resume, change_index=index)
+            for index in (0, last):
+                with self.subTest(resume=resume, index=index):
+                    code, _ = self.run_cli(resume=resume, change_index=index)
+                    self.assertEqual(code, 0)
+
+    def test_resume_rejects_bulk_before_mutating_owned_files(self):
+        with self.assertRaisesRegex(ValueError, "cannot bulk-verify"):
+            self.run_cli(resume=True, bulk=True)
 
     def test_cli_elapsed_uses_monotonic_not_phase_unix(self):
         code, summary = self.run_cli()

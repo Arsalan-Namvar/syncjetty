@@ -148,8 +148,58 @@ Post-edit checks:
 Both micro logs and summaries are retained at
 `/tmp/sj-perf-sequenced-micro-20261203-j` and
 `/tmp/sj-perf-sequenced-bulk-20261203-l`. The separately retained full resume
-`/tmp/sj-perf-resumed-full-20261203-k` uses source `h`, no bulk flag, no cleanup,
-and a 900-second deadline; its final outcome must be reported from its summary.
+`/tmp/sj-perf-resumed-full-20261203-k` completed in **453.69 s**, exit **2**,
+`scenario_completed=true`, `performance_outcome=missed-target`. It reused source
+`h`, created no new root, ran no bulk transfer or cleanup, and unmounted cleanly.
+Fresh metadata activation took **148,447.381315 ms** with zero content bytes;
+idle check **62,261.777242 ms**; one-file prime **5,531.382782 ms** and exactly
+1,024 download bytes. Local discovery **6,581.461758 ms** missed 2,000 ms;
+remote discovery **3,595.461215 ms** passed 30,000 ms. Both target intervals
+qualified with no host invalid reasons or provider errors. Explicit upload
+completion **129,576.857768 ms** and final mounted-content verification
+**6,976.892315 ms** were measured separately. The complete scenario also retained
+known identity through injected outage/offline state and reopen. This is actual
+full-inventory Google/FUSE evidence, but **not full acceptance**: the qualified
+local target miss must be investigated and corrected, not relabeled invalid.
+
+Offline replay of a private copy of run `k` reproduces the cached save without
+credentials or provider traffic: open/truncate **3,156.37 ms**, write **986.31 ms**,
+fsync **0.19 ms**, Snapshot **493.34 ms**. Temporary persistence instrumentation
+isolated repeated 5,020,422-byte snapshot serialization at **455–561 ms**, versus
+SQLite execution at **7–38 ms** per commit. The benchmark invoked unoptimized
+`cargo test`; `k` remains a qualified **debug-build miss**, not invalid evidence.
+The harness now selects `cargo test --release` and records `build_profile`.
+Compilation remains outside phase timings. Production durability is unchanged.
+On the identical copied-state replay, the optimized build measured open/truncate
+**146.771094 ms**, write **63.309227 ms**, fsync **0.177288 ms** and Snapshot
+**12.127140 ms**; the complete replay passed in **0.67 s**. This isolates build
+optimization as the dominant local-replay difference without changing production
+storage or its durable commits. It is not a live Google timing claim. Temporary
+probe test and tagged instrumentation were removed after measurement.
+
+For continuation after a completed run edited file zero, select an untouched
+owned small file with `--change-file-index 1`. The selected identity is recorded,
+its parent comes from fixture index/validated journal, and exact original bytes
+are still required before either update. No reset of file zero, widened byte
+acceptance, new root or cleanup is performed. Index must fit the declared
+fixture; already edited files fail the strict prime check. Existing authorization
+must cover the selected fixture file, not just a previous identity.
+Resume rejects `--bulk-downloads`: prior runs may have edited other identities,
+and the original provisioning journal alone cannot prove their current bytes.
+Bulk verification remains available for a fresh fixture, where every nonselected
+file must still match its original exact bytes.
+
+Final optimized-harness checks: **15 Python tests passed** (including release
+provenance, index bounds and early resume/bulk rejection); **3 optimized Rust
+performance regressions passed** in 0.01 s. Controlled real-FUSE release micro
+`/tmp/sj-perf-release-micro-20261203-m` completed on selected index one in the
+other child folder, preserving the 1,024-byte prime and exact final contents.
+It correctly returned exit 4 for overlapping host pressure after compilation;
+its local **3.404978 ms** and remote **1,394.893324 ms** raw observations are not
+qualified timing claims. Separate Standards and Spec reviews found no remaining
+findings after rejecting ambiguous resumed bulk verification. Optimized full
+observation `n` reuses source `h`, selects untouched file one, and has no bulk,
+new-root creation or cleanup. Its final summary owns the live timing verdict.
 
 
 ## Exact workload
@@ -299,6 +349,11 @@ fields are added and normal runs allocate no counter storage.
 ## Commands: orchestrator reruns
 
 From the ticket checkout, use the shared existing target directory:
+
+The harness uses the optimized release profile for performance observations;
+its first invocation may build release dependencies. Build before the final live
+measurement and allow host load/pressure to settle. Debug observations above are
+preserved with their original profile and are not retroactively release results.
 
 ```sh
 export CARGO_TARGET_DIR=/home/arsalan/Projects/syncjetty/target

@@ -177,6 +177,7 @@ def benchmark_main(stack):
     parser.add_argument("--cleanup-ordinary-files", action="store_true", help="permanent delete only benchmark-created files; ALL remote folders retained")
     parser.add_argument("--resume-fixture", type=Path, help="reuse an unmounted private real-provider fixture; source evidence stays read-only")
     parser.add_argument("--bulk-downloads", action="store_true", help="explicitly download every ordinary fixture file")
+    parser.add_argument("--change-file-index", type=int, default=0, help="owned small-file index to edit; choose an untouched file when resuming")
     parser.add_argument("--online", choices=("yes", "no", "unknown"), required=True)
     parser.add_argument("--idle", choices=("yes", "no", "unknown"), required=True)
     parser.add_argument("--unthrottled", choices=("yes", "no", "unknown"), required=True)
@@ -190,6 +191,8 @@ def benchmark_main(stack):
     run = dev_live.outside(args.run)
     source = source_identity = provenance = None
     if args.resume_fixture:
+        if args.bulk_downloads:
+            raise ValueError("fixture resume cannot bulk-verify files edited by earlier runs")
         if args.cleanup_ordinary_files:
             raise ValueError("fixture resume cannot clean up ordinary files")
         source, source_identity, provenance = resume_fixture(args.resume_fixture, args.provider, args.size, stack)
@@ -197,6 +200,8 @@ def benchmark_main(stack):
         raise ValueError("real provider requires explicit NEW disposable-root authorization")
     if args.timeout <= 0:
         raise ValueError("timeout must be positive")
+    if not 0 <= args.change_file_index < (10000 if args.size == "full" else 20):
+        raise ValueError("change-file-index is outside the fixture")
     run.mkdir(mode=0o700)  # exclusive; never adopt user material or overwrite evidence
     identity = None
     env = os.environ.copy()
@@ -240,8 +245,10 @@ def benchmark_main(stack):
         "logical_cpus":os.cpu_count(),"memory":Path("/proc/meminfo").read_text().splitlines()[0],"loadavg_start":os.getloadavg(),
         "python":platform.python_version(),"started_unix":time.time(),"provider":args.provider,"size":args.size,
         "software":{},"wire_bytes_measured":False,"comparison_with_rclone":False,
+        "build_profile":"release",
     }
     conditions["resume_fixture"] = provenance
+    conditions["change_file_index"] = args.change_file_index
     conditions["bulk_downloads"] = args.bulk_downloads
     conditions["idle_thresholds"] = {"maximum_cpu_busy_fraction":0.25,"maximum_load1_per_logical_cpu":0.5,"maximum_cpu_pressure_some_avg10_percent":1.0,"sample_seconds":1}
     for name, command in {"rustc":["rustc","--version"],"cargo":["cargo","--version"],"fuse":["fusermount3","--version"],"revision":["git","rev-parse","HEAD"]}.items():
@@ -255,7 +262,8 @@ def benchmark_main(stack):
     if source is not None:
         env["SYNCJETTY_BENCH_RESUME"] = str(source)
     env["SYNCJETTY_BENCH_BULK_DOWNLOADS"] = "yes" if args.bulk_downloads else "no"
-    command = ["cargo","test","--locked","--test","performance"]
+    env["SYNCJETTY_BENCH_CHANGE_FILE_INDEX"] = str(args.change_file_index)
+    command = ["cargo","test","--release","--locked","--test","performance"]
     if args.target_dir:
         command.extend(["--target-dir",str(args.target_dir.absolute())])
     command.extend(["--","--ignored","--exact","discovery_workload","--nocapture"])

@@ -352,8 +352,12 @@ async fn discovery_workload() {
     // Prime only the edited file. Full-inventory discovery must not depend on
     // transferring every ordinary file; bulk throughput is separately opt-in.
     recorder.begin("explicit_downloads"); let start = Instant::now();
-    let changed = files.iter().find(|file| file.name == "file-00000.bin").unwrap().clone();
-    let local_path = mount.join(&dirs[0].name).join(&changed.name);
+    let change_index: usize = std::env::var("SYNCJETTY_BENCH_CHANGE_FILE_INDEX").unwrap_or_else(|_| "0".into()).parse().unwrap();
+    assert!(change_index < small_count);
+    let change_name = format!("file-{change_index:05}.bin");
+    let changed = files.iter().find(|file| file.name == change_name).unwrap().clone();
+    let local_path = mount.join(&dirs[change_index % folders].name).join(&changed.name);
+    recorder.event(json!({"kind":"selected_change", "index":change_index, "entry_id":changed.id, "parent_id":changed.parents[0], "name":changed.name}));
     let prime = local_path.clone();
     tokio::task::spawn_blocking(move || read_verified(&prime,1024,0x5a)).await.unwrap();
     assert_eq!(recorder.totals()["completed_download_content_bytes"],1024);

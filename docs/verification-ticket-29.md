@@ -2,7 +2,13 @@
 
 ## Evidence status
 
-**Full-workload acceptance remains incomplete.** Orchestrator-reported final
+**Full-inventory discovery targets passed on the recorded release build:**
+local **756.53 ms** (target 2,000 ms), remote **3,784.31 ms** (target 30,000 ms),
+qualified real Google/FUSE run `n`, exit 0. See the qualified optimized result
+below for conditions, separate transfer timings and retained limitations.
+Earlier attempts and their failures are preserved chronologically below.
+
+Initial scoped safety gates reported by the orchestrator:
 scoped safety gates passed: 15 Rust discovery/performance checks and seven Python
 clock/host-interval and failure-classification regressions (seven in 0.014 s).
 The final Python run was reported by the orchestrator after the latest edits.
@@ -38,8 +44,8 @@ target miss. The final summary records `scenario_completed=false` and
 directory; physical backing and power state were unobserved, and bandwidth/rate
 limits were unmeasured. Both interrupted fixtures remain retained. The second
 authorization covered one new root and no cleanup; no further live retry or
-cleanup is authorized. Full-scale discovery targets and measured full-workload
-bottleneck attribution remain unproven.
+cleanup was authorized by that failure. At that stage, full-scale discovery
+targets and measured full-workload bottleneck attribution remained unproven.
 
 Bounded local follow-up passed the production-adapter tests
 `google::upload_tests::create_completion_cannot_borrow_a_later_versions_validator`
@@ -159,8 +165,8 @@ qualified with no host invalid reasons or provider errors. Explicit upload
 completion **129,576.857768 ms** and final mounted-content verification
 **6,976.892315 ms** were measured separately. The complete scenario also retained
 known identity through injected outage/offline state and reopen. This is actual
-full-inventory Google/FUSE evidence, but **not full acceptance**: the qualified
-local target miss must be investigated and corrected, not relabeled invalid.
+full-inventory Google/FUSE evidence. At that stage it did **not** establish full
+acceptance: the qualified local miss required the build-profile correction below.
 
 Offline replay of a private copy of run `k` reproduces the cached save without
 credentials or provider traffic: open/truncate **3,156.37 ms**, write **986.31 ms**,
@@ -197,9 +203,37 @@ other child folder, preserving the 1,024-byte prime and exact final contents.
 It correctly returned exit 4 for overlapping host pressure after compilation;
 its local **3.404978 ms** and remote **1,394.893324 ms** raw observations are not
 qualified timing claims. Separate Standards and Spec reviews found no remaining
-findings after rejecting ambiguous resumed bulk verification. Optimized full
-observation `n` reuses source `h`, selects untouched file one, and has no bulk,
-new-root creation or cleanup. Its final summary owns the live timing verdict.
+findings after rejecting ambiguous resumed bulk verification.
+
+### Qualified optimized full-inventory result
+
+`/tmp/sj-perf-release-full-20261203-n` completed in **383.893105 s** (harness
+elapsed; outer command 385.09 s), **exit 0**, `scenario_completed=true`,
+`performance_outcome=within-target`, `live_evidence=true`. The recorded release
+build reused the existing 10,003-file fixture `h` and selected untouched file one;
+no new remote root, bulk pass or cleanup. All 11 remote folders remain retained.
+
+| Observation | Measured time | Target / content |
+| --- | ---: | --- |
+| Metadata activation | 108,234.536600 ms | Zero content transferred |
+| Idle check | 34,343.122934 ms | Zero content transferred |
+| One-file prime | 2,779.350768 ms | 1,024 download bytes |
+| Local discovery | **756.533427 ms** | **Passed 2,000 ms** |
+| Explicit upload completion | 78,402.525265 ms | 1,024 upload bytes |
+| Independent remote mutation | 1,880.320434 ms | 1,024 upload bytes |
+| Remote discovery | **3,784.308395 ms** | **Passed 30,000 ms** |
+| Final mounted-content verification | 6,617.796953 ms | 1,024 download bytes |
+
+Both target intervals qualified with empty host-invalid reasons, no provider
+errors, throttled responses, transport failures or unavailable responses. Neither
+target waited for content-transfer completion. Exact final mounted bytes passed;
+the scenario completed and its mount is absent from `/proc/self/mountinfo`.
+Injected unavailable/offline checks remain labeled `invalid-conditions`, not
+successful timing samples. This establishes the two discovery targets for this
+recorded release-profile scenario, not a bulk-download throughput claim, a
+debug-build pass, a hardware-independent guarantee or a native/rclone comparison.
+Private summaries, conditions, host samples and operation journals remain with
+the run; the earlier debug miss and pressure-invalid micro are unchanged.
 
 
 ## Exact workload
@@ -483,9 +517,10 @@ claimed without measurements. Per-folder change cursors still make whole-account
 checks issue repeated user-log requests; this is intentionally visible rather
 than coalesced by weakening root/scope verification or deletion authority.
 
-Pending evidence: targeted Rust checks, controlled micro real-FUSE outcomes,
-explicit invalid-condition outcomes, retained authorized live micro and final
-full fixture timings/counters, hardware/network declarations reviewed against
-actual conditions, and surface observations. The main release acceptance still
-owns actual TUI/GTK and provider-uncertainty/conflict/permission/cache-protection
-coverage; neither this benchmark nor its fake proves those full surfaces passed.
+Captured evidence above now includes targeted Rust checks, controlled micro
+real-FUSE outcomes, explicit invalid-condition outcomes, retained authorized
+live micro and qualified full-inventory timings/counters, with recorded host and
+network conditions. The main release acceptance still owns actual TUI/GTK and
+provider-uncertainty/conflict/permission/cache-protection coverage; neither this
+benchmark nor its fake proves those full surfaces passed. No bulk-throughput or
+native-versus-rclone result is established.

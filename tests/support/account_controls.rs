@@ -45,7 +45,7 @@ pub struct Cloud {
 }
 impl Cloud {
     pub fn new() -> Arc<Self> {
-        let accounts = ["alice", "bob"].into_iter().map(|account| {
+        let accounts = ["alice", "bob", "carol", "dave"].into_iter().map(|account| {
             let items = [("root", "Root", true), ("file", "file.bin", false), ("pin", "pin.bin", false), ("cold", "cold.bin", false)]
                 .into_iter().map(|(id, name, folder)| {
                     let entry = Entry {

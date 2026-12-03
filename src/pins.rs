@@ -16,6 +16,7 @@ impl Engine {
         entry_id: &str,
         pinned: bool,
     ) -> Result<()> {
+        let work = self.admit_work()?;
         {
             let mut state = self.0.state.lock().await;
             anyhow::ensure!(
@@ -62,8 +63,10 @@ impl Engine {
         }
         if pinned {
             let engine = self.clone();
+            let work = work.clone();
             let account_id = account_id.to_owned();
             tokio::spawn(async move {
+                let _work = work;
                 engine.sync_file_pins(&account_id).await;
             });
         } else {

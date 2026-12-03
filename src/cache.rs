@@ -190,8 +190,10 @@ impl Engine {
     }
 
     pub(crate) fn enqueue_cache_trim(&self, account: String) {
+        let Ok(work) = self.admit_work() else { return; };
         let engine = self.clone();
         tokio::spawn(async move {
+            let _work = work;
             let _storage = engine.0.storage.lock().await;
             let mut state = engine.0.state.lock().await;
             if let Some(target) = state.snapshot.accounts.iter().find(|known| known.identity.id == account).map(|known| known.cache_bytes) {

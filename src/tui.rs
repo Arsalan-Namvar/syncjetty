@@ -33,7 +33,7 @@ struct Review {
     editing: Option<Field>,
     submitting: bool,
 }
-struct Reply { activation: Option<String>, conflict: bool, shortcut: Option<(String, String)>, result: Result<Snapshot> }
+struct Reply { activation: Option<String>, conflict: bool, shortcut: Option<(String, String)>, quitting: bool, result: Result<Snapshot> }
 
 struct ConflictConfirmation {
     account_id: String,
@@ -170,6 +170,15 @@ impl View {
     }
     fn key(&mut self, key: KeyEvent, sender: &mpsc::Sender<Command>) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
+        // Uppercase Q is application Quit; lowercase q only closes controls.
+        // A Q typed into an editable field remains text, not an exit request.
+        let editing = (self.search_panel && self.search.editing) || self.resolution.is_some()
+            || self.cache_settings.as_ref().is_some_and(|(_, edit)| edit.is_some())
+            || self.review.as_ref().is_some_and(|review| review.editing.is_some());
+        if key.code == KeyCode::Char('Q') && !editing {
+            self.send(sender, Command::Quit);
+            return true;
+        }
         if !self.search_panel && key.code == KeyCode::Char('/') && self.cache_settings.is_none()
             && self.resolution.is_none() && self.conflict_confirmation.is_none()
             && self.deletion_confirmation.is_none() && self.namespace_confirmation.is_none()
@@ -814,7 +823,7 @@ fn pin_summary(account: &Account) -> String {
 
 fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    wrap(&mut lines, "ACCOUNTS OVERVIEW | 1-4 select | Tab/Shift-Tab account | A/Enter close | PgUp/PgDn/Home/End scroll | q quit", width);
+    wrap(&mut lines, "ACCOUNTS OVERVIEW | 1-4 select | Tab/Shift-Tab account | A/Enter close | PgUp/PgDn/Home/End scroll | q close TUI | Q Quit app", width);
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Daemon notice: {notice}"), width); }
     wrap(&mut lines, "Controls target selected account: b Pause/Resume | s Sync now (metadata even paused) | o Work offline/online | r browser reconnect | M mount | U safe unmount | B cache budget | E clean cache | c add account", width);
@@ -1213,7 +1222,7 @@ fn draw(view: &mut View) -> Result<()> {
     let height = usize::from(height);
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
-        "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | h My Drive/Shared with you | q close interface",
+        "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | h My Drive/Shared with you | q close interface | Q Quit app",
         "/ search filenames | g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache"] {
         // Keep each key and its action together across terminal widths.
         // Character wrapping can otherwise split labels such as C conflicts.
@@ -1452,8 +1461,11 @@ pub async fn run(client: Client) -> Result<()> {
             let activation = match &command { Command::Activate { account_id, .. } => Some(account_id.clone()), _ => None };
             let conflict = matches!(command, Command::ResolveConflict { .. } | Command::ResolveDeletionConflict { .. });
             let shortcut = match &command { Command::ResolveShortcut { account_id, entry_id } => Some((account_id.clone(), entry_id.clone())), _ => None };
+            let quitting = matches!(command, Command::Quit);
             let result = client.request(command).await;
-            if replies.send(Reply { activation, conflict, shortcut, result }).await.is_err() { break; }
+            let stopped = quitting && result.is_ok();
+            if replies.send(Reply { activation, conflict, shortcut, quitting, result }).await.is_err() { break; }
+            if stopped { break; }
         }
     });
     let search = SearchView { query: String::new(), editing: false, results: snapshot.search_filenames(""), selected: 0, scroll: 0, follow_selection: false };
@@ -1468,6 +1480,7 @@ pub async fn run(client: Client) -> Result<()> {
                 }
                 match reply.result {
                     Ok(snapshot) => {
+                        if reply.quitting { return Ok(()); }
                         let selected_id = view.account().map(|account| account.identity.id.clone());
                         let selected_account = selected_id.as_ref().and_then(|id| snapshot.accounts.iter().position(|account| &account.identity.id == id));
                         view.snapshot = snapshot;

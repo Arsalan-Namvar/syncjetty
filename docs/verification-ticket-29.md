@@ -41,6 +41,15 @@ authorization covered one new root and no cleanup; no further live retry or
 cleanup is authorized. Full-scale discovery targets and measured full-workload
 bottleneck attribution remain unproven.
 
+Bounded local follow-up passed the production-adapter tests
+`google::upload_tests::create_completion_cannot_borrow_a_later_versions_validator`
+and `google::upload_tests::changed_contents_are_not_reported_as_successful_upload`,
+each **1/1 in 0.01 s**. Completion validation intentionally rejects changed
+versions, changed metadata or mismatched contents rather than reporting upload
+success. The retained operation record contains no response metadata or precise
+conflict stage, so those checks do not identify which condition caused the live
+failure. No production fix or automatic retry is justified by this evidence.
+
 The summary now explicitly records `scenario_completed`, `performance_outcome`
 and safe provider failure counters even when provisioning aborts before any
 timing phase completes. Failed/unavailable runs are `invalid-conditions`, never

@@ -30,8 +30,13 @@ impl Engine {
             anyhow::ensure!(metadata.uid() == unsafe { libc::geteuid() }, "Mount directory must belong to this user");
             let namespace = Arc::new(StdMutex::new(crate::filesystem::Namespace::default()));
             let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id, namespace.clone());
-            let session = tokio::task::spawn_blocking(move || fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])).await??;
-            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace });
+            let mounted_path = path.clone();
+            let (session, root_identity) = tokio::task::spawn_blocking(move || {
+                let session = fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])?;
+                let metadata = fs::symlink_metadata(mounted_path)?;
+                Ok::<_, anyhow::Error>((session, (metadata.dev(), metadata.ino())))
+            }).await??;
+            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
             Ok::<_, anyhow::Error>(())
         }.await;
         let mut state = self.0.state.lock().await;
@@ -47,6 +52,13 @@ impl Engine {
     async fn unmount_locked(&self, id: &str) -> bool {
         let path = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).map(|a| a.mount_path.clone());
         if !self.0.mounts.lock().unwrap().contains_key(id) { return true; }
+        let opening = self.0.mounts.lock().unwrap().get(id).is_some_and(|mount| mount.storage_opens.load(std::sync::atomic::Ordering::SeqCst) != 0);
+        if opening {
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some(format!("Cannot unmount account {id} while its storage opener is running. Close the file manager if needed, then retry; the drive remains mounted."));
+            let _ = state.persist();
+            return false;
+        }
         let Some(path) = path else { return false; };
         // Never use lazy (-z) or forced unmount. Busy applications retain their drive.
         let result = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(path).output().await;
@@ -269,6 +281,30 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) async fn open_storage_default(&self, account_id: &str) -> Result<()> {
+        // Serialize with mount/unmount so a queued open cannot target an exposed
+        // backing directory after its streamed filesystem has been removed.
+        let _lifecycle = self.0.lifecycle.lock().await;
+        anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
+        let path = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
+            anyhow::ensure!(account.activated && matches!(account.mount, MountState::Mounted), "Mount this account before opening storage");
+            account.mount_path.clone()
+        };
+        let expected = self.0.mounts.lock().unwrap().get(account_id).map(|mount| mount.root_identity).context("Account mount session is unavailable; remount this account")?;
+        let checked_path = path.clone();
+        let metadata = tokio::task::spawn_blocking(move || fs::symlink_metadata(checked_path)).await??;
+        anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && (metadata.dev(), metadata.ino()) == expected, "Account mount was removed or replaced; remount this account before opening storage");
+        let mut child = Self::start_default_opener(&path)?;
+        let storage_opens = self.0.mounts.lock().unwrap().get(account_id).context("Account mount session is unavailable")?.storage_opens.clone();
+        storage_opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _handoff = StorageOpenGuard(storage_opens);
+        drop(_lifecycle);
+        anyhow::ensure!(child.wait().await?.success(), "The default application rejected the storage folder; configure xdg-utils and a default file manager");
+        Ok(())
+    }
+
     pub(super) async fn reveal_default(&self, account_id: &str, entry_id: &str) -> Result<()> {
         self.desktop_access(account_id, entry_id).await?;
         self.filesystem_entry(account_id, entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
@@ -277,10 +313,14 @@ impl Engine {
         Self::open_mounted_path(parent).await
     }
 
+    fn start_default_opener(path: &Path) -> Result<tokio::process::Child> {
+        tokio::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install/configure xdg-utils and a default application")
+    }
+
     async fn open_mounted_path(path: &Path) -> Result<()> {
-        let mut child = tokio::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().context("Install/configure xdg-utils and a default application")?;
+        let mut child = Self::start_default_opener(path)?;
         match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-            Ok(status) => anyhow::ensure!(status?.success(), "Default application rejected the entry; configure its MIME association"),
+            Ok(status) => anyhow::ensure!(status?.success(), "The default application rejected the entry; configure xdg-utils and its MIME association"),
             Err(_) => { tokio::spawn(async move { let _ = child.wait().await; }); }
         }
         Ok(())

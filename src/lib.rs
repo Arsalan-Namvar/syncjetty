@@ -2,6 +2,7 @@ mod engine;
 mod filesystem;
 pub mod google;
 pub mod ipc;
+pub mod settings;
 pub mod tui;
 
 use async_trait::async_trait;
@@ -532,6 +533,7 @@ pub enum Command {
     Browse { account_id: String, folder_id: String, more: bool },
     Mount { account_id: String },
     Unmount { account_id: String },
+    OpenStorage { account_id: String },
     Open { account_id: String, entry_id: String },
     Reveal { account_id: String, entry_id: String },
     RenameRemote { account_id: String, entry_id: String, name: String },

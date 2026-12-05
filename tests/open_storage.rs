@@ -110,6 +110,9 @@ async fn opens_only_selected_live_mount_and_preserves_pending_saves() {
     engine.command(Command::Unmount { account_id: "account-2".into() }).await.unwrap();
     notice(&engine, "while its storage opener is running").await;
     assert!(matches!(engine.command(Command::Snapshot).await.unwrap().accounts[1].mount, MountState::Mounted));
+    let refused = engine.command(Command::Quit).await.unwrap_err().to_string();
+    assert!(refused.contains("account-2") && refused.contains("opener") && refused.contains("remains running"), "{refused}");
+    assert!(matches!(engine.command(Command::Snapshot).await.unwrap().accounts[1].mount, MountState::Mounted));
     // A long-running opener must not hold the global lifecycle lock.
     engine.command(Command::Unmount { account_id: "account-1".into() }).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {

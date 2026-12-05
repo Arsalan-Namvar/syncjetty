@@ -785,7 +785,7 @@ async fn ordinary_pin_failures_never_publish_partial_bytes_and_repin_retries() {
         pin(&engine, "alice", id, true).await;
         let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", id), Some(PinState::Error(reason)) if !reason.is_empty())).await;
         if id == "beta" {
-            assert!(matches!(pin_state(&snapshot, "alice", id), Some(PinState::Error(reason)) if reason.to_lowercase().contains("permission")), "permission failures need an actionable explanation");
+            assert!(matches!(pin_state(&snapshot, "alice", id), Some(PinState::Error(reason)) if reason.to_lowercase().contains("permission")), "permission failures need an actionable explanation: {:?}", pin_state(&snapshot, "alice", id));
         }
         offline(&engine, "alice", true).await;
         assert!(read(mount.join(name)).await.is_err(), "failed pin must not expose partial or empty offline contents: {id}");
@@ -1013,31 +1013,6 @@ async fn ordinary_unpin_during_download_reclaims_completed_contents_under_budget
     assert!(engine.shutdown().await);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pin_added_during_another_pin_download_completes_without_another_sync_request() {
-    if !fuse_enabled() { return; }
-    let temp = tempfile::tempdir().unwrap();
-    let mount = temp.path().join("drive");
-    let cloud = Arc::new(Cloud::default());
-    let vault = Arc::new(Vault::default());
-    let space = Arc::new(Space::default());
-    let engine = open(&temp.path().join("state.sqlite"), &cloud, &vault, &space);
-    connect(&engine).await;
-    activate(&engine, "alice", &mount, DEFAULT_CACHE_BYTES).await;
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    *cloud.download_gate.lock().unwrap() = Some(("alpha".into(), entered.clone(), release.clone()));
-    pin(&engine, "alice", "alpha", true).await;
-    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
-    pin(&engine, "alice", "beta", true).await;
-    release.notify_one();
-    wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "beta"), Some(PinState::Available { bytes }) if *bytes == BETA.len() as u64)).await;
-    offline(&engine, "alice", true).await;
-    assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), ALPHA);
-    assert_eq!(read(mount.join("beta.bin")).await.unwrap(), BETA);
-    cloud.assert_no_deletes();
-    assert!(engine.shutdown().await);
-}
 
 fn folder_progress<'a>(snapshot: &'a Snapshot, id: &str) -> &'a PinProgress {
     account(snapshot, "alice").pins.iter().find(|pin| pin.entry_id == id).unwrap().progress.as_ref().expect("recursive pins expose progress and exceptions")

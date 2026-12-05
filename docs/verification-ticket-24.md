@@ -61,7 +61,7 @@ With the screenshot environment variable above, the fixture captures only its ow
 - `/tmp/syncjetty-ticket24-screenshots/wayland-conflict-panel.png`
 - `/tmp/syncjetty-ticket24-screenshots/x11-conflict-panel.png`
 
-Both captures were produced by the final successful run and visually inspected. The reviewed account/item, local digest/generation, Drive validator, explicit Apply/Cancel buttons, conflict choices and naming/inspection inputs were readable without overlapping controls. The test-only window child renders its existing GTK WidgetPaintable into a Snapshot and native renderer texture, then saves PNG inside the isolated fixture. It never captures the desktop or a screen region. Python atomically publishes the capture request and copies the completed PNG to the evidence directory. On failure the Rust wrapper retains fixture logs/state.
+The original ticket captures were visually inspected. The test-only window child now snapshots its existing allocated GTK window child into a native renderer texture and saves PNG inside the isolated fixture. It never captures the desktop or a screen region. Python atomically publishes the capture request and copies the completed PNG to the evidence directory. On failure the Rust wrapper retains fixture logs/state. Set `GSK_RENDERER=cairo` for reproducible software-rendered captures when the desktop GPU renderer produces corrupted text.
 
 ## Remaining evidence gaps
 

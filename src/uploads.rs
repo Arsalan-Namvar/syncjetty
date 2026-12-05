@@ -14,26 +14,31 @@ impl Engine {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 let Some(engine) = weak.upgrade() else { break; };
-                if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                if engine.0.stopped.is_cancelled() { break; }
+                if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { continue; }
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
-                for id in ids { engine.enqueue_sync_cycle(id, true, true); }
+                for id in ids {
+                    let Ok(work) = engine.admit_work() else { break; };
+                    engine.enqueue_sync_cycle(id, true, true, work);
+                }
             }
         });
     }
 
-    pub(super) fn enqueue_sync(&self, account: String) {
-        self.enqueue_sync_cycle(account, true, false);
+    pub(super) fn enqueue_sync(&self, account: String, work: WorkGuard) {
+        self.enqueue_sync_cycle(account, true, false, work);
     }
 
-    pub(super) fn enqueue_check(&self, account: String) {
+    pub(super) fn enqueue_check(&self, account: String, work: WorkGuard) {
         if !self.account_locks(&account).explicit_check.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.enqueue_sync_cycle(account, false, false);
+            self.enqueue_sync_cycle(account, false, false, work);
         }
     }
 
-    fn enqueue_sync_cycle(&self, account: String, automatic: bool, periodic: bool) {
+    fn enqueue_sync_cycle(&self, account: String, automatic: bool, periodic: bool, work: WorkGuard) {
         let engine = self.clone();
         tokio::spawn(async move {
+            let _work = work;
             let locks = engine.account_locks(&account);
             let mut cycle = if periodic {
                 let Ok(cycle) = locks.cycle.try_lock() else { return; };
@@ -174,6 +179,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_create(&self, account_id: &str, parent: &str, name: &str, folder: bool) -> Result<Entry, i32> {
+        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
         if parent == shortcuts::PORTAL_ID || name == shortcuts::PORTAL_NAME { return Err(libc::EOPNOTSUPP); }
         if parent == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
@@ -214,6 +220,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_writable(&self, account_id: &str, entry_id: &str) -> Result<fs::File, i32> {
+        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
         let entry = self.filesystem_entry(account_id, entry_id).await?;
         if entry.is_folder() { return Err(libc::EISDIR); }
         if entry.mime_type.starts_with("application/vnd.google-apps.") { return Err(libc::EOPNOTSUPP); }
@@ -243,6 +250,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_write(&self, account_id: &str, entry: &str, file: &fs::File, offset: u64, bytes: &[u8], truncate: Option<u64>) -> Result<u32, i32> {
+        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
         let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry.into())).or_default().clone();
         let _guard = lock.lock().await;
         let opened_size = file.metadata().map_err(io_errno)?.len();

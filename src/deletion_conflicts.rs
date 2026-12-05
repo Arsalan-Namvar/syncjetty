@@ -3,8 +3,10 @@ use super::conflicts::{atomic_install, digest_file, durable_copy, publish_resolv
 
 impl Engine {
     pub(super) async fn deletion_conflict_owned(&self, account: String, entry: String, resolution: Option<(DeletionReview, DeletionChoice)>) -> Result<()> {
+        let work = self.admit_work()?;
         let engine = self.clone();
         tokio::spawn(async move {
+            let _work = work;
             let result = engine.deletion_conflict_checked(&account, &entry, resolution).await;
             if let Err(error) = &result {
                 let mut state = engine.0.state.lock().await;

@@ -109,6 +109,7 @@ class Window:
         desktop = Atspi.get_desktop(0)
         for app in (desktop.get_child_at_index(i) for i in range(desktop.get_child_count())):
             if app.get_process_id() == self.process.pid:
+                app.set_cache_mask(Atspi.Cache.NONE)
                 for node in walk(app):
                     if node.get_name() == "Syncjetty Settings":
                         return node
@@ -130,7 +131,7 @@ class Window:
             "Pause background work", "Resume background work", "Work offline", "My Drive", "Shared with you", "Shared Drives",
             "Parent folder", "Refresh folder", "Load more remote entries", "Browse selected folder",
             "Make available offline", "Retry offline download", "Remove offline pin", "Remove retained offline pin",
-        }
+        } or name.startswith("Review permissions — ") or name.startswith("Refresh folder — ")
         previous = text(self.find("Control result")) if engine_control else None
         previous_error = text(self.find("Action error")) if engine_control else None
         completed_without_action = False
@@ -395,11 +396,16 @@ def terminal_pin(env, log):
         until("TUI repins completed ordinary file", lambda: available(pathlib.Path(env["SYNCJETTY_SETTINGS_ROOT"]), "file"))
         os.write(master, b"b")
         root = pathlib.Path(env["SYNCJETTY_SETTINGS_ROOT"])
-        wait_account(root, "alice", lambda a: a["paused"])
         expect("Paused - b Resume")
+        wait_account(root, "alice", lambda a: a["paused"])
+        # Pause can interrupt background discovery. Complete a fresh explicit
+        # check before asserting cached folder availability with networking off.
+        request(root, {"SyncNow": {"account_id": "alice"}})
+        wait_account(root, "alice", lambda a: not a["checking"] and
+                     all(listing["state"] == "Complete" for listing in a["listings"]))
         os.write(master, b"o")
-        wait_account(root, "alice", lambda a: a["work_offline"])
         expect("Work offline - o reconnects network")
+        wait_account(root, "alice", lambda a: a["work_offline"])
         os.write(master, b"q")
         # A PTY is bounded: the TUI redraws periodically and synchronously
         # flushes stdout before polling keys. Keep consuming real output while
@@ -767,6 +773,11 @@ def exercise(backend):
             window.click("Mount drive")
             wait_account(root, "alice", lambda a: a["mount"] == "Mounted")
 
+            window.paused(True)
+            wait_account(root, "alice", lambda a: a["paused"] and not a["checking"])
+            window.click("Sync now")
+            wait_account(root, "alice", lambda a: not a["checking"] and
+                         all(listing["state"] == "Complete" for listing in a["listings"]))
             window.check("Work offline", True)
             wait_account(root, "alice", lambda a: a["work_offline"])
             assert not account(root, "bob")["work_offline"]
@@ -790,9 +801,15 @@ def exercise(backend):
             wait_account(root, "alice", lambda a: any(u["state"] != "Uploaded" for u in a["uploads"]))
             window.check("Work offline", False)
             window.click("Sync now")
+            window.paused(False)
             wait_account(root, "alice", lambda a: any(isinstance(u["state"], dict) and "Failed" in u["state"] for u in a["uploads"]))
             window.label_contains("Account status", "unavailable")
             assert any(" upload file" in line for line in network(root)), "Pending upload never reached controlled Drive"
+            window.paused(True)
+            wait_account(root, "alice", lambda a: a["paused"] and not a["checking"])
+            window.click("Sync now")
+            wait_account(root, "alice", lambda a: not a["checking"] and
+                         all(listing["state"] == "Complete" for listing in a["listings"]))
             window.check("Work offline", True)
             wait_account(root, "alice", lambda a: a["work_offline"])
             window.label_contains("Account status", "Pending uploads: 1")
@@ -836,8 +853,8 @@ def exercise(backend):
             window.label_contains("Offline item status", "permission")
             window.label_contains("Offline item status", "cycle")
             assert account(root, "bob")["paused"]
-            assert available(root, "file") and available(root, "link")
             assert (alice_mount / "Target shortcut").read_bytes() == b"alice/target: offline bytes\0\xc3\xbf\n"
+            assert available(root, "file") and available(root, "link")
             # Returning to the same folder must clear GTK's row selection as
             # well as the model, so selecting the same row emits a real change.
             window.select_item("file.bin")
@@ -878,6 +895,8 @@ def exercise(backend):
 
             # Positive removal metadata must not strand retained intent: all
             # three kinds remain discoverable and unpinnable without a listing.
+            window.paused(True)
+            wait_account(root, "alice", lambda a: a["paused"] and not a["checking"])
             (root / "remove-pinned-scope").touch()
             window.click("Sync now")
             wait_account(root, "alice", lambda a: not any(

@@ -611,7 +611,8 @@ async fn inspection_and_cache_downloads_share_disk_reservations_in_both_orders()
         let release = Arc::new(tokio::sync::Notify::new());
         *cloud.download_gate.lock().unwrap() = Some((if inspection_first { "alpha" } else { "beta" }.into(), entered.clone(), release.clone()));
         let copy = temp.path().join("inspection");
-        let inspection = Command::InspectName { account_id: "alice".into(), entry_id: "alpha".into(), destination: copy.clone() };
+        let reviewed = engine.command(Command::Snapshot).await.unwrap().accounts.iter().find(|account| account.identity.id == "alice").unwrap().listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == "alpha").unwrap().clone();
+        let inspection = Command::InspectName { account_id: "alice".into(), entry_id: "alpha".into(), reviewed, destination: copy.clone() };
         if inspection_first {
             let first = tokio::spawn({ let engine = engine.clone(); async move { engine.command(inspection).await } });
             tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
@@ -784,7 +785,7 @@ async fn ordinary_pin_failures_never_publish_partial_bytes_and_repin_retries() {
         pin(&engine, "alice", id, true).await;
         let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", id), Some(PinState::Error(reason)) if !reason.is_empty())).await;
         if id == "beta" {
-            assert!(matches!(pin_state(&snapshot, "alice", id), Some(PinState::Error(reason)) if reason.to_lowercase().contains("permission")), "permission failures need an actionable explanation");
+            assert!(matches!(pin_state(&snapshot, "alice", id), Some(PinState::Error(reason)) if reason.to_lowercase().contains("permission")), "permission failures need an actionable explanation: {:?}", pin_state(&snapshot, "alice", id));
         }
         offline(&engine, "alice", true).await;
         assert!(read(mount.join(name)).await.is_err(), "failed pin must not expose partial or empty offline contents: {id}");
@@ -1011,6 +1012,7 @@ async fn ordinary_unpin_during_download_reclaims_completed_contents_under_budget
     cloud.assert_no_deletes();
     assert!(engine.shutdown().await);
 }
+
 
 fn folder_progress<'a>(snapshot: &'a Snapshot, id: &str) -> &'a PinProgress {
     account(snapshot, "alice").pins.iter().find(|pin| pin.entry_id == id).unwrap().progress.as_ref().expect("recursive pins expose progress and exceptions")

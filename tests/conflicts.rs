@@ -534,7 +534,7 @@ async fn every_choice_rejects_new_remote_content_or_name_and_refreshes_the_revie
             assert_eq!(cloud.item("alice", "existing").metadata, before.metadata);
             assert_eq!(cloud.items("alice").len(), 3);
             assert_eq!(read(mount.join("existing.bin")).await, LOCAL);
-            assert!(engine.shutdown().await);
+            assert!(engine.shutdown().await, "shutdown refused: {:?}", engine.command(Command::Snapshot).await.unwrap().notice);
         }
     }
 }
@@ -1055,7 +1055,7 @@ async fn newer_drive_edit_after_partial_keep_both_is_not_replayed_over_or_forgot
     for item in copies {
         assert_eq!(read(mount.join(item.metadata.entry.name)).await, item.bytes);
     }
-    assert!(restarted.shutdown().await);
+    assert!(restarted.shutdown().await, "shutdown refused: {:?}", restarted.command(Command::Snapshot).await.unwrap().notice);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

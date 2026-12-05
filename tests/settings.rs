@@ -17,7 +17,20 @@ impl CredentialStore for Vault {
 
 // Only the external Google/credential adapters are controlled. IPC, persistence,
 // GTK accessibility, mount lifecycle, and reads/writes use their real surfaces.
-struct DesktopDrive(PathBuf);
+struct DesktopDrive(PathBuf, std::sync::Mutex<()>);
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct DesktopRecord {
+    file: RemoteFile,
+    bytes: Vec<u8>,
+    #[serde(default)]
+    trashed: bool,
+    #[serde(default = "permitted")]
+    can_rename: bool,
+    #[serde(default = "permitted")]
+    can_download: bool,
+}
+fn permitted() -> bool { true }
 struct DesktopDisk(PathBuf);
 impl DiskSpace for DesktopDisk {
     fn available_bytes(&self, _: &Path) -> std::io::Result<u64> {
@@ -31,6 +44,24 @@ impl DesktopDrive {
         } else { Ok(()) }
     }
     fn bytes(account: &str) -> Vec<u8> { format!("{account}: streamed bytes\0\u{00ff}\n").into_bytes() }
+    fn records(&self, credentials: &Credentials) -> Result<std::collections::BTreeMap<String, DesktopRecord>, ProviderError> {
+        self.available(credentials)?;
+        let bytes = std::fs::read(self.0.join(format!("remote-{}.json", credentials.access_token)))
+            .map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|error| ProviderError::Configuration(error.to_string()))
+    }
+    fn save_records(&self, credentials: &Credentials, records: &std::collections::BTreeMap<String, DesktopRecord>) -> Result<(), ProviderError> {
+        let path = self.0.join(format!("remote-{}.json", credentials.access_token));
+        let partial = path.with_extension("partial");
+        std::fs::write(&partial, serde_json::to_vec(records).unwrap()).and_then(|_| std::fs::rename(partial, path))
+            .map_err(|error| ProviderError::Configuration(error.to_string()))
+    }
+    fn bumped(mut file: RemoteFile) -> RemoteFile {
+        let version = file.entry.version.as_deref().unwrap_or("0").parse::<u64>().unwrap() + 1;
+        file.entry.version = Some(version.to_string());
+        file.revision = format!("etag-{version}");
+        file
+    }
     fn contents(account: &str, id: &str) -> Vec<u8> {
         if id == "file" { Self::bytes(account) }
         else { format!("{account}/{id}: offline bytes\0\u{00ff}\n").into_bytes() }
@@ -43,6 +74,9 @@ impl DesktopDrive {
     }
     fn file(&self, credentials: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         self.available(credentials)?;
+        if self.0.join("conflict-fixture").exists() {
+            return self.records(credentials)?.get(id).map(|record| record.file.clone()).ok_or(ProviderError::NotFound);
+        }
         let (name, parent, kind, target) = match id {
             "root" => ("My Drive", "", "folder", None),
             "file" => ("file.bin", "root", "file", None),
@@ -106,6 +140,9 @@ impl Drive for DesktopDrive {
     async fn list(&self, credentials: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "list", folder)?;
+        if self.0.join("conflict-fixture").exists() {
+            return Ok(Page { entries: self.records(credentials)?.into_values().filter(|record| !record.trashed && record.file.entry.parents.iter().any(|parent| parent == folder)).map(|record| record.file.entry).collect(), next_page: None, incomplete: false });
+        }
         let ids = match folder {
             "root" => vec!["file", "archive", "mixed", "link", "space", "slow", "demand"],
             "archive" => if self.0.join("future").exists() { vec!["leaf", "future"] } else { vec!["leaf"] },
@@ -142,6 +179,9 @@ impl Drive for DesktopDrive {
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "changes", cursor)?;
+        if self.0.join("conflict-fixture").exists() {
+            return Ok(ChangesPage { changes: self.records(credentials)?.into_values().filter(|record| record.file.entry.id != "root").map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: record.trashed, entry: Some(record.file.entry) }).collect(), next_page: None, new_start: Some("cursor".into()) });
+        }
         let future = self.0.join("future").exists();
         let pending = self.0.join("pending-deletes").exists();
         let removed = self.0.join("remove-pinned-scope").exists();
@@ -177,24 +217,98 @@ impl Drive for DesktopDrive {
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "download", &entry.id)?;
-        if entry.id == "denied" { return Err(ProviderError::PermissionDenied("Download denied by owner".into())); }
-        let contents = Self::contents(&credentials.access_token, &entry.id);
-        if entry.id == "slow" {
-            tokio::fs::write(destination, &contents[..5]).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
-            while self.0.join("hold-download").exists() { tokio::time::sleep(std::time::Duration::from_millis(40)).await; }
+        if self.0.join("hold-resolution").exists() {
+            std::fs::write(self.0.join("resolution-entered"), b"held").map_err(|error| ProviderError::Configuration(error.to_string()))?;
+            while self.0.join("hold-resolution").exists() { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
         }
-        tokio::fs::write(destination, contents).await.map_err(|error| ProviderError::Configuration(error.to_string()))
+        let bytes = if self.0.join("conflict-fixture").exists() {
+            let record = self.records(credentials)?.remove(&entry.id).ok_or(ProviderError::NotFound)?;
+            if !record.can_download { return Err(ProviderError::PermissionDenied("Download denied by owner".into())); }
+            if record.file.entry != *entry { return Err(ProviderError::Conflict); }
+            record.bytes
+        } else {
+            if entry.id == "denied" { return Err(ProviderError::PermissionDenied("Download denied by owner".into())); }
+            let contents = Self::contents(&credentials.access_token, &entry.id);
+            if entry.id == "slow" {
+                tokio::fs::write(destination, &contents[..5]).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+                while self.0.join("hold-download").exists() { tokio::time::sleep(std::time::Duration::from_millis(40)).await; }
+            }
+            contents
+        };
+        tokio::fs::write(destination, bytes).await.map_err(|error| ProviderError::Configuration(error.to_string()))
     }
-    async fn upload(&self, credentials: &Credentials, entry: &UploadRequest, _: &Path) -> Result<RemoteFile, ProviderError> {
+    async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
         self.available(credentials)?;
-        self.record(credentials, "upload", &entry.entry.id)?;
-        Err(ProviderError::Unavailable)
+        self.record(credentials, "upload", &request.entry.id)?;
+        if !self.0.join("conflict-fixture").exists() { return Err(ProviderError::Unavailable); }
+        if self.0.join("deny-upload").exists() { return Err(ProviderError::PermissionDenied("Owner denied content writes; ask the owner to restore permission".into())); }
+        if self.0.join("fail-original-upload").exists() && request.expected_revision.is_some() { return Err(ProviderError::Unavailable); }
+        let _mutation = self.1.lock().unwrap();
+        let mut records = self.records(credentials)?;
+        match (records.get(&request.entry.id), request.expected_revision.as_deref()) {
+            (Some(record), Some(revision)) if record.file.revision == revision => {},
+            (None, None) => {},
+            _ => return Err(ProviderError::Conflict),
+        }
+        let bytes = std::fs::read(source).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        let mut file = Self::bumped(RemoteFile { entry: request.entry.clone(), revision: String::new(), can_edit: true, can_add_children: false });
+        if let Some(current) = records.get(&request.entry.id) {
+            file.entry.version = current.file.entry.version.clone();
+            file = Self::bumped(file);
+        }
+        file.entry.size = Some(bytes.len().to_string());
+        file.entry.content_revision = Some(format!("content-{}", file.entry.version.as_deref().unwrap()));
+        records.insert(file.entry.id.clone(), DesktopRecord { file: file.clone(), bytes, trashed: false, can_rename: true, can_download: true });
+        self.save_records(credentials, &records)?;
+        Ok(file)
     }
-    async fn mutate_namespace(&self, credentials: &Credentials, file: &RemoteFile, _: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
-        self.record(credentials, "MUTATION", &file.entry.id)?;
-        Err(ProviderError::PermissionDenied("No desktop acceptance mutation is authorized".into()))
+    async fn inspect_deletion(&self, credentials: &Credentials, id: &str) -> Result<DeletionRemote, ProviderError> {
+        let record = self.records(credentials)?.remove(id).ok_or(ProviderError::NotFound)?;
+        Ok(DeletionRemote { file: record.file, trashed: record.trashed })
+    }
+    async fn reserve_id(&self, credentials: &Credentials) -> Result<String, ProviderError> {
+        self.available(credentials)?;
+        let _mutation = self.1.lock().unwrap();
+        let id = self.0.join(format!("reserved-{}", credentials.access_token));
+        let next = std::fs::read_to_string(&id).unwrap_or_else(|_| "0".into()).parse::<u64>().unwrap() + 1;
+        std::fs::write(id, next.to_string()).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        Ok(format!("reserved-{next}"))
+    }
+    async fn mutate_namespace(&self, credentials: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
+        if !self.0.join("conflict-fixture").exists() {
+            self.record(credentials, "MUTATION", &expected.entry.id)?;
+            return Err(ProviderError::PermissionDenied("No desktop acceptance mutation is authorized".into()));
+        }
+        let _mutation = self.1.lock().unwrap();
+        let mut records = self.records(credentials)?;
+        let current = records.get(&expected.entry.id).ok_or(ProviderError::NotFound)?;
+        if current.file != *expected { return Err(ProviderError::Conflict); }
+        if self.0.join("deny-delete").exists() && desired.is_none() { return Err(ProviderError::PermissionDenied("Owner denied permanent deletion; no Trash or access removal substituted".into())); }
+        let result = if let Some(desired) = desired {
+            let mut file = Self::bumped(expected.clone()); file.entry.name = desired.name.clone(); file.entry.parents = desired.parents.clone();
+            records.get_mut(&expected.entry.id).unwrap().file = file.clone(); Some(file)
+        } else { records.remove(&expected.entry.id); None };
+        self.save_records(credentials, &records)?;
+        Ok(result)
+    }
+    async fn delete_conflict_file(&self, credentials: &Credentials, expected: &DeletionRemote) -> Result<(), ProviderError> {
+        self.mutate_namespace(credentials, &expected.file, None).await.map(|_| ())
+    }
+    async fn name_metadata(&self, credentials: &Credentials, id: &str) -> Result<NameMetadata, ProviderError> {
+        let record = self.records(credentials)?.remove(id).ok_or(ProviderError::NotFound)?;
+        Ok(NameMetadata { entry: record.file.entry, can_rename: record.can_rename, can_download: record.can_download, revision: Some(record.file.revision) })
+    }
+    async fn rename(&self, credentials: &Credentials, expected: &NameMetadata, name: &str) -> Result<Entry, ProviderError> {
+        let _mutation = self.1.lock().unwrap();
+        let mut records = self.records(credentials)?;
+        let record = records.get_mut(&expected.entry.id).ok_or(ProviderError::NotFound)?;
+        if !record.can_rename { return Err(ProviderError::PermissionDenied("Rename denied by owner; inspection may still be permitted".into())); }
+        if Some(&record.file.revision) != expected.revision.as_ref() { return Err(ProviderError::Conflict); }
+        record.file = Self::bumped(record.file.clone()); record.file.entry.name = name.into();
+        let result = record.file.entry.clone(); self.save_records(credentials, &records)?; Ok(result)
     }
 }
+
 
 // Render only this controlled child's existing GTK widgets. No screen pixels,
 // compositor geometry, synthetic UI, or arbitrary filesystem destinations.
@@ -217,9 +331,9 @@ fn install_window_capture() {
             let window = gtk::Window::list_toplevels().into_iter().filter_map(|widget| widget.downcast::<gtk::Window>().ok())
                 .find(|window| window.title().as_deref() == Some("Syncjetty Settings")).ok_or_else(|| anyhow::anyhow!("Fixture window unavailable"))?;
             anyhow::ensure!(window.width() > 0 && window.height() > 0, "Fixture window has no rendered extent");
-            let paintable = gtk::WidgetPaintable::new(Some(&window));
+            let contents = window.child().ok_or_else(|| anyhow::anyhow!("Fixture window contents unavailable"))?;
             let snapshot = gtk::Snapshot::new();
-            paintable.snapshot(&snapshot, f64::from(window.width()), f64::from(window.height()));
+            window.snapshot_child(&contents, &snapshot);
             let node = snapshot.to_node().ok_or_else(|| anyhow::anyhow!("Fixture window snapshot is empty"))?;
             let renderer = window.renderer().ok_or_else(|| anyhow::anyhow!("Fixture renderer unavailable"))?;
             let temporary = directory.join(".capture-pending.png");
@@ -246,7 +360,7 @@ fn graphical_settings_on_real_desktop() {
                 let root = PathBuf::from(std::env::var_os("SYNCJETTY_SETTINGS_ROOT").unwrap());
                 let daemon = ipc::Daemon::acquire().unwrap();
                 let engine = Engine::open_with_disk_space(daemon.state_path(), Dependencies {
-                    drive: Arc::new(DesktopDrive(root.clone())), credentials: Arc::new(Vault(root.clone())),
+                    drive: Arc::new(DesktopDrive(root.clone(), std::sync::Mutex::new(()))), credentials: Arc::new(Vault(root.clone())),
                 }, Arc::new(DesktopDisk(root))).unwrap();
                 daemon.serve(engine).await.unwrap();
             }),

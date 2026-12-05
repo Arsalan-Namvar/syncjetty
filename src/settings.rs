@@ -1,5 +1,5 @@
 //! Native GTK settings adapter. All durable decisions remain in the daemon.
-use crate::{Account, Command, ContentState, DELETION_WARNING, Entry, MountState, PinState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Entry, MountState, PinState, RemoteFile, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result};
 use gtk::{glib, prelude::*};
 use std::{cell::{Cell, Ref, RefCell}, collections::HashMap, fmt::Write, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
@@ -52,6 +52,17 @@ struct Window {
     sync: gtk::Button,
     save_cache: gtk::Button,
     clean: gtk::Button,
+    conflicts: gtk::Box,
+    names: gtk::Box,
+    blocked: gtk::Label,
+    conflict_state: RefCell<Vec<u8>>,
+    name_state: RefCell<Vec<u8>>,
+    confirmation: gtk::Box,
+    confirmation_text: gtk::Label,
+    confirm: gtk::Button,
+    dismiss: gtk::Button,
+    decision: RefCell<Option<Command>>,
+    name_edits: RefCell<std::collections::HashMap<(String, String, bool), String>>,
 }
 
 // Bounded pages keep both widget work and accessibility trees independent of
@@ -147,6 +158,7 @@ fn label(text: &str) -> gtk::Label {
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_focusable(true);
     label.set_selectable(true);
     label
 }
@@ -181,13 +193,43 @@ fn buttons(container: &gtk::Box, labels: &[&str]) -> Vec<gtk::Button> {
     buttons
 }
 
+fn described(text: &str, description: &str) -> gtk::Label {
+    let value = label(text);
+    value.update_property(&[gtk::accessible::Property::Description(description)]);
+    value
+}
+
+fn local_version(entry: &Entry, generation: u64, digest: Option<&str>) -> String {
+    format!("LOCAL | name: {:?} | ID: {} | parents: {} | generation: {} | bytes: {} | SHA-256: {}",
+        entry.name, entry.id, entry.parents.join(", "), generation, entry.size.as_deref().unwrap_or("unknown"), digest.unwrap_or("deleted / not applicable"))
+}
+
+fn drive_version(remote: &RemoteFile) -> String {
+    format!("DRIVE | name: {:?} | ID: {} | parents: {} | version: {} | bytes: {} | modified: {} | validator: {}",
+        remote.entry.name, remote.entry.id, remote.entry.parents.join(", "), remote.entry.version.as_deref().unwrap_or("unknown"),
+        remote.entry.size.as_deref().unwrap_or("unknown"), remote.entry.modified_time.as_deref().unwrap_or("unknown"), remote.revision)
+}
+
+fn content_review(review: &ConflictReview) -> String {
+    format!("{}\n{}", local_version(&review.local, review.local_generation, Some(&review.local_digest)), drive_version(&review.remote))
+}
+
+fn deletion_review(review: &DeletionReview) -> String {
+    let direction = if review.local_deleted { "LOCAL deletion versus edited DRIVE file" }
+        else if review.remote.trashed { "DRIVE deletion versus edited LOCAL file" } else { "DRIVE move outside exposed storage versus edited LOCAL file" };
+    let mut text = format!("{direction}\n{}\n{} | trashed: {}\nKeep edited restores the survivor on both sides at the original local name {:?}, parents: {}. Delete both permanently deletes the surviving file; no Trash or recovery copy. Neither choice deletes shortcut targets. Remote folder deletion remains held.",
+        local_version(&review.local, review.local_generation, review.local_digest.as_deref()), drive_version(&review.remote.file), review.remote.trashed, review.local.name, review.local.parents.join(", "));
+    if let Some(restored) = &review.restored { text.push_str(&format!("\nInterrupted restoration: {}. Keep edited conditionally reapplies the reviewed survivor; newer edits reject this decision.", drive_version(restored))); }
+    text
+}
+
 impl Window {
     fn account(&self) -> Option<Ref<'_, Account>> {
         let selected = self.selected.borrow();
         Ref::filter_map(self.snapshot.borrow(), |snapshot| snapshot.accounts.iter().find(|account| Some(&account.identity.id) == selected.as_ref())).ok()
     }
 
-    fn send(&self, request: Request) {
+    fn send(self: &Rc<Self>, request: Request) {
         if self.busy.get() { return; }
         let result = match &request {
             Request::Control(Command::PinFile { account_id, entry_id, pinned }) | Request::Control(Command::PinShortcut { account_id, entry_id, pinned }) => {
@@ -217,7 +259,7 @@ impl Window {
         }
     }
 
-    fn bind(self: &Rc<Self>, button: &gtk::Button, action: impl Fn(&Self) + 'static) {
+    fn bind(self: &Rc<Self>, button: &gtk::Button, action: impl Fn(&Rc<Self>) + 'static) {
         let weak = Rc::downgrade(self);
         button.connect_clicked(move |_| { if let Some(window) = weak.upgrade() { action(&window); } });
     }
@@ -305,6 +347,12 @@ impl Window {
                 ui.refresh(false);
             } }
         });
+        self.bind(&self.confirm, |ui| {
+            let decision = ui.decision.borrow_mut().take();
+            ui.confirmation.set_visible(false);
+            if let Some(command) = decision { ui.send(Request::Control(command)); }
+        });
+        self.bind(&self.dismiss, |ui| { ui.decision.borrow_mut().take(); ui.confirmation.set_visible(false); });
         let weak = Rc::downgrade(self);
         self.accounts.connect_row_selected(move |_, row| {
             if let Some(ui) = weak.upgrade() {
@@ -340,7 +388,7 @@ impl Window {
         account.listings.iter().find(|listing| listing.folder_id == folder)?.entries.iter().find(|entry| Some(&entry.id) == selected.as_ref())
     }
 
-    fn navigate_root(&self, root: Option<(&str, &str)>) {
+    fn navigate_root(self: &Rc<Self>, root: Option<(&str, &str)>) {
         if let Some(account) = self.account() {
             let stack = root.map(|(id, name)| vec![(id.into(), name.into())]).unwrap_or_default();
             self.inventory.folders.borrow_mut().insert(account.identity.id.clone(), stack);
@@ -349,14 +397,14 @@ impl Window {
         self.browse_folder(false); self.refresh(false);
     }
 
-    fn browse_folder(&self, more: bool) {
+    fn browse_folder(self: &Rc<Self>, more: bool) {
         if let Some(account) = self.account() {
             let (folder_id, _) = self.folder(&account);
             self.send(Request::Control(Command::Browse { account_id: account.identity.id.clone(), folder_id, more }));
         }
     }
 
-    fn set_pin(&self, pinned: bool) {
+    fn set_pin(self: &Rc<Self>, pinned: bool) {
         if let Some(account) = self.account() {
             if let Some(entry) = self.selected_entry(&account) {
                 let account_id = account.identity.id.clone(); let entry_id = entry.id.clone();
@@ -460,7 +508,7 @@ impl Window {
         panel.unpin.set_sensitive(enabled && pin.is_some());
     }
 
-    fn refresh(&self, mut selection_changed: bool) {
+    fn refresh(self: &Rc<Self>, mut selection_changed: bool) {
         self.updating.set(true);
         let snapshot = self.snapshot.borrow();
         let identities: Vec<_> = snapshot.accounts.iter().map(|account| (account.identity.id.clone(), account.identity.email.clone(), account.identity.name.clone())).collect();
@@ -533,6 +581,11 @@ impl Window {
             self.pause.set_label(if account.paused { "Resume background work" } else { "Pause background work" });
             self.offline.set_active(account.work_offline);
             self.pause.set_sensitive(enabled);
+            self.conflicts.set_sensitive(enabled && !account.work_offline && !account.needs_reconnect);
+            self.names.set_sensitive(enabled && !account.work_offline && !account.needs_reconnect);
+            self.confirm.set_sensitive(enabled && !account.work_offline && !account.needs_reconnect);
+            if selection_changed { self.decision.borrow_mut().take(); self.confirmation.set_visible(false); }
+            self.pending_panels(account);
             self.offline.set_sensitive(enabled);
             self.save_cache.set_visible(account.activated);
             self.save_cache.set_sensitive(enabled);
@@ -541,6 +594,143 @@ impl Window {
             self.refresh_durable(account, selection_changed, enabled);
         }
         self.updating.set(false);
+    }
+
+    fn propose(&self, command: Command, text: String) {
+        *self.decision.borrow_mut() = Some(command);
+        self.confirmation_text.set_text(&format!("{text}\n\nApply reviewed choice confirms exactly THESE states. Newer local or Drive changes reject the decision and require a fresh review. Cancel makes no changes."));
+        self.confirmation.set_visible(true);
+        self.confirm.grab_focus();
+    }
+
+    fn choice(self: &Rc<Self>, card: &gtk::Box, title: &str, command: Command, text: String) {
+        let button = gtk::Button::with_label(title);
+        self.bind(&button, move |ui| ui.propose(command.clone(), text.clone()));
+        card.append(&button);
+    }
+
+    fn name_input(self: &Rc<Self>, account: &str, item: &str, inspection: bool) -> gtk::Entry {
+        let description = format!("{} — {item}", if inspection { "Inspection destination" } else { "Remote name" });
+        let input = entry(&description);
+        input.update_property(&[gtk::accessible::Property::Description(&description)]);
+        let key = (account.to_owned(), item.to_owned(), inspection);
+        if let Some(text) = self.name_edits.borrow().get(&key) { input.set_text(text); }
+        let weak = Rc::downgrade(self);
+        input.connect_changed(move |input| {
+            if let Some(ui) = weak.upgrade() { ui.name_edits.borrow_mut().insert(key.clone(), input.text().to_string()); }
+        });
+        input
+    }
+
+    fn pending_panels(self: &Rc<Self>, account: &Account) {
+        let mut blocked = String::from("Pending work stays protected. Ask the owner to restore item permissions, then Sync now to revalidate and retry. Reconnect repairs authorization only, not item permissions. No Trash or access-removal substitution. Remote folder deletion is unsupported and remains held.\n");
+        for upload in &account.uploads {
+            if let UploadState::Failed(error) = &upload.state { blocked.push_str(&format!("Upload {:?} | ID: {} | {error}\n", upload.entry.name, upload.entry_id)); }
+        }
+        for change in &account.namespace_changes {
+            if let Some(error) = &change.error { blocked.push_str(&format!("Namespace {:?} | ID: {} | {error}\n", change.original.name, change.entry_id)); }
+        }
+        for (scope, error) in &account.discovery_holds { blocked.push_str(&format!("Held scope {scope}: {error}\n")); }
+        self.blocked.set_text(&blocked);
+        let changes: Vec<_> = account.namespace_changes.iter().filter(|change| account.conflicts.iter().any(|conflict| conflict.entry_id == change.entry_id)).collect();
+        let key = serde_json::to_vec(&(&account.identity.id, &account.conflicts, changes)).expect("persistent conflict state serializes");
+        if *self.conflict_state.borrow() != key {
+            *self.conflict_state.borrow_mut() = key;
+            while let Some(child) = self.conflicts.first_child() { self.conflicts.remove(&child); }
+            self.conflicts.append(&label("Conflicts — choices preserve only the reviewed states. Unrelated eligible work continues syncing."));
+            if account.conflicts.is_empty() { self.conflicts.append(&described("No pending conflicts.", "Conflict status")); }
+            for conflict in &account.conflicts {
+                let id = &conflict.entry_id;
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                card.set_margin_top(8); card.set_margin_bottom(8);
+                card.append(&described(&format!("Account: {} | stable ID: {}\nItem ID: {id}\nPending: {}", account.identity.email, account.identity.id, conflict.reason), &format!("Conflict — {id}")));
+                let namespace = account.namespace_changes.iter().find(|change| change.entry_id == *id);
+                let deletion = conflict.deletion_review.is_some() || conflict.deletion_journal.is_some()
+                    || namespace.is_some_and(|change| change.desired.is_none())
+                    || ["deletion versus", "move outside"].iter().any(|needle| conflict.reason.to_ascii_lowercase().contains(needle));
+                let review_button = gtk::Button::with_label(&format!("Review versions — {id}"));
+                let command = if deletion { Command::ReviewDeletionConflict { account_id: account.identity.id.clone(), entry_id: id.clone() } }
+                    else { Command::ReviewConflict { account_id: account.identity.id.clone(), entry_id: id.clone() } };
+                self.bind(&review_button, move |ui| ui.send(Request::Control(command.clone())));
+                if namespace.is_none() || deletion { card.append(&review_button); }
+                let identity = format!("Account: {} | stable ID: {} | item ID: {id}", account.identity.email, account.identity.id);
+                if let Some(journal) = &conflict.journal {
+                    card.append(&described(&format!("Saved {:?} resolution is pending / may be partially applied. Immutable saved versions and {} Drive preservation copies remain journaled across restart. Review current versions and retry the SAME choice; errors do not roll back completed remote steps or authorize another choice.\n{}", journal.choice, journal.copies.len(), conflict.reason), &format!("Pending resolution — {id}")));
+                }
+                if let Some(journal) = &conflict.deletion_journal {
+                    card.append(&described(&format!("Saved {:?} resolution remains pending / may be partially applied. Survivor and intended destination are saved across restart. Attempted: {}; result recorded: {}; deletion recorded: {}. Review and retry the SAME choice.\n{}", journal.choice, journal.attempted, journal.result.is_some(), journal.deleted, conflict.reason), &format!("Pending resolution — {id}")));
+                }
+                if deletion {
+                    if let Some(review) = &conflict.deletion_review {
+                        let text = deletion_review(review);
+                        card.append(&described(&text, &format!("Reviewed versions — {id}")));
+                        for (title, choice) in [("Delete both", DeletionChoice::DeleteBoth), ("Keep edited on both", DeletionChoice::KeepEdited)] {
+                            if conflict.deletion_journal.as_ref().is_some_and(|journal| journal.choice != choice) { continue; }
+                            self.choice(&card, &format!("{title} — {id}"), Command::ResolveDeletionConflict { account_id: account.identity.id.clone(), entry_id: id.clone(), review: review.clone(), choice }, format!("{identity}\n{title}\n{text}"));
+                        }
+                    } else { card.append(&label("Review both sides before choosing. Missing access or uncertain disappearance never authorizes deletion.")); }
+                } else if let Some(change) = namespace {
+                    let local = change.desired.as_ref().map(|entry| format!("LOCAL namespace: {:?} | parents: {}", entry.name, entry.parents.join(", "))).unwrap_or_default();
+                    if let Some(remote) = &change.observed {
+                        let text = format!("{local}\n{}", drive_version(remote));
+                        card.append(&described(&text, &format!("Reviewed versions — {id}")));
+                        for (title, keep_local) in [("Keep local", true), ("Keep Drive", false)] {
+                            self.choice(&card, &format!("{title} — {id}"), Command::ResolveNamespace { account_id: account.identity.id.clone(), entry_id: id.clone(), remote: remote.clone(), keep_local }, format!("{identity}\n{title}: {}\n{text}", if keep_local { "apply the reviewed local rename/move" } else { "discard local namespace intent and restore reviewed Drive placement" }));
+                        }
+                    } else { card.append(&label("Drive state is uncertain. Sync now to revalidate; no namespace choice can be applied.")); }
+                } else if let Some(review) = &conflict.review {
+                    let text = content_review(review);
+                    card.append(&described(&text, &format!("Reviewed versions — {id}")));
+                    for (title, choice, consequence) in [("Keep local", ConflictChoice::KeepLocal, "Replace reviewed Drive contents with local bytes"), ("Keep Drive", ConflictChoice::KeepDrive, "Replace local bytes with reviewed Drive contents"), ("Keep both", ConflictChoice::KeepBoth, "Local keeps its original name; Drive version receives a dated Drive-conflict suffix with a collision counter, preserved on BOTH sides")] {
+                        if conflict.journal.as_ref().is_some_and(|journal| journal.choice != choice) { continue; }
+                        self.choice(&card, &format!("{title} — {id}"), Command::ResolveConflict { account_id: account.identity.id.clone(), entry_id: id.clone(), review: review.clone(), choice }, format!("{identity}\n{title}: {consequence}\n{text}"));
+                    }
+                } else { card.append(&label("Current review unavailable. Review versions to inspect both surviving states; no choice is applied by refreshing.")); }
+                self.conflicts.append(&card);
+                self.conflicts.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+        }
+        let held: Vec<_> = account.listings.iter().flat_map(|listing| listing.entries.iter().filter_map(move |item| account.entry_hold(listing, item).map(|reason| (&listing.folder_id, &listing.state, listing.next_page.is_some() || listing.replay_pending, item, reason)))).collect();
+        let key = serde_json::to_vec(&(&account.identity.id, held)).expect("persistent naming state serializes");
+        if *self.name_state.borrow() != key {
+            *self.name_state.borrow_mut() = key;
+            while let Some(child) = self.names.first_child() { self.names.remove(&child); }
+            self.names.append(&label("Naming blocks — duplicate or Linux-incompatible names are not silently remapped. Explicit remote rename is required for mounted exposure. Owner-denied rename does not prevent a permitted inspection download."));
+            for listing in &account.listings {
+                for item in &listing.entries {
+                    let Some(reason) = account.entry_hold(listing, item) else { continue; };
+                    let id = &item.id;
+                    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                    card.set_margin_top(8); card.set_margin_bottom(8);
+                    card.append(&described(&format!("Account: {} | stable ID: {}\nRemote name: {:?} | ID: {id} | parents: {} | version: {}\n{reason}\nReview permissions for current owner restrictions. Rename is conditional, never overwrites a sibling. Inspection is a separate copy, not a local name mapping or an upload.", account.identity.email, account.identity.id, item.name, item.parents.join(", "), item.version.as_deref().unwrap_or("unknown")), &format!("Naming block — {id}")));
+                    let review = gtk::Button::with_label(&format!("Review permissions — {id}"));
+                    let command = Command::ReviewName { account_id: account.identity.id.clone(), entry_id: id.clone() };
+                    self.bind(&review, move |ui| ui.send(Request::Control(command.clone()))); card.append(&review);
+                    let refresh = gtk::Button::with_label(&format!("Refresh folder — {id}"));
+                    let command = Command::Browse { account_id: account.identity.id.clone(), folder_id: listing.folder_id.clone(), more: listing.next_page.is_some() || listing.replay_pending };
+                    self.bind(&refresh, move |ui| ui.send(Request::Control(command.clone()))); card.append(&refresh);
+                    let name = self.name_input(&account.identity.id, id, false); field(&card, "New Linux-compatible remote name", &name);
+                    let rename = gtk::Button::with_label(&format!("Rename on Drive — {id}"));
+                    let account_id = account.identity.id.clone(); let entry_id = id.clone(); let reviewed = item.clone();
+                    self.bind(&rename, move |ui| {
+                        let name = name.text().to_string();
+                        ui.propose(Command::RenameRemote { account_id: account_id.clone(), entry_id: entry_id.clone(), reviewed: reviewed.clone(), name: name.clone() },
+                            format!("Account ID: {account_id} | item ID: {entry_id}\nRename on Drive: {:?} → {name:?}\nReviewed version: {} | parents: {}. Owner permission and sibling collisions are revalidated; no existing sibling is overwritten.", reviewed.name, reviewed.version.as_deref().unwrap_or("unknown"), reviewed.parents.join(", ")));
+                    }); card.append(&rename);
+                    if !item.is_folder() && item.native_kind().is_none() {
+                        let destination = self.name_input(&account.identity.id, id, true); field(&card, "Absolute inspection-copy path (existing parent, new filename)", &destination);
+                        let inspect = gtk::Button::with_label(&format!("Save inspection copy — {id}"));
+                        let account_id = account.identity.id.clone(); let entry_id = id.clone(); let reviewed = item.clone();
+                        self.bind(&inspect, move |ui| {
+                            let destination = PathBuf::from(destination.text().as_str());
+                            ui.propose(Command::InspectName { account_id: account_id.clone(), entry_id: entry_id.clone(), reviewed: reviewed.clone(), destination: destination.clone() },
+                                format!("Account ID: {account_id} | item ID: {entry_id}\nSave inspection copy of {:?} | version: {} | bytes: {}\nDestination: {}\nThis saves permitted contents to a new local file; it does not rename Drive, repair permissions, upload, or overwrite an existing destination.", reviewed.name, reviewed.version.as_deref().unwrap_or("unknown"), reviewed.size.as_deref().unwrap_or("unknown"), destination.display()));
+                        }); card.append(&inspect);
+                    }
+                    self.names.append(&card); self.names.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                }
+            }
+        }
     }
 }
 
@@ -652,10 +842,19 @@ pub fn run(client: Client) -> Result<()> {
     let detail = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let heading = label(""); heading.add_css_class("title-3"); detail.append(&heading);
     heading.update_property(&[gtk::accessible::Property::Description("Selected account")]);
+    let show_conflicts = gtk::Button::with_label("Show conflicts and naming"); detail.append(&show_conflicts);
+    let navigation = described("", "Conflict navigation"); detail.append(&navigation);
     let show_offline = gtk::Button::with_label("Show offline availability"); detail.append(&show_offline);
     let status = gtk::TextView::builder().editable(false).cursor_visible(false).wrap_mode(gtk::WrapMode::WordChar).build();
     let status_scroll = gtk::ScrolledWindow::builder().min_content_height(220).hscrollbar_policy(gtk::PolicyType::Never).child(&status).build();
     detail.append(&status_scroll);
+    let blocked = described("", "Blocked pending work"); detail.append(&blocked);
+    let confirmation = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let confirmation_text = described("", "Resolution confirmation"); confirmation.append(&confirmation_text);
+    let confirmation_buttons = buttons(&confirmation, &["Apply reviewed choice", "Cancel reviewed choice"]);
+    confirmation.set_visible(false); detail.append(&confirmation);
+    let conflicts = gtk::Box::new(gtk::Orientation::Vertical, 10); detail.append(&conflicts);
+    let names = gtk::Box::new(gtk::Orientation::Vertical, 10); detail.append(&names);
     let review = gtk::Box::new(gtk::Orientation::Vertical, 8);
     review.append(&label("Activation review\nStorage: My Drive, Shared Drives and Shared with you. Metadata discovery does not upload, delete or bulk-download file contents.\nChoose a dedicated empty mount directory; existing contents cannot be adopted. Parent directories must already exist."));
     let mount = entry("Mount location"); field(&review, "Mount location", &mount);
@@ -674,6 +873,22 @@ pub fn run(client: Client) -> Result<()> {
     let pause = gtk::ToggleButton::with_label("Pause background work");
     let offline = gtk::ToggleButton::with_label("Work offline"); actions.append(&pause); actions.append(&offline);
     actions.append(&label("Pause stops background activity but permits explicit opens. Work offline prevents all network access. Already-started requests can finish.\nSaves are durable local pending work, not cloud completion. Safely unmount may fail while files or working directories are busy."));
+    let viewport = scroll.downgrade();
+    let contents = content.downgrade();
+    let reviewed = confirmation.downgrade();
+    let reviewed_text = confirmation_text.downgrade();
+    let pending = blocked.downgrade();
+    let navigation_result = navigation.downgrade();
+    show_conflicts.connect_clicked(move |_| {
+        if let (Some(viewport), Some(contents), Some(reviewed), Some(reviewed_text), Some(pending), Some(result)) = (viewport.upgrade(), contents.upgrade(), reviewed.upgrade(), reviewed_text.upgrade(), pending.upgrade(), navigation_result.upgrade()) {
+            let confirming = reviewed.is_visible();
+            let target = if confirming { reviewed_text } else { pending };
+            if let Some(bounds) = target.compute_bounds(&contents) {
+                viewport.vadjustment().set_value(f64::from(bounds.y()));
+                result.set_text(if confirming { "Reviewed choice shown. Confirm the displayed versions or cancel without changes." } else { "Conflicts and naming shown. Review the pending work and choose an item below." });
+            }
+        }
+    });
     let sync_status = label(""); sync_status.update_property(&[gtk::accessible::Property::Description("Sync availability")]); actions.append(&sync_status);
     let inventory = OfflinePanel::new(&actions);
     let durable = DurablePanel::new(&actions);
@@ -716,7 +931,13 @@ pub fn run(client: Client) -> Result<()> {
                     let Some((serial, request)) = request else { break; };
                     let result = match request { Request::Control(command) => client.request(command).await, Request::Retry => client.ensure_running().await };
                     connected = result.is_ok() || connected;
+                    let failed = result.is_err();
                     if send(result, Some(serial)).is_err() { break; }
+                    if failed {
+                        let current = client.request(Command::Snapshot).await;
+                        connected = current.is_ok();
+                        if let Ok(snapshot) = current { if send(Ok(snapshot), None).is_err() { break; } }
+                    }
                 }
                 _ = interval.tick(), if connected => {
                     let result = client.request(Command::Snapshot).await;
@@ -732,6 +953,9 @@ pub fn run(client: Client) -> Result<()> {
         control_result, pending_result: RefCell::new(None), control_serial: Cell::new(0),
         accounts, detail, heading, status, notice, error,
         connect: toolbar[0].clone(), cancel: toolbar[1].clone(), retry: toolbar[2].clone(), review, mount, cache, accept, activate, actions,
+        conflicts, names, blocked, conflict_state: RefCell::new(Vec::new()), name_state: RefCell::new(Vec::new()), confirmation, confirmation_text,
+        confirm: confirmation_buttons[0].clone(), dismiss: confirmation_buttons[1].clone(), decision: RefCell::new(None),
+        name_edits: RefCell::new(std::collections::HashMap::new()),
         reconnect: controls[0].clone(), open: controls[1].clone(), mount_drive: controls[2].clone(), unmount: controls[3].clone(), sync: controls[4].clone(), clean: controls[5].clone(), pause, offline, save_cache,
     });
     ui.wire(); ui.refresh(false);
@@ -750,7 +974,8 @@ pub fn run(client: Client) -> Result<()> {
                         ui.busy.set(false); ui.pending_result.borrow_mut().take();
                         ui.control_result.set_text(&format!("Control {serial} failed; inspect the action error and retry after correcting its cause."));
                     }
-                    ui.error.set_text(&format!("Action/engine error: {error}. Retry after correcting the cause."));
+                    ui.decision.borrow_mut().take(); ui.confirmation.set_visible(false);
+                    ui.error.set_text(&format!("Action/engine error: {error}. Nothing is retried automatically. Review the current states or refresh the folder after correcting the cause."));
                 }
             }
             ui.refresh(false);

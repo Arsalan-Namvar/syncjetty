@@ -147,8 +147,8 @@ impl Engine {
         }
         if !success {
             let reason = match &result {
-                Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                Err(error) => error.to_string(),
+                Ok(output) => format!("fusermount3 exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
+                Err(error) => format!("Could not run fusermount3: {error}"),
             };
             state.snapshot.notice = Some(format!("Cannot unmount account {id} at {}: {reason}. Close files and working directories or fix the unmount error, then retry; the drive remains mounted.", path.display()));
         }

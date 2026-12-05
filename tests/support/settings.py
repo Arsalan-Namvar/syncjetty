@@ -884,6 +884,7 @@ def exercise(backend):
             window.check("Work offline", False)
             wait_account(root, "alice", lambda a: not a["work_offline"])
             window.click("Sync now")
+            window.paused(False)
             wait_account(root, "alice", lambda a: sum(
                 change["entry_id"].startswith("held-delete-") and change["desired"] is None and
                 "permission" in (change["error"] or "").lower() for change in a["namespace_changes"]) == 25)

@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
-use std::sync::Arc;
-use syncjetty::{Command, Dependencies, Engine, google::{Google, SecretService}, ipc::{Client, Daemon}, settings, tui};
+use std::{os::unix::process::CommandExt, sync::Arc};
+use syncjetty::{Command, Dependencies, Engine, google::{Google, SecretService}, ipc::{Client, Daemon}, settings, tray, tui};
 
 #[tokio::main]
 async fn main() {
@@ -49,7 +49,7 @@ async fn run() -> Result<()> {
         }
         return settings::run_targeted(Client::new()?, account.map(|account| (account, problem)));
     }
-    if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|daemon|status|quit]"); }
+    if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|tray|daemon|status|quit]"); }
     match mode.as_str() {
         "daemon" => {
             let daemon = Daemon::acquire()?;
@@ -57,10 +57,22 @@ async fn run() -> Result<()> {
                 drive: Arc::new(Google::new()?), credentials: Arc::new(SecretService),
             };
             let engine = Engine::open(daemon.state_path(), dependencies)?;
+            // A window is not the lifetime owner of the tray. Direct daemon and
+            // systemd login startup both attach it when a desktop bus is present.
+            // The engine remains available if desktop infrastructure is absent.
+            let session_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+                || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|path| std::path::PathBuf::from(path).join("bus").exists());
+            if session_bus {
+                match std::process::Command::new(std::env::current_exe()?).arg("tray")
+                    .stdin(std::process::Stdio::null()).process_group(0).spawn() {
+                    Ok(mut child) => { std::thread::spawn(move || { let _ = child.wait(); }); },
+                    Err(error) => eprintln!("syncjetty: tray unavailable: {error}"),
+                }
+            }
             daemon.serve(engine).await
         }
         "tui" => tui::run(Client::new()?).await,
-        "settings" => settings::run(Client::new()?),
+        "tray" => tray::run(Client::new()?),
         "status" => {
             let snapshot = Client::new()?.request(Command::Snapshot).await?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -68,9 +80,10 @@ async fn run() -> Result<()> {
         }
         "--help" | "-h" => {
             println!("Graphical settings: syncjetty settings (native GTK4; Wayland or X11). Closing settings leaves the engine running.");
+            println!("Tray: syncjetty tray (StatusNotifierItem/dbusmenu; requires a session bus and desktop tray host). Starts/attaches to the same daemon. Daemon login startup also attaches a tray when the session bus is available.");
             println!("Usage: syncjetty [tui|settings|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  Graphical controls; closing them leaves drives running\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing either control interface leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
             Ok(())
         }
-        _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|daemon|status|quit]"),
+        _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|tray|daemon|status|quit]"),
     }
 }

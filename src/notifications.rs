@@ -210,7 +210,14 @@ impl Service {
 // into a different daemon's window. No account data is written by this bridge.
 pub(crate) fn surface_name() -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default().as_encoded_bytes());
+    let mut hash = Sha256::new();
+    for key in ["XDG_RUNTIME_DIR", "XDG_STATE_HOME"] {
+        let value = std::env::var_os(key).unwrap_or_default();
+        let bytes = value.as_encoded_bytes();
+        hash.update(bytes.len().to_le_bytes());
+        hash.update(bytes);
+    }
+    let digest = hash.finalize();
     format!("io.github.syncjetty.Settings.s{:x}", digest)
 }
 fn open_settings(bus: &gio::DBusConnection, problem: &Problem, program: &std::path::Path, cancel: &gio::Cancellable) -> anyhow::Result<()> {
@@ -223,7 +230,11 @@ fn open_settings(bus: &gio::DBusConnection, problem: &Problem, program: &std::pa
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(8);
     while !cancel.is_cancelled() && Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? { anyhow::bail!("Settings exited before routing: {status}"); }
+        // A remote GtkApplication invocation may exit after forwarding while
+        // the primary is still registering its acknowledged routing surface.
+        if let Some(status) = child.try_wait()? {
+            if !status.success() { anyhow::bail!("Settings exited before routing: {status}"); }
+        }
         if bus.call_sync(Some(&surface_name()), "/io/github/syncjetty/Settings", "io.github.syncjetty.Settings", "ShowProblem", Some(&(problem.account_id.as_str(), problem.kind.as_str()).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, 300, Some(cancel)).is_ok() {
             std::thread::spawn(move || { let _ = child.wait(); });
             return Ok(());

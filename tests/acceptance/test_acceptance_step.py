@@ -21,6 +21,7 @@ SNAPSHOT = {
     "accounts": [{"listings": [{"state": "Partial", "next_page": "page-2"}]}],
     "authorizing": False,
     "notice": None,
+    "notifications": {"status": "", "problems": []},
 }
 RUN_COMMAND = "Run: cargo test --locked --test acceptance_runner"
 if not os.environ.get("SYNCJETTY_ACCEPTANCE_BINARY") or not os.environ.get("SYNCJETTY_ACCEPTANCE_SNAPSHOT"):
@@ -86,6 +87,62 @@ class PublicSnapshotContractTests(unittest.TestCase):
         self.assertEqual(change["baseline"], failed["baseline"])
         self.assertIsNone(change["desired"])
         self.assertEqual(change["error"], "Remote edit requires review")
+
+    def test_notification_contract_preserves_delivery_identity(self):
+        snapshot = public_snapshot(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
+        self.assertEqual(snapshot["notifications"]["status"], "Desktop notifications available")
+        delivered, pending = snapshot["notifications"]["problems"]
+        self.assertEqual(delivered, {
+            "key": '["account-1","upload","entry-b"]', "account_id": "account-1",
+            "account_email": "test@example.invalid", "kind": "upload",
+            "reason": "Local bytes are retained", "entry_id": "entry-b",
+            "outcome": "Accepted", "native_id": 42, "server_owner": ":1.27",
+        })
+        for field in ("entry_id", "native_id", "server_owner"):
+            self.assertIsNone(pending[field])
+        for outcome in ("Pending", "Attempted", "Accepted", "Uncertain"):
+            delivered["outcome"] = outcome
+            self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for native_id in (0, 4294967295):
+            delivered["native_id"] = native_id
+            self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+
+    def test_invalid_notification_evidence_is_rejected(self):
+        base = STABLE_SNAPSHOT["notifications"]
+        mutations = [((), value) for value in (None, [], "status")]
+        mutations += [(("status",), value) for value in (None, False, {})]
+        mutations += [(("problems",), value) for value in (None, {}, [None], ["problem"])]
+        mutations += [(("secret",), "not-public"), (("problems", 0, "secret"), "not-public")]
+        for field in ("key", "account_id", "account_email", "kind", "reason"):
+            mutations += [(("problems", 0, field), value) for value in (None, False, {})]
+        for field in ("entry_id", "server_owner"):
+            mutations += [(("problems", 0, field), value) for value in (False, 42, {})]
+        mutations += [(("problems", 0, "outcome"), value)
+                      for value in (None, False, {}, [], "Dismissed")]
+        mutations += [(("problems", 0, "native_id"), value)
+                      for value in (False, -1, 4294967296, 1.5, "42", {})]
+        for path, value in mutations:
+            with self.subTest(path=path, value=value):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                full_path = ("notifications", *path)
+                target = snapshot
+                for key in full_path[:-1]:
+                    target = target[key]
+                target[full_path[-1]] = value
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
+        paths = [("notifications",)]
+        paths += [("notifications", key) for key in base]
+        paths += [("notifications", "problems", 0, key) for key in base["problems"][0]]
+        for path in paths:
+            with self.subTest(missing=path):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                target = snapshot
+                for key in path[:-1]:
+                    target = target[key]
+                del target[path[-1]]
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
 
     def test_shortcut_evidence_is_preserved_and_stably_ordered(self):
         snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
@@ -630,7 +687,7 @@ class ActualTuiAcceptanceTests(unittest.TestCase):
                 deadline = time.monotonic() + 8
                 while True:
                     status = subprocess.run([binary, "status"], env=env, capture_output=True, text=True, check=False)
-                    if status.returncode == 0:
+                    if status.returncode == 0 and public_snapshot(status.stdout)["notifications"]["status"]:
                         break
                     if daemon.poll() is not None or time.monotonic() > deadline:
                         self.fail(f"daemon did not start: {status.stderr}")
@@ -647,7 +704,7 @@ class ActualTuiAcceptanceTests(unittest.TestCase):
                         screen += os.read(master, 65536)
 
                 checkpoint = root / "checkpoint.json"
-                checkpoint.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": "unexpected notice"}))
+                checkpoint.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": "unexpected notice", "notifications": {"status": "", "problems": []}}))
                 action = [sys.executable, "-c", "import socket, sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'q'); s.close()", str(root / "keys.sock")]
                 command = [sys.executable, str(RUNNER), "--name", "actual TUI checkpoint", "--syncjetty", binary, "--checkpoint", str(checkpoint), "--", *action]
                 failed = subprocess.run(command, env=env, capture_output=True, text=True, check=False)

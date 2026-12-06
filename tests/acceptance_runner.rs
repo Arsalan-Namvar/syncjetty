@@ -96,7 +96,25 @@ fn account_snapshot() -> Snapshot {
             }],
         }],
         authorizing: false, notice: None,
-        notifications: Default::default(),
+        notifications: syncjetty::notifications::DeliveryState {
+            status: "Desktop notifications available".into(),
+            problems: vec![
+                syncjetty::notifications::Problem {
+                    key: "[\"account-1\",\"upload\",\"entry-b\"]".into(),
+                    account_id: "account-1".into(), account_email: "test@example.invalid".into(),
+                    kind: "upload".into(), reason: "Local bytes are retained".into(),
+                    entry_id: Some("entry-b".into()), outcome: syncjetty::notifications::Outcome::Accepted,
+                    native_id: Some(42), server_owner: Some(":1.27".into()),
+                },
+                syncjetty::notifications::Problem {
+                    key: "[\"account-1\",\"mount\",null]".into(),
+                    account_id: "account-1".into(), account_email: "test@example.invalid".into(),
+                    kind: "mount".into(), reason: "Review mount permissions".into(),
+                    entry_id: None, outcome: syncjetty::notifications::Outcome::Pending,
+                    native_id: None, server_owner: None,
+                },
+            ],
+        },
     }
 }
 

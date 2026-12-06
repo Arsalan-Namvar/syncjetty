@@ -182,7 +182,23 @@ def public_snapshot(raw):
             if copy["completed"] is not None:
                 remote_file(copy["completed"])
 
-    fields(snapshot, ("accounts", "authorizing", "notice"))
+    fields(snapshot, ("accounts", "authorizing", "notice", "notifications"))
+    notifications = snapshot["notifications"]
+    fields(notifications, ("status", "problems"))
+    text(notifications["status"])
+    for problem in sequence(notifications["problems"]):
+        fields(problem, ("key", "account_id", "account_email", "kind", "reason", "entry_id",
+                         "outcome", "native_id", "server_owner"))
+        for key in ("key", "account_id", "account_email", "kind", "reason"):
+            text(problem[key])
+        text(problem["entry_id"], nullable=True)
+        text(problem["server_owner"], nullable=True)
+        if problem["outcome"] not in ("Pending", "Attempted", "Accepted", "Uncertain"):
+            raise ValueError("invalid public notification outcome")
+        if problem["native_id"] is not None:
+            natural(problem["native_id"])
+            if problem["native_id"] > 4294967295:
+                raise ValueError("invalid public notification identity")
     boolean(snapshot["authorizing"])
     text(snapshot["notice"], nullable=True)
     for account in sequence(snapshot["accounts"]):

@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct Vault(Mutex<HashMap<String, Credentials>>,std::sync::atomic::AtomicBool,std::sync::atomic::AtomicBool);
 impl CredentialStore for Vault {
+ fn remove(&self,id:&str)->anyhow::Result<()>{self.0.lock().unwrap().remove(id);Ok(())}
  fn load(&self, id:&str)->anyhow::Result<Credentials>{Ok(self.0.lock().unwrap()[id].clone())}
  fn save(&self,id:&str,c:&Credentials)->anyhow::Result<()>{if self.1.swap(false,std::sync::atomic::Ordering::SeqCst){self.2.store(true,std::sync::atomic::Ordering::SeqCst);std::thread::sleep(std::time::Duration::from_millis(250));}self.0.lock().unwrap().insert(id.into(),c.clone());Ok(())}
 }

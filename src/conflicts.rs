@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 
 impl Engine {
     pub(super) async fn conflict_owned(&self, account: String, entry: String, resolution: Option<(ConflictReview, ConflictChoice)>) -> Result<()> {
-        let work = self.admit_work()?;
+        let work = self.admit_account_work(&account)?;
         let engine = self.clone();
         tokio::spawn(async move {
             let _work = work;

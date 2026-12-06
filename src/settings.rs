@@ -63,6 +63,12 @@ struct Window {
     dismiss: gtk::Button,
     decision: RefCell<Option<Command>>,
     name_edits: RefCell<std::collections::HashMap<(String, String, bool), String>>,
+    disconnect_review: gtk::Button,
+    disconnect_text: gtk::Label,
+    disconnect_path: gtk::Entry,
+    disconnect_export: gtk::Button,
+    disconnect_accept: gtk::ToggleButton,
+    disconnect: gtk::Button,
 }
 
 // Bounded pages keep both widget work and accessibility trees independent of
@@ -279,6 +285,29 @@ impl Window {
         self.bind(&self.open, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::OpenStorage { account_id: account.identity.id.clone() })); } });
         self.bind(&self.mount_drive, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Mount { account_id: account.identity.id.clone() })); } });
         self.bind(&self.unmount, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::Unmount { account_id: account.identity.id.clone() })); } });
+        self.bind(&self.disconnect_review, |ui| {
+            ui.disconnect_accept.set_active(false);
+            if let Some(account) = ui.account() { ui.send(Request::Control(Command::ReviewDisconnect { account_id: account.identity.id.clone() })); }
+        });
+        self.bind(&self.disconnect_export, |ui| {
+            if let Some(account) = ui.account() {
+                let command = ui.snapshot.borrow().disconnect_reviews.iter().find(|review| review.identity.id == account.identity.id).map(|review|
+                    Command::ExportDisconnect { account_id: review.identity.id.clone(), review: review.revision.clone(), destination: PathBuf::from(ui.disconnect_path.text().as_str()) });
+                ui.disconnect_accept.set_active(false);
+                if let Some(command) = command { ui.send(Request::Control(command)); }
+            }
+        });
+        self.bind(&self.disconnect, |ui| {
+            if !ui.disconnect_accept.is_active() { return; }
+            if let Some(account) = ui.account() {
+                let command = ui.snapshot.borrow().disconnect_reviews.iter().find(|review| review.identity.id == account.identity.id).map(|review|
+                    Command::Disconnect { account_id: review.identity.id.clone(), review: review.revision.clone() });
+                ui.disconnect_accept.set_active(false);
+                if let Some(command) = command { ui.send(Request::Control(command)); }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.disconnect_accept.connect_toggled(move |button| { if let Some(ui) = weak.upgrade() { ui.disconnect.set_sensitive(ui.ready.get() && !ui.busy.get() && button.is_active()); } });
         self.bind(&self.sync, |ui| { if let Some(account) = ui.account() { ui.send(Request::Control(Command::SyncNow { account_id: account.identity.id.clone() })); } });
         self.bind(&self.save_cache, |ui| {
             if let (Some(account), Some(cache_bytes)) = (ui.account(), ui.cache_bytes()) {
@@ -571,6 +600,19 @@ impl Window {
             self.open.set_sensitive(enabled && matches!(account.mount, MountState::Mounted));
             self.mount_drive.set_sensitive(enabled && !matches!(account.mount, MountState::Mounted | MountState::Mounting));
             self.unmount.set_sensitive(enabled && matches!(account.mount, MountState::Mounted));
+            self.disconnect_review.set_sensitive(enabled);
+            let snapshot = self.snapshot.borrow();
+            let reviewed = snapshot.disconnect_reviews.iter().find(|review| review.identity.id == account.identity.id);
+            if selection_changed { self.disconnect_accept.set_active(false); self.disconnect_path.set_text(""); }
+            if self.disconnect_accept.is_active() && reviewed.is_none() { self.disconnect_accept.set_active(false); }
+            self.disconnect_export.set_sensitive(enabled && reviewed.is_some_and(|review| !review.removing));
+            self.disconnect.set_sensitive(enabled && reviewed.is_some() && self.disconnect_accept.is_active());
+            self.disconnect_text.set_text(&reviewed.map_or_else(|| "Review the selected identity before exporting or disconnecting.".into(), |review| format!(
+                "Disconnect ONLY {} ({})\nStable account ID: {}\nMount: {} — {:?}\nPending uploads: {} | Conflicts: {} | Namespace work: {}\n{}\n{}\nNo remote contents are deleted. New work, missing bytes, export failure or busy files refuse removal.",
+                review.identity.email, review.identity.name, review.identity.id, review.mount_path.display(), review.mount,
+                review.pending_uploads, review.conflicts, review.namespace_changes,
+                if review.removing { "Interrupted removal: this account is fenced. Confirm again to finish; other accounts remain usable." } else { "Resolve pending work or explicitly export it. Export is a recovery copy, NOT a successful cloud upload." },
+                review.export.as_ref().map_or_else(|| "No durable export of this review.".into(), |export| format!("Durable export: {}", export.destination.display())))));
             self.sync.set_sensitive(enabled && !account.work_offline && !account.needs_reconnect && !account.checking);
             self.sync_status.set_text(if account.work_offline { "Sync now blocked: Work offline prohibits all new network access. Cached reads and durable local saves remain available." }
                 else if account.needs_reconnect { "Sync now blocked: reconnect this account. Pending work and cached contents are preserved." }
@@ -872,7 +914,7 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
     let header = label("Syncjetty — streamed Google Drive settings");
     header.add_css_class("title-2"); root.append(&header);
     let toolbar = buttons(&root, &["Connect Google", "Cancel sign-in", "Retry engine connection"]);
-    root.append(&label("Up to four accounts. Closing this window leaves synchronization and pending work running.\nDisconnect is unavailable until pending-work-aware removal is implemented; no credentials or cached work are removed here."));
+    root.append(&label("Up to four accounts. Closing this window leaves synchronization and pending work running.\nDisconnect reviews the selected identity and requires pending work resolved or explicitly exported before credentials/cache removal."));
     let notice = label("Connecting to the background engine…"); root.append(&notice);
     let error = label(""); error.add_css_class("error"); root.append(&error);
     let control_result = label(""); control_result.update_property(&[gtk::accessible::Property::Description("Control result")]); root.append(&control_result);
@@ -910,6 +952,13 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
     let cache_edit_status = label(""); cache_edit_status.update_property(&[gtk::accessible::Property::Description("Cache budget edit status")]); detail.append(&cache_edit_status);
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let reconnect = gtk::Button::with_label("Reconnect Google"); detail.append(&reconnect);
+    let disconnect_review = gtk::Button::with_label("Review disconnect"); detail.append(&disconnect_review);
+    let disconnect_text = described("", "Disconnect review"); detail.append(&disconnect_text);
+    let disconnect_path = entry("Disconnect export directory"); field(&detail, "Disconnect export directory", &disconnect_path);
+    disconnect_path.set_placeholder_text(Some("New absolute recovery export directory"));
+    let disconnect_export = gtk::Button::with_label("Export reviewed pending work"); detail.append(&disconnect_export);
+    let disconnect_accept = gtk::ToggleButton::with_label("I reviewed this identity and resolved or exported its pending work"); detail.append(&disconnect_accept);
+    let disconnect = gtk::Button::with_label("Disconnect reviewed account"); detail.append(&disconnect);
     let mut controls = vec![reconnect];
     controls.extend(buttons(&actions, &["Open streamed storage", "Mount drive", "Safely unmount", "Sync now", "Clean evictable cache"]));
     let pause = gtk::ToggleButton::with_label("Pause background work");
@@ -998,6 +1047,7 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
         conflicts, names, blocked, conflict_state: RefCell::new(Vec::new()), name_state: RefCell::new(Vec::new()), confirmation, confirmation_text,
         confirm: confirmation_buttons[0].clone(), dismiss: confirmation_buttons[1].clone(), decision: RefCell::new(None),
         name_edits: RefCell::new(std::collections::HashMap::new()),
+        disconnect_review, disconnect_text, disconnect_path, disconnect_export, disconnect_accept, disconnect,
         reconnect: controls[0].clone(), open: controls[1].clone(), mount_drive: controls[2].clone(), unmount: controls[3].clone(), sync: controls[4].clone(), clean: controls[5].clone(), pause, offline, save_cache,
     });
     ui.wire(); ui.refresh(false);

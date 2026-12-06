@@ -10,6 +10,7 @@ pub const REMOTE: &[u8] = b"concurrent remote edit\0\xfd";
 #[derive(Default)]
 pub struct Vault;
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Stateless controls fixture does not support account removal") }
     fn load(&self, account: &str) -> anyhow::Result<Credentials> {
         Ok(Credentials { access_token: account.into(), refresh_token: account.into() })
     }

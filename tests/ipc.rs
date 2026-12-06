@@ -23,6 +23,7 @@ impl Drive for Provider {
 }
 struct Vault;
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Stateless IPC fixture does not support account removal") }
     fn load(&self, _: &str) -> anyhow::Result<Credentials> { Ok(Credentials { access_token: "access".into(), refresh_token: "refresh".into() }) }
     fn save(&self, _: &str, _: &Credentials) -> anyhow::Result<()> { Ok(()) }
 }

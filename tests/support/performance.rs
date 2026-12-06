@@ -58,6 +58,7 @@ impl Recorder {
 
 pub struct Vault(pub Mutex<Credentials>);
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Scoped live benchmark cannot remove credentials") }
     fn load(&self, _: &str) -> anyhow::Result<Credentials> { Ok(self.0.lock().unwrap().clone()) }
     fn save(&self, _: &str, credentials: &Credentials) -> anyhow::Result<()> { *self.0.lock().unwrap() = credentials.clone(); Ok(()) }
 }

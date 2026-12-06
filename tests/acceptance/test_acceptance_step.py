@@ -86,6 +86,32 @@ class PublicSnapshotContractTests(unittest.TestCase):
         self.assertEqual(change["baseline"], failed["baseline"])
         self.assertIsNone(change["desired"])
         self.assertEqual(change["error"], "Remote edit requires review")
+        review = snapshot["disconnect_reviews"][0]
+        self.assertEqual(review, {
+            "identity": account["identity"], "mount_path": account["mount_path"],
+            "mount": {"Failed": "Busy files retain the drive"},
+            "pending_uploads": 2, "conflicts": 1, "namespace_changes": 1,
+            "revision": "disconnect-revision", "removing": True,
+            "export": {"destination": "/private/recovery", "manifest_digest": "manifest-digest"},
+        })
+        self.assertEqual(snapshot["disconnect_removals"][0], {
+            "identity": account["identity"], "revision": review["revision"],
+            "export": review["export"], "cache_files": ["pending-content"],
+            "credentials_removed": False,
+        })
+
+    def test_disconnect_without_export_and_defaulted_collections_is_accepted(self):
+        snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+        snapshot["disconnect_reviews"][0]["export"] = None
+        snapshot["disconnect_reviews"][0]["mount"] = "Unmounted"
+        snapshot["disconnect_removals"][0]["export"] = None
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field in ("disconnect_reviews", "disconnect_removals"):
+            snapshot[field] = []
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field in ("disconnect_reviews", "disconnect_removals"):
+            del snapshot[field]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
 
     def test_shortcut_evidence_is_preserved_and_stably_ordered(self):
         snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
@@ -148,7 +174,39 @@ class PublicSnapshotContractTests(unittest.TestCase):
         listing = (*account, "listings", 0)
         upload = (*account, "uploads", 0)
         remote = (*account, "remote_files", 0)
+        review = ("disconnect_reviews", 0)
+        removal = ("disconnect_removals", 0)
         for path, value in (
+            (("disconnect_reviews",), {}),
+            (("disconnect_removals",), None),
+            (review, {}),
+            (removal, []),
+            ((*review, "secret"), "not-public"),
+            ((*review, "identity", "secret"), "not-public"),
+            ((*review, "identity", "email"), False),
+            ((*review, "mount_path"), None),
+            ((*review, "mount"), "Unknown"),
+            ((*review, "mount"), {"Failed": 1}),
+            ((*review, "mount"), {"Failed": "busy", "secret": "not-public"}),
+            ((*review, "pending_uploads"), True),
+            ((*review, "conflicts"), -1),
+            ((*review, "namespace_changes"), "1"),
+            ((*review, "revision"), None),
+            ((*review, "removing"), 1),
+            ((*review, "export"), []),
+            ((*review, "export", "destination"), False),
+            ((*review, "export", "manifest_digest"), None),
+            ((*review, "export", "secret"), "not-public"),
+            ((*removal, "secret"), "not-public"),
+            ((*removal, "identity", "id"), None),
+            ((*removal, "revision"), 1),
+            ((*removal, "export"), {"destination": "/private/recovery"}),
+            ((*removal, "export", "manifest_digest"), {}),
+            ((*removal, "export", "secret"), "not-public"),
+            ((*removal, "cache_files"), "pending-content"),
+            ((*removal, "cache_files"), [False]),
+            ((*removal, "cache_files"), [{"secret": "not-public"}]),
+            ((*removal, "credentials_removed"), "false"),
             (("secret",), "not-public"),
             ((*account, "secret"), "not-public"),
             ((*account, "cache_bytes"), True),
@@ -214,7 +272,15 @@ class PublicSnapshotContractTests(unittest.TestCase):
                      ("accounts", 0, "uploads", 0, "entry"),
                      ("accounts", 0, "uploads", 0, "baseline"),
                      ("accounts", 0, "conflicts", 0, "reason"),
-                     ("accounts", 0, "remote_files", 0, "revision")):
+                     ("accounts", 0, "remote_files", 0, "revision"),
+                     ("disconnect_reviews", 0, "identity", "root_id"),
+                     ("disconnect_reviews", 0, "pending_uploads"),
+                     ("disconnect_reviews", 0, "export"),
+                     ("disconnect_reviews", 0, "export", "manifest_digest"),
+                     ("disconnect_removals", 0, "revision"),
+                     ("disconnect_removals", 0, "export", "destination"),
+                     ("disconnect_removals", 0, "cache_files"),
+                     ("disconnect_removals", 0, "credentials_removed")):
             with self.subTest(path=path):
                 snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
                 target = snapshot
@@ -608,6 +674,10 @@ class ActualTuiAcceptanceTests(unittest.TestCase):
             runtime = root / "runtime"
             runtime.mkdir(mode=0o700)
             env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / "state"))
+            # This IPC/terminal fixture has no desktop surface or session bus.
+            # Do not let its daemon attach a tray to the user's real session.
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            env.pop("DBUS_STARTER_ADDRESS", None)
             daemon = subprocess.Popen([binary, "daemon"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))

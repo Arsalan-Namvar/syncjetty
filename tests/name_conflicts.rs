@@ -4,7 +4,7 @@ use std::{sync::{Arc,Mutex},collections::HashMap};
 use syncjetty::*;
 use tokio_util::sync::CancellationToken;
 #[derive(Default)]struct Vault(Mutex<HashMap<String,Credentials>>);
-impl CredentialStore for Vault {fn load(&self,id:&str)->anyhow::Result<Credentials>{Ok(self.0.lock().unwrap()[id].clone())}fn save(&self,id:&str,c:&Credentials)->anyhow::Result<()>{self.0.lock().unwrap().insert(id.into(),c.clone());Ok(())}}
+impl CredentialStore for Vault {fn load(&self,id:&str)->anyhow::Result<Credentials>{Ok(self.0.lock().unwrap()[id].clone())}fn save(&self,id:&str,c:&Credentials)->anyhow::Result<()>{self.0.lock().unwrap().insert(id.into(),c.clone());Ok(())}fn remove(&self,id:&str)->anyhow::Result<()>{self.0.lock().unwrap().remove(id);Ok(())}}
 struct Provider(Mutex<Vec<Entry>>);
 fn entry(id:&str,name:&str,mime:&str)->Entry{Entry { shortcut: None, id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],size:Some("7".into()),version:Some("1".into()),modified_time:None,content_revision:None,access:None }}
 #[async_trait]impl Drive for Provider{
@@ -61,6 +61,7 @@ let server=tokio::spawn(daemon.serve(engine.clone()));tui::run(ipc::Client::new(
 #[tokio::test(flavor="multi_thread",worker_threads=4)]async fn cancelled_resolution_retains_credential_publication_until_reconnect(){
 struct SlowVault{values:Mutex<HashMap<String,Credentials>>,delay:std::sync::atomic::AtomicBool,entered:std::sync::atomic::AtomicBool}
 impl CredentialStore for SlowVault{
+fn remove(&self,id:&str)->anyhow::Result<()>{self.values.lock().unwrap().remove(id);Ok(())}
 fn load(&self,id:&str)->anyhow::Result<Credentials>{Ok(self.values.lock().unwrap()[id].clone())}
 fn save(&self,id:&str,c:&Credentials)->anyhow::Result<()>{if self.delay.swap(false,std::sync::atomic::Ordering::SeqCst){self.entered.store(true,std::sync::atomic::Ordering::SeqCst);std::thread::sleep(std::time::Duration::from_millis(250));}self.values.lock().unwrap().insert(id.into(),c.clone());Ok(())}}
 let root=tempfile::tempdir().unwrap();let vault=Arc::new(SlowVault{values:Mutex::new(HashMap::new()),delay:std::sync::atomic::AtomicBool::new(false),entered:std::sync::atomic::AtomicBool::new(false)});let provider=Arc::new(Provider(Mutex::new(vec![entry("a","same","text/plain"),entry("b","same","text/plain")])));let engine=Engine::open(&root.path().join("state"),Dependencies{drive:provider,credentials:vault.clone()}).unwrap();engine.command(Command::Connect{reconnect:None}).await.unwrap();support::settled(&engine).await;engine.command(Command::Activate{account_id:"account".into(),mount_path:root.path().join("mount"),cache_bytes:DEFAULT_CACHE_BYTES,accept_deletion:true}).await.unwrap();for _ in 0..200{if matches!(engine.command(Command::Snapshot).await.unwrap().accounts[0].mount,MountState::Mounted){break}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}

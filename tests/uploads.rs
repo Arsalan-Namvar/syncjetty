@@ -17,6 +17,7 @@ const SAVED: &[u8] = b"durable local save\0\xfe\nexact bytes";
 #[derive(Default)]
 struct Vault;
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Stateless upload fixture does not support account removal") }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> {
         Ok(Credentials { access_token: id.into(), refresh_token: id.into() })
     }

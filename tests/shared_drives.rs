@@ -77,8 +77,16 @@ impl Drive for Workspace {
         let Some(drive) = drive else { return self.changes(c, cursor).await; };
         let offset: usize = cursor.strip_prefix(&format!("{drive}:")).expect("cursor crossed drive scopes").parse().unwrap();
         let events = self.events.lock().unwrap();
-        let all = events.get(drive).cloned().unwrap_or_default();
-        Ok(ChangesPage { changes: all[offset..].to_vec(), next_page: None, new_start: Some(format!("{drive}:{}", all.len())) })
+        let all = events.get(drive).map(Vec::as_slice).unwrap_or_default();
+        let state = self.cloud.0.lock().unwrap();
+        let changes = all[offset..].iter().map(|event| MetadataChange {
+            id: event.id.clone(),
+            removed: event.removed,
+            // Like Google's changes feed, live events expose current metadata,
+            // including uploads that superseded the original observation.
+            entry: if event.removed { event.entry.clone() } else { state.items.get(&event.id).map(|item| item.metadata.entry.clone()) },
+        }).collect();
+        Ok(ChangesPage { changes, next_page: None, new_start: Some(format!("{drive}:{}", all.len())) })
     }
     async fn inspect(&self, c: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> { self.cloud.inspect(c, id).await }
     async fn download(&self, c: &Credentials, entry: &Entry, path: &Path) -> Result<(), ProviderError> { self.cloud.download(c, entry, path).await }
@@ -446,5 +454,37 @@ async fn shared_drive_conflict_resolution_preserves_both_versions_until_explicit
     assert!(engine.command(Command::Snapshot).await.unwrap().accounts[0].conflicts.is_empty());
     assert_eq!(cloud.cloud.item("team-file").bytes, LOCAL);
     assert_eq!(read(path).await, LOCAL);
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_drive_refresh_after_resolution_preserves_current_contents() {
+    if std::env::var_os("SYNCJETTY_SKIP_FUSE").is_some() { eprintln!("SKIPPED real FUSE acceptance by explicit SYNCJETTY_SKIP_FUSE"); return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Workspace::new();
+    let engine = cloud.open(&temp.path().join("state.sqlite"));
+    let mount = temp.path().join("mount");
+    connect_metadata(&engine, &mount).await; mounted(&engine).await;
+    engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    browse(&engine, "root", false).await;
+    browse(&engine, SHARED_DRIVES_ROOT, false).await;
+    browse(&engine, "team", false).await;
+    browse(&engine, "team-folder", false).await;
+    let path = mount.join("Shared Drives/Engineering [team]/Projects/notes.bin");
+    assert_eq!(read(path.clone()).await, ORIGINAL);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    save(path.clone(), LOCAL).await;
+    cloud.edit("team-file", REMOTE);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
+    let conflict = browse(&engine, "team-folder", false).await;
+    assert!(conflict.accounts[0].conflicts.iter().any(|conflict| conflict.entry_id == "team-file"));
+    let reviewed = engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: "team-file".into() }).await.unwrap();
+    let review = reviewed.accounts[0].conflicts.iter().find(|conflict| conflict.entry_id == "team-file").unwrap().review.clone().unwrap();
+    engine.command(Command::ResolveConflict { account_id: "alice".into(), entry_id: "team-file".into(), review, choice: ConflictChoice::KeepLocal }).await.unwrap();
+    // This folder still has a cursor from before the conflicting edit. Replaying
+    // it after resolution must observe the current file, not obsolete bytes.
+    browse(&engine, "team", false).await;
+    assert_eq!(read(path).await, LOCAL);
+    assert_eq!(cloud.cloud.item("team-file").bytes, LOCAL);
     assert!(engine.shutdown().await);
 }

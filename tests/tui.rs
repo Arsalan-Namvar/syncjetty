@@ -6,6 +6,11 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct Keyring(Mutex<Option<Credentials>>);
 impl CredentialStore for Keyring {
+    fn remove(&self, _: &str) -> anyhow::Result<()> {
+        let path = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("fixture-credentials");
+        match std::fs::remove_file(path) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+        *self.0.lock().unwrap() = None; Ok(())
+    }
     fn load(&self, _: &str) -> anyhow::Result<Credentials> {
         if let Some(value) = self.0.lock().unwrap().clone() { return Ok(value); }
         let path = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_OPENER_ROOT").unwrap()).join("fixture-credentials");
@@ -522,6 +527,10 @@ finally:
 
 struct AccountKeyring;
 impl CredentialStore for AccountKeyring {
+    fn remove(&self, account: &str) -> anyhow::Result<()> {
+        match std::fs::remove_file(AccountsDrive::root().join(format!("credentials-{account}"))) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+        std::fs::File::open(AccountsDrive::root())?.sync_all()?; Ok(())
+    }
     fn load(&self, account: &str) -> anyhow::Result<Credentials> {
         let token = std::fs::read_to_string(AccountsDrive::root().join(format!("credentials-{account}")))?;
         Ok(Credentials { access_token: token.clone(), refresh_token: token })

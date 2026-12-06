@@ -674,6 +674,10 @@ class ActualTuiAcceptanceTests(unittest.TestCase):
             runtime = root / "runtime"
             runtime.mkdir(mode=0o700)
             env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_STATE_HOME=str(root / "state"))
+            # This IPC/terminal fixture has no desktop surface or session bus.
+            # Do not let its daemon attach a tray to the user's real session.
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            env.pop("DBUS_STARTER_ADDRESS", None)
             daemon = subprocess.Popen([binary, "daemon"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))

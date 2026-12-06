@@ -32,6 +32,7 @@ struct AccountCloud {
     items: HashMap<String, Item>,
     effects: Effects,
     failure: Option<ProviderError>,
+    download_failure: Option<ProviderError>,
 }
 
 pub struct CheckGate {
@@ -79,6 +80,7 @@ impl Cloud {
     }
     pub fn effects(&self, account: &str) -> Effects { self.accounts.lock().unwrap()[account].effects.clone() }
     pub fn fail(&self, account: &str, error: Option<ProviderError>) { self.accounts.lock().unwrap().get_mut(account).unwrap().failure = error; }
+    pub fn fail_download(&self, account: &str, error: Option<ProviderError>) { self.accounts.lock().unwrap().get_mut(account).unwrap().download_failure = error; }
     pub fn bytes(&self, account: &str, id: &str) -> Vec<u8> { self.accounts.lock().unwrap()[account].items[id].bytes.clone() }
     pub fn replace(&self, account: &str, id: &str, bytes: &[u8]) {
         let mut accounts = self.accounts.lock().unwrap();
@@ -141,6 +143,7 @@ impl Drive for Cloud {
     }
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
         self.effect(credentials, |e| e.downloads += 1)?;
+        if let Some(error) = &self.accounts.lock().unwrap()[&credentials.access_token].download_failure { return Err(error.clone()); }
         let bytes = self.bytes(&credentials.access_token, &entry.id);
         tokio::fs::write(destination, bytes).await.map_err(|_| ProviderError::Unavailable)
     }

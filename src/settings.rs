@@ -863,10 +863,52 @@ fn offline_status(account: &Account, entry: &Entry, exception_page: usize) -> St
 
 /// Runs on the GTK/main thread, inside an active Tokio runtime. Closing this
 /// window drops only this IPC adapter; it sends no cancel, quit or unmount.
-pub fn run(client: Client) -> Result<()> {
+pub fn run(client: Client) -> Result<()> { run_for_account(client, None) }
+
+/// Presents the actual settings instance and selects the requested account by
+/// stable identity. Selection is navigation only, never automatic reconnection.
+pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()> {
     gtk::init().context("Open graphical settings: GTK requires a working Wayland or X11 display")?;
-    let main_loop = glib::MainLoop::new(None, false);
+    // Unique application activation launches the real settings window once and
+    // presents it again from tray actions instead of accumulating duplicates.
+    // Isolated runtime/state instances must never present another instance's
+    // accounts (including acceptance fixtures sharing the user's session bus).
+    use std::hash::{Hash, Hasher};
+    let mut instance = std::collections::hash_map::DefaultHasher::new();
+    std::env::var_os("XDG_RUNTIME_DIR").hash(&mut instance);
+    std::env::var_os("XDG_STATE_HOME").hash(&mut instance);
+    let application = gtk::Application::builder().application_id(format!("org.syncjetty.Settings.instance{:x}", instance.finish())).build();
+    let requested_account = Rc::new(RefCell::new(account_id.clone()));
+    let timestamp = std::env::var("SYNCJETTY_ACTIVATION_TIMESTAMP").ok().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0);
+    let requested_timestamp = Rc::new(Cell::new(timestamp));
+    let show_settings = gtk::gio::SimpleAction::new("show-settings", Some(<(String, u32)>::static_variant_type().as_ref()));
+    let requested = requested_account.clone(); let requested_time = requested_timestamp.clone();
+    show_settings.connect_activate(move |_, value| {
+        if let Some((account, timestamp)) = value.and_then(|v| v.get::<(String, u32)>()) {
+            if !account.is_empty() { *requested.borrow_mut() = Some(account); }
+            requested_time.set(timestamp);
+        }
+    });
+    application.add_action(&show_settings);
+    application.register(gtk::gio::Cancellable::NONE).context("Register graphical settings activation")?;
+    if application.is_remote() {
+        application.activate_action("show-settings", Some(&(account_id.unwrap_or_default(), timestamp).to_variant()));
+        // run() activates the primary with GTK's startup platform data and then
+        // flushes/unregisters this remote invocation before it exits.
+        let status = application.run_with_args(&["syncjetty-settings"]);
+        if status != glib::ExitCode::SUCCESS { anyhow::bail!("Graphical settings activation exited with {status:?}"); }
+        return Ok(());
+    }
+    // GtkApplication owns the window lifetime, activation and D-Bus shutdown.
     let window = gtk::Window::builder().title("Syncjetty Settings").default_width(900).default_height(780).build();
+    window.set_application(Some(&application));
+    let activate_window = window.downgrade();
+    application.connect_activate(move |_| {
+        if let Some(window) = activate_window.upgrade() {
+            let timestamp = requested_timestamp.replace(0);
+            if timestamp == 0 { window.present(); } else { window.present_with_time(timestamp); }
+        }
+    });
     let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
     root.set_margin_top(16); root.set_margin_bottom(16); root.set_margin_start(16); root.set_margin_end(16);
     let header = label("Syncjetty — streamed Google Drive settings");
@@ -956,8 +998,8 @@ pub fn run(client: Client) -> Result<()> {
     detail.append(&actions); content.append(&detail); scroll.set_child(Some(&content)); root.append(&scroll);
     window.set_child(Some(&root));
     let close = gtk::Button::with_label("Close settings");
-    let close_loop = main_loop.clone();
-    close.connect_clicked(move |_| close_loop.quit());
+    let close_window = window.downgrade();
+    close.connect_clicked(move |_| { if let Some(window) = close_window.upgrade() { window.close(); } });
     root.append(&close);
     status.update_property(&[gtk::accessible::Property::Description("Account status")]);
     notice.update_property(&[gtk::accessible::Property::Description("Notice")]);
@@ -1010,6 +1052,16 @@ pub fn run(client: Client) -> Result<()> {
     });
     ui.wire(); ui.refresh(false);
     let updater = glib::timeout_add_local(Duration::from_millis(50), move || {
+        let requested = requested_account.borrow().clone();
+        if let Some(id) = requested {
+            let index = ui.identities.borrow().iter().position(|identity| identity.0 == id);
+            if let Some(index) = index {
+                *ui.selected.borrow_mut() = Some(id);
+                ui.accounts.select_row(ui.accounts.row_at_index(index as i32).as_ref());
+                ui.refresh(true);
+                requested_account.borrow_mut().take();
+            }
+        }
         while let Ok(update) = receiver.try_recv() {
             match update {
                 Update::State(snapshot, summaries, action) => {
@@ -1032,8 +1084,8 @@ pub fn run(client: Client) -> Result<()> {
         }
         glib::ControlFlow::Continue
     });
-    let closing = main_loop.clone();
-    window.connect_close_request(move |_| { closing.quit(); glib::Propagation::Proceed });
-    window.present(); main_loop.run(); updater.remove(); worker.abort(); window.destroy();
+    let status = application.run_with_args(&["syncjetty-settings"]);
+    updater.remove(); worker.abort(); window.destroy();
+    if status != glib::ExitCode::SUCCESS { anyhow::bail!("Graphical settings exited with {status:?}"); }
     Ok(())
 }

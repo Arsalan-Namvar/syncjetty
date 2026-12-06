@@ -3,6 +3,7 @@ mod filesystem;
 pub mod google;
 pub mod ipc;
 pub mod settings;
+pub mod tray;
 pub mod tui;
 
 use async_trait::async_trait;

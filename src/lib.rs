@@ -2,6 +2,7 @@ mod engine;
 mod filesystem;
 pub mod google;
 pub mod ipc;
+pub mod notifications;
 pub mod settings;
 pub mod tui;
 
@@ -179,19 +180,23 @@ impl Listing {
     }
 
     pub fn hold_reason(&self, entry: &Entry) -> Option<String> {
+        self.name_problem_reason(entry).map(str::to_owned).or_else(|| {
+            (!self.namespace_available()
+                || (self.state != Discovery::Complete && self.verified_names.get(&entry.id) != Some(&entry.name)))
+                .then(|| "Name held until complete directory discovery rules out duplicates; retry discovery".into())
+        })
+    }
+
+    fn name_problem_reason(&self, entry: &Entry) -> Option<&'static str> {
         let represented = entry.mount_name();
         if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.contains(['/', '\0']) {
-            Some("Name held: Linux-incompatible name; explicit remote rename required".into())
+            Some("Name held: Linux-incompatible name; explicit remote rename required")
         } else if self.duplicate_names.contains(&entry.name) {
-            Some("Name held: duplicate sibling name; explicit remote rename required".into())
-        } else if !self.namespace_available()
-            || (self.state != Discovery::Complete && self.verified_names.get(&entry.id) != Some(&entry.name))
-        {
-            Some("Name held until complete directory discovery rules out duplicates; retry discovery".into())
+            Some("Name held: duplicate sibling name; explicit remote rename required")
         } else if represented.len() > 255 {
-            Some("Name held: browser-link basename exceeds Linux limit; explicit remote rename required".into())
+            Some("Name held: browser-link basename exceeds Linux limit; explicit remote rename required")
         } else if self.represented_collisions.contains(represented.as_ref()) {
-            Some("Name held: represented sibling names collide; explicit remote rename required".into())
+            Some("Name held: represented sibling names collide; explicit remote rename required")
         } else { None }
     }
 
@@ -486,6 +491,12 @@ impl Account {
             Some("Reserved streamed section name; remote rename needed".into())
         } else { listing.hold_reason(entry) }
     }
+
+    pub(crate) fn entry_name_problem(&self, listing: &Listing, entry: &Entry) -> Option<&'static str> {
+        if listing.folder_id == self.identity.root_id && matches!(entry.mount_name().as_ref(), "Shared with you" | ".syncjetty-targets") {
+            Some("Reserved streamed section name; remote rename needed")
+        } else { listing.name_problem_reason(entry) }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -493,6 +504,8 @@ pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub authorizing: bool,
     pub notice: Option<String>,
+    #[serde(default)]
+    pub notifications: notifications::DeliveryState,
 }
 
 /// A metadata-only projection of the durable engine state; never contacts Drive.

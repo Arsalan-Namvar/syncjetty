@@ -110,7 +110,15 @@ impl Engine {
     }
     pub(super) async fn unmount_account(&self, id: &str) -> bool {
         let _lifecycle = self.0.lifecycle.lock().await;
-        self.unmount_locked(id).await
+        if !self.unmount_locked(id).await { return false; }
+        // Only an explicit successful unmount retires an unavailable-drive
+        // problem. Shutdown also unmounts, but must preserve it for restart.
+        let mut state = self.0.state.lock().await;
+        if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == id) {
+            account.mount = MountState::Unmounted;
+        }
+        state.snapshot.notifications.problems.retain(|p| p.account_id != id || p.kind != "mount");
+        state.persist().is_ok()
     }
     async fn unmount_locked(&self, id: &str) -> bool {
         let path = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).map(|a| a.mount_path.clone());

@@ -362,7 +362,7 @@ fn graphical_settings_on_real_desktop() {
                 let engine = Engine::open_with_disk_space(daemon.state_path(), Dependencies {
                     drive: Arc::new(DesktopDrive(root.clone(), std::sync::Mutex::new(()))), credentials: Arc::new(Vault(root.clone())),
                 }, Arc::new(DesktopDisk(root))).unwrap();
-                daemon.serve(engine).await.unwrap();
+                daemon.serve_with_settings_program(engine, PathBuf::from(env!("CARGO_BIN_EXE_syncjetty"))).await.unwrap();
             }),
             "window" => { install_window_capture(); settings::run(ipc::Client::new().unwrap()).unwrap(); }
             "tui" => runtime.block_on(tui::run(ipc::Client::new().unwrap())).unwrap(),

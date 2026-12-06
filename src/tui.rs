@@ -826,6 +826,7 @@ fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     wrap(&mut lines, "ACCOUNTS OVERVIEW | 1-4 select | Tab/Shift-Tab account | A/Enter close | PgUp/PgDn/Home/End scroll | q close TUI | Q Quit app", width);
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Daemon notice: {notice}"), width); }
+    wrap(&mut lines, &format!("Desktop notifications: {} ({} pending problems; dismissal never resolves work)", view.snapshot.notifications.status, view.snapshot.notifications.problems.len()), width);
     wrap(&mut lines, "Controls target selected account: b Pause/Resume | s Sync now (metadata even paused) | o Work offline/online | r browser reconnect | M mount | U safe unmount | B cache budget | E clean cache | c add account", width);
     if let Some(account) = view.account() {
         wrap(&mut lines, &format!("Selected account {}/{}: {} | stable ID: {}", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.id), width);

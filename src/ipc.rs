@@ -221,7 +221,13 @@ impl Daemon {
     pub fn state_path(&self) -> &Path { &self.state_path }
 
     pub async fn serve(self, engine: Engine) -> Result<()> {
+        self.serve_with_settings_program(engine, std::env::current_exe()?).await
+    }
+
+    /// Embedded engines select their real CLI adapter explicitly; no state is injected.
+    pub async fn serve_with_settings_program(self, engine: Engine, settings_program: PathBuf) -> Result<()> {
         engine.resume_mounts().await?;
+        let notifications = std::sync::Arc::new(tokio::sync::Mutex::new(Some(crate::notifications::Service::start(engine.clone(), settings_program))));
         let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
         let mut clients = tokio::task::JoinSet::new();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -242,13 +248,21 @@ impl Daemon {
                     if stream.peer_cred()?.uid() != uid()? { continue; }
                     let Ok(permit) = capacity.clone().try_acquire_owned() else { continue; };
                     let engine = engine.clone();
+                    let notifications = notifications.clone();
                     clients.spawn(async move {
                         let _permit = permit;
                         let result: Result<Snapshot> = async {
                             let command: Command = serde_json::from_slice(&read_frame(&mut stream).await?)?;
                             // Never cancel an admitted lifecycle request at the
                             // control timeout; its response says whether it stopped.
-                            if matches!(command, Command::Quit) { engine.command(command).await }
+                            if matches!(command, Command::Quit) {
+                                let snapshot = engine.command(command).await?;
+                                // Success includes native delivery shutdown, not merely
+                                // engine quiescence. A refused Quit leaves delivery running.
+                                let mut service = notifications.lock().await;
+                                if let Some(service) = service.take() { service.stop().await; }
+                                Ok(snapshot)
+                            }
                             else { timeout(IO_TIMEOUT, engine.command(command)).await.context("Daemon command timed out")? }
                         }.await;
                         let response = match result {
@@ -257,12 +271,19 @@ impl Daemon {
                         };
                         // A failed write may have sent a partial chunk; close rather
                         // than append another response to the incomplete message.
-                        let _ = write_response(&mut stream, &response).await;
+                        if let Err(error) = write_response(&mut stream, &response).await {
+                            eprintln!("syncjetty: Cannot finish daemon control response: {error:#}");
+                        }
                     });
                 }
             }
         }
-        // Deliver Quit's response before releasing socket and state ownership.
+        // Join native delivery before acknowledging Quit or releasing ownership.
+        // Keep the lock across stop so concurrent successful Quit clients wait too.
+        {
+            let mut service = notifications.lock().await;
+            if let Some(service) = service.take() { service.stop().await; }
+        }
         while clients.join_next().await.is_some() {}
         Ok(())
     }

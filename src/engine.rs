@@ -124,6 +124,7 @@ struct State {
 }
 impl State {
     fn persist(&mut self) -> Result<()> {
+        crate::notifications::reconcile(&mut self.snapshot);
         let json = serde_json::to_string(&self.snapshot)?;
         if let Err(error) = self.database.execute("INSERT INTO state(id, snapshot) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot", params![json]) {
             // Never expose approval or completed discovery that was not committed.
@@ -156,6 +157,28 @@ impl Engine {
     }
 
     pub(crate) async fn stopped(&self) { self.0.stopped.cancelled().await; }
+
+    pub(crate) async fn notification_delivery(&self, key: Option<&str>, outcome: crate::notifications::Outcome, status: &str) -> Result<()> {
+        let mut state = self.0.state.lock().await;
+        if let Some(key) = key {
+            let problem = state.snapshot.notifications.problems.iter_mut().find(|problem| problem.key == key)
+                .context("Background problem already recovered; no notification admitted")?;
+            problem.outcome = outcome;
+        }
+        state.snapshot.notifications.status = status.into();
+        state.persist()
+    }
+
+    pub(crate) async fn notification_accepted(&self, key: &str, native_id: u32, owner: Option<String>, status: &str) -> Result<()> {
+        let mut state = self.0.state.lock().await;
+        if let Some(problem) = state.snapshot.notifications.problems.iter_mut().find(|p| p.key == key) {
+            problem.outcome = crate::notifications::Outcome::Accepted;
+            problem.native_id = Some(native_id);
+            problem.server_owner = owner;
+        }
+        state.snapshot.notifications.status = status.into();
+        state.persist()
+    }
 
     fn account_locks(&self, account: &str) -> Arc<AccountLocks> {
         self.0.account_locks.lock().unwrap().entry(account.to_owned()).or_default().clone()

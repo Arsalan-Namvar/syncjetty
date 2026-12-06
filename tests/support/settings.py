@@ -4,10 +4,7 @@ Only Google and credential storage are controlled in the Rust child. All widget
 operations use the desktop accessibility interfaces; no GTK objects are injected.
 Missing accessibility/display/FUSE prerequisites fail an explicitly opted-in run.
 """
-import configparser
-from contextlib import contextmanager
-import shlex
-from xml.sax.saxutils import quoteattr
+import contextlib
 import errno
 import fcntl
 import json
@@ -29,6 +26,7 @@ import re
 import gi
 
 gi.require_version("Atspi", "2.0")
+gi.require_version("Gio", "2.0")
 from gi.repository import Atspi, Gio, GLib
 
 
@@ -52,6 +50,91 @@ def until(description, predicate, timeout=TIMEOUT):
             last = error
         time.sleep(0.04)
     raise AssertionError(f"Timed out: {description}; last transient error: {last}")
+
+
+class PrivateBus:
+    """An owned bus without the desktop's activatable portal/a11y services."""
+    def __init__(self, directory):
+        self.directory = pathlib.Path(directory).resolve()
+        self.process = None
+        self.connection = None
+        self.log = None
+        self.keep_running = False
+
+    def __enter__(self):
+        self.directory.mkdir(mode=0o700)
+        config = self.directory / "bus.conf"
+        address = "unix:path=" + GLib.uri_escape_string(str(self.directory / "bus"), "/", False)
+        config.write_text(f"""<busconfig>
+<type>session</type><listen>{GLib.markup_escape_text(address)}</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow user="{os.getuid()}"/></policy>
+<policy user="{os.getuid()}"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy>
+</busconfig>""")
+        self.log = (self.directory / "bus.log").open("wb")
+        try:
+            self.process = subprocess.Popen(["dbus-daemon", "--nofork", "--print-address=1", "--config-file=" + str(config)],
+                                            stdout=subprocess.PIPE, stderr=self.log, text=True, start_new_session=True)
+            assert select.select([self.process.stdout], [], [], TIMEOUT)[0], "Owned D-Bus did not publish its address"
+            self.address = self.process.stdout.readline().strip()
+            self.process.stdout.close()
+            assert self.address and self.process.poll() is None, "Owned D-Bus failed; inspect " + str(self.directory / "bus.log")
+            self.connection = Gio.DBusConnection.new_for_address_sync(self.address,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+            self.connection.set_exit_on_close(False)
+            return self
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+
+    def __exit__(self, *_):
+        try:
+            if self.connection and not self.connection.is_closed():
+                self.connection.close_sync(None)
+        finally:
+            if self.process and self.process.poll() is None and not self.keep_running:
+                self.process.terminate()
+                try: self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired: self.process.kill(); self.process.wait(timeout=3)
+            if self.log:
+                self.log.close()
+
+
+@contextlib.contextmanager
+def desktop_accessibility(directory):
+    """Share one real, private AT-SPI registry between the observer and GTK."""
+    registry = shutil.which("at-spi2-registryd") or next((str(path) for path in (
+        pathlib.Path("/usr/lib/at-spi2-registryd"), pathlib.Path("/usr/libexec/at-spi2-registryd"),
+        pathlib.Path("/usr/lib/at-spi2-core/at-spi2-registryd")) if os.access(path, os.X_OK)), None)
+    assert registry, "Desktop acceptance requires at-spi2-registryd"
+    with PrivateBus(directory) as bus, (bus.directory / "registry.log").open("wb") as log:
+        variables = dict(AT_SPI_BUS_ADDRESS=bus.address, GTK_A11Y="atspi", NO_AT_BRIDGE="0")
+        previous = {name: os.environ.get(name) for name in variables}
+        process = subprocess.Popen([registry], env=dict(os.environ, **variables,
+            DBUS_SESSION_BUS_ADDRESS=bus.address, XDG_RUNTIME_DIR=str(bus.directory)),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        initialized = False
+        try:
+            os.environ.update(variables)
+            def ready():
+                assert process.poll() is None, "Owned AT-SPI registry exited; inspect " + str(bus.directory / "registry.log")
+                return bus.connection.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                    GLib.Variant("(s)", ("org.a11y.atspi.Registry",)), None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()[0]
+            until("owned AT-SPI registry", ready)
+            assert Atspi.init() == 0, "Observer must initialize AT-SPI on the owned bus"
+            initialized = True
+            Atspi.set_timeout(1000, 3000)
+            until("owned AT-SPI desktop", lambda: Atspi.get_desktop(0))
+            yield bus
+        finally:
+            if initialized:
+                Atspi.exit()
+            if process.poll() is None:
+                process.terminate()
+                try: process.wait(timeout=3)
+                except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=3)
+            for name, value in previous.items():
+                if value is None: os.environ.pop(name, None)
+                else: os.environ[name] = value
 
 
 def request(root, command="Snapshot"):
@@ -109,13 +192,15 @@ class Window:
         self.root = until("Syncjetty Settings accessible window", self.locate)
 
     def locate(self):
-        assert self.process.poll() is None, "GTK process exited before exposing its window"
+        status = self.process.poll()
+        assert status is None, f"GTK process exited before exposing its window (status {status})"
         desktop = Atspi.get_desktop(0)
         for app in (desktop.get_child_at_index(i) for i in range(desktop.get_child_count())):
             if app.get_process_id() == self.process.pid:
                 app.set_cache_mask(Atspi.Cache.NONE)
                 for node in walk(app):
-                    if node.get_name() == "Syncjetty Settings":
+                    if (node.get_name() == "Syncjetty Settings" and node.get_role() != Atspi.Role.APPLICATION
+                            and node.get_state_set().contains(Atspi.StateType.SHOWING)):
                         return node
         return None
 
@@ -1405,52 +1490,6 @@ def conflict_exercise(backend):
         if os.path.ismount(root / "bob-drive"): subprocess.run(["fusermount3", "-u", str(root / "bob-drive")], check=True, timeout=3)
 
 
-@contextmanager
-def accessibility():
-    # Keep both the registry and its bus owned by this acceptance process. Do
-    # not activate or change the user's possibly stale org.a11y.Bus service.
-    root = BASE / "a11y"; root.mkdir(mode=0o700)
-    runtime = root / "runtime"; runtime.mkdir(mode=0o700)
-    config = root / "config"; config.mkdir()
-    address = "unix:path=" + str(runtime / "bus")
-    bus_config = config / "bus.conf"
-    bus_config.write_text(
-        '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" '
-        '"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
-        '<busconfig><type>accessibility</type><auth>EXTERNAL</auth>'
-        f'<listen>{address}</listen><policy context="default">'
-        f'<allow user={quoteattr(str(os.getuid()))}/></policy>'
-        f'<policy user={quoteattr(str(os.getuid()))}>'
-        '<allow own="*"/><allow send_destination="*"/>'
-        '<allow receive_sender="*"/></policy></busconfig>\n')
-    service = configparser.ConfigParser(interpolation=None)
-    assert service.read("/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service"), "AT-SPI registry service is required"
-    registry = shlex.split(service["D-BUS Service"]["Exec"])[0]
-    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(config),
-               AT_SPI_BUS_ADDRESS=address, DBUS_SESSION_BUS_ADDRESS=address)
-    processes = []; connection = None
-    previous = os.environ.get("AT_SPI_BUS_ADDRESS")
-    with (root / "desktop.log").open("w") as log:
-        try:
-            processes.append(subprocess.Popen(["dbus-daemon", "--nofork", "--config-file=" + str(bus_config)], env=env, stdout=log, stderr=log))
-            until("owned accessibility bus", lambda: (runtime / "bus").is_socket())
-            connection = Gio.DBusConnection.new_for_address_sync(address,
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-            processes.append(subprocess.Popen([registry], env=env, stdout=log, stderr=log))
-            until("owned AT-SPI registry", lambda: connection.call_sync(
-                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
-                GLib.Variant("(s)", ("org.a11y.atspi.Registry",)), None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0])
-            os.environ["AT_SPI_BUS_ADDRESS"] = address
-            yield
-        finally:
-            if previous is None: os.environ.pop("AT_SPI_BUS_ADDRESS", None)
-            else: os.environ["AT_SPI_BUS_ADDRESS"] = previous
-            if connection is not None: connection.close_sync(None)
-            for process in reversed(processes):
-                if process.poll() is None:
-                    process.terminate()
-                    try: process.wait(timeout=4)
-                    except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=3)
 
 
 def disconnect_exercise(backend):
@@ -1828,19 +1867,19 @@ def disconnect_exercise(backend):
     print(f"PASS {backend}: actual GTK/TUI disconnect review, clean/dirty/conflict/offline, busy files, export failures/low space/stale work, blocked keyring, crash/restart and account isolation")
 
 
-assert os.environ.get("SYNCJETTY_TEST_DESKTOP") == "1", "Desktop acceptance requires explicit opt-in"
-assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "Desktop acceptance requires a user D-Bus session"
-assert pathlib.Path("/dev/fuse").exists(), "Desktop acceptance requires /dev/fuse and mount permission"
-backends = []
-if os.environ.get("WAYLAND_DISPLAY"): backends.append("wayland")
-if os.environ.get("DISPLAY"): backends.append("x11")
-assert backends, "Desktop acceptance requires WAYLAND_DISPLAY and/or DISPLAY; no display was skipped"
-requested = os.environ.get("SYNCJETTY_TEST_BACKEND")
-if requested:
-    assert requested in backends, f"Required {requested} desktop infrastructure unavailable"
-    backends = [requested]
-with accessibility():
-    Atspi.init(); Atspi.set_timeout(1000, 3000)
-    for backend in backends:
-        if os.environ.get("SYNCJETTY_TEST_DISCONNECT") == "1": disconnect_exercise(backend)
-        else: exercise(backend); conflict_exercise(backend)
+if __name__ == "__main__":
+    assert os.environ.get("SYNCJETTY_TEST_DESKTOP") == "1", "Desktop acceptance requires explicit opt-in"
+    assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "Desktop acceptance requires a user D-Bus session"
+    assert pathlib.Path("/dev/fuse").exists(), "Desktop acceptance requires /dev/fuse and mount permission"
+    backends = []
+    if os.environ.get("WAYLAND_DISPLAY"): backends.append("wayland")
+    if os.environ.get("DISPLAY"): backends.append("x11")
+    assert backends, "Desktop acceptance requires WAYLAND_DISPLAY and/or DISPLAY; no display was skipped"
+    requested = os.environ.get("SYNCJETTY_TEST_BACKEND")
+    if requested:
+        assert requested in backends, f"Required {requested} desktop infrastructure unavailable"
+        backends = [requested]
+    with desktop_accessibility(BASE / "accessibility"):
+        for backend in backends:
+            if os.environ.get("SYNCJETTY_TEST_DISCONNECT") == "1": disconnect_exercise(backend)
+            else: exercise(backend); conflict_exercise(backend)

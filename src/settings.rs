@@ -863,11 +863,8 @@ fn offline_status(account: &Account, entry: &Entry, exception_page: usize) -> St
 
 /// Runs on the GTK/main thread, inside an active Tokio runtime. Closing this
 /// window drops only this IPC adapter; it sends no cancel, quit or unmount.
-pub fn run(client: Client) -> Result<()> { run_for_account(client, None) }
-
-/// Presents the actual settings instance and selects the requested account by
-/// stable identity. Selection is navigation only, never automatic reconnection.
-pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()> {
+/// Select an account and problem without applying any engine action.
+pub fn run_targeted(client: Client, requested_route: Option<(String, String)>) -> Result<()> {
     gtk::init().context("Open graphical settings: GTK requires a working Wayland or X11 display")?;
     // Unique application activation launches the real settings window once and
     // presents it again from tray actions instead of accumulating duplicates.
@@ -878,21 +875,22 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
     std::env::var_os("XDG_RUNTIME_DIR").hash(&mut instance);
     std::env::var_os("XDG_STATE_HOME").hash(&mut instance);
     let application = gtk::Application::builder().application_id(format!("org.syncjetty.Settings.instance{:x}", instance.finish())).build();
-    let requested_account = Rc::new(RefCell::new(account_id.clone()));
+    let pending_target = Rc::new(RefCell::new(requested_route.clone()));
     let timestamp = std::env::var("SYNCJETTY_ACTIVATION_TIMESTAMP").ok().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0);
     let requested_timestamp = Rc::new(Cell::new(timestamp));
-    let show_settings = gtk::gio::SimpleAction::new("show-settings", Some(<(String, u32)>::static_variant_type().as_ref()));
-    let requested = requested_account.clone(); let requested_time = requested_timestamp.clone();
+    let show_settings = gtk::gio::SimpleAction::new("show-settings", Some(<(String, String, u32)>::static_variant_type().as_ref()));
+    let requested = pending_target.clone(); let requested_time = requested_timestamp.clone();
     show_settings.connect_activate(move |_, value| {
-        if let Some((account, timestamp)) = value.and_then(|v| v.get::<(String, u32)>()) {
-            if !account.is_empty() { *requested.borrow_mut() = Some(account); }
+        if let Some((account, kind, timestamp)) = value.and_then(|v| v.get::<(String, String, u32)>()) {
+            if !account.is_empty() { *requested.borrow_mut() = Some((account, kind)); }
             requested_time.set(timestamp);
         }
     });
     application.add_action(&show_settings);
     application.register(gtk::gio::Cancellable::NONE).context("Register graphical settings activation")?;
     if application.is_remote() {
-        application.activate_action("show-settings", Some(&(account_id.unwrap_or_default(), timestamp).to_variant()));
+        let (account, kind) = requested_route.unwrap_or_default();
+        application.activate_action("show-settings", Some(&(account, kind, timestamp).to_variant()));
         // run() activates the primary with GTK's startup platform data and then
         // flushes/unregisters this remote invocation before it exits.
         let status = application.run_with_args(&["syncjetty-settings"]);
@@ -918,6 +916,7 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
     let notice = label("Connecting to the background engine…"); root.append(&notice);
     let error = label(""); error.add_css_class("error"); root.append(&error);
     let control_result = label(""); control_result.update_property(&[gtk::accessible::Property::Description("Control result")]); root.append(&control_result);
+    let delivery = described("", "Desktop notification delivery"); root.append(&delivery);
     let scroll = gtk::ScrolledWindow::builder().vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let accounts = gtk::ListBox::new(); accounts.set_selection_mode(gtk::SelectionMode::Single);
@@ -983,13 +982,13 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
     let sync_status = label(""); sync_status.update_property(&[gtk::accessible::Property::Description("Sync availability")]); actions.append(&sync_status);
     let inventory = OfflinePanel::new(&actions);
     let durable = DurablePanel::new(&actions);
-    let target = inventory.status.downgrade();
+    let offline_status = inventory.status.downgrade();
     let viewport = scroll.downgrade();
     let contents = content.downgrade();
     let navigation_result = control_result.downgrade();
     show_offline.connect_clicked(move |_| {
-        if let (Some(target), Some(viewport), Some(contents)) = (target.upgrade(), viewport.upgrade(), contents.upgrade()) {
-            if let Some(bounds) = target.compute_bounds(&contents) {
+        if let (Some(offline_status), Some(viewport), Some(contents)) = (offline_status.upgrade(), viewport.upgrade(), contents.upgrade()) {
+            if let Some(bounds) = offline_status.compute_bounds(&contents) {
                 viewport.vadjustment().set_value(f64::from(bounds.y()));
                 if let Some(result) = navigation_result.upgrade() { result.set_text("Offline availability shown. Selected item status and exceptions are below."); }
             }
@@ -1039,33 +1038,39 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
         }
     });
     let ui = Rc::new(Window {
-        snapshot: RefCell::new(Snapshot::default()), summaries: RefCell::new(Vec::new()), selected: RefCell::new(None), identities: RefCell::new(Vec::new()), updating: Cell::new(false), busy: Cell::new(false), ready: Cell::new(false), cache_budget: Cell::new(None), cache_dirty: Cell::new(false), cache_submitted: Cell::new(None), cache_edit_status, sync_status, inventory, sender,
         durable,
         control_result, pending_result: RefCell::new(None), control_serial: Cell::new(0),
         accounts, detail, heading, status, notice, error,
         connect: toolbar[0].clone(), cancel: toolbar[1].clone(), retry: toolbar[2].clone(), review, mount, cache, accept, activate, actions,
         conflicts, names, blocked, conflict_state: RefCell::new(Vec::new()), name_state: RefCell::new(Vec::new()), confirmation, confirmation_text,
         confirm: confirmation_buttons[0].clone(), dismiss: confirmation_buttons[1].clone(), decision: RefCell::new(None),
+        snapshot: RefCell::new(Snapshot::default()), summaries: RefCell::new(Vec::new()), selected: RefCell::new(requested_route.as_ref().map(|(account, _)| account.clone())), identities: RefCell::new(Vec::new()), updating: Cell::new(false), busy: Cell::new(false), ready: Cell::new(false), cache_budget: Cell::new(None), cache_dirty: Cell::new(false), cache_submitted: Cell::new(None), cache_edit_status, sync_status, inventory, sender,
         name_edits: RefCell::new(std::collections::HashMap::new()),
         disconnect_review, disconnect_text, disconnect_path, disconnect_export, disconnect_accept, disconnect,
         reconnect: controls[0].clone(), open: controls[1].clone(), mount_drive: controls[2].clone(), unmount: controls[3].clone(), sync: controls[4].clone(), clean: controls[5].clone(), pause, offline, save_cache,
     });
     ui.wire(); ui.refresh(false);
+    let surface = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE).ok();
+    let mut surface_owner = None;
+    let mut surface_registration = None;
+    if let Some(connection) = &surface {
+        let info = gtk::gio::DBusNodeInfo::for_xml("<node><interface name='io.github.syncjetty.Settings'><method name='ShowProblem'><arg type='s' direction='in'/><arg type='s' direction='in'/></method></interface></node>")?;
+        let pending = pending_target.clone();
+        let native_window = window.clone();
+        surface_registration = Some(connection.register_object("/io/github/syncjetty/Settings", &info.interfaces()[0])
+            .method_call(move |_, _, _, _, _, parameters, invocation| {
+                if let Some((account, kind)) = parameters.get::<(String, String)>() {
+                    *pending.borrow_mut() = Some((account, kind)); native_window.present(); invocation.return_value(None);
+                } else { invocation.return_dbus_error("io.github.syncjetty.InvalidTarget", "Expected account and problem category"); }
+            }).build()?);
+        surface_owner = Some(gtk::gio::bus_own_name_on_connection(connection, &crate::notifications::surface_name(), gtk::gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {}));
+    }
     let updater = glib::timeout_add_local(Duration::from_millis(50), move || {
-        let requested = requested_account.borrow().clone();
-        if let Some(id) = requested {
-            let index = ui.identities.borrow().iter().position(|identity| identity.0 == id);
-            if let Some(index) = index {
-                *ui.selected.borrow_mut() = Some(id);
-                ui.accounts.select_row(ui.accounts.row_at_index(index as i32).as_ref());
-                ui.refresh(true);
-                requested_account.borrow_mut().take();
-            }
-        }
         while let Ok(update) = receiver.try_recv() {
             match update {
                 Update::State(snapshot, summaries, action) => {
                     *ui.snapshot.borrow_mut() = snapshot; *ui.summaries.borrow_mut() = summaries; ui.ready.set(true);
+                    delivery.set_text(&format!("{} Pending actionable problems: {}. Notification dismissal never resolves pending work.", ui.snapshot.borrow().notifications.status, ui.snapshot.borrow().notifications.problems.len()));
                     if let Some(serial) = action.filter(|serial| *serial == ui.control_serial.get()) {
                         ui.busy.set(false); ui.error.set_text("");
                         ui.control_result.set_text(&format!("Control {serial}: {}", ui.pending_result.borrow_mut().take().unwrap_or_else(|| "Control applied; remote completion and offline availability are reported separately.".into())));
@@ -1082,10 +1087,31 @@ pub fn run_for_account(client: Client, account_id: Option<String>) -> Result<()>
             }
             ui.refresh(false);
         }
+        if ui.ready.get() {
+            let route = pending_target.borrow_mut().take();
+            if let Some((account, kind)) = route {
+                let index = ui.snapshot.borrow().accounts.iter().position(|a| a.identity.id == account);
+                if let Some(index) = index {
+                    *ui.selected.borrow_mut() = Some(account);
+                    ui.refresh(true);
+                    ui.accounts.select_row(ui.accounts.row_at_index(index as i32).as_ref());
+                    let target: gtk::Widget = if kind == "authentication" { ui.reconnect.clone().upcast() }
+                        else if kind == "conflict" || kind == "scope" || kind == "name" { ui.blocked.clone().upcast() }
+                        else { ui.status.clone().upcast() };
+                    if let Some(bounds) = target.compute_bounds(&content) { scroll.vadjustment().set_value(f64::from(bounds.y())); }
+                    target.grab_focus();
+                    if kind != "account" {
+                        ui.control_result.set_text(&format!("Notification opened this account's {kind} state. Review the current engine state below; no resolution was applied."));
+                    }
+                } else { ui.error.set_text("Notification account is no longer connected; no account was changed."); }
+            }
+        }
         glib::ControlFlow::Continue
     });
     let status = application.run_with_args(&["syncjetty-settings"]);
     updater.remove(); worker.abort(); window.destroy();
+    if let (Some(connection), Some(registration)) = (surface, surface_registration) { let _ = connection.unregister_object(registration); }
+    if let Some(owner) = surface_owner { gtk::gio::bus_unown_name(owner); }
     if status != glib::ExitCode::SUCCESS { anyhow::bail!("Graphical settings exited with {status:?}"); }
     Ok(())
 }

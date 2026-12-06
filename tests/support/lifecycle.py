@@ -92,6 +92,26 @@ def expect(master, process, text, seconds=10):
     raise AssertionError(f"missing TUI {text!r}: {buffer[-6000:]!r}")
 
 
+def wait_tui_exit(master, process, seconds):
+    # A real terminal continuously consumes output. Leaving the PTY unread
+    # after a key can block a full redraw before the TUI handles Quit's reply.
+    output = bytearray()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                output.extend(os.read(master, 65536))
+                if len(output) > 16000:
+                    del output[:-16000]
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+        if process.poll() is not None:
+            assert process.returncode == 0, f"TUI exited {process.returncode}: {bytes(output)!r}"
+            return
+    raise AssertionError(f"TUI did not exit within {seconds}s; terminal output: {bytes(output)!r}; daemon status: {status()!r}")
+
+
 daemon = None
 tui = None
 master = None
@@ -103,7 +123,7 @@ try:
     expect(master, tui, "Q Quit app")
     assert_recovered()
     os.write(master, b"q")
-    assert tui.wait(timeout=5) == 0
+    wait_tui_exit(master, tui, 5)
     os.close(master)
     master = None
     assert_recovered()
@@ -129,7 +149,7 @@ try:
         expect(master, tui, "Quit refused")
         assert tui.poll() is None and status() is not None
     os.write(master, b"Q")
-    assert tui.wait(timeout=8) == 0
+    wait_tui_exit(master, tui, 8)
     os.close(master)
     master = None
     until(lambda: status() is None)

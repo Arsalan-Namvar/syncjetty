@@ -236,6 +236,7 @@ async fn interrupted_credential_removal_restarts_fenced_with_identity_and_bytes_
     assert_eq!(secrets.load("alice").unwrap().access_token, "alice");
     assert_eq!(read(root.path().join("bob/file.bin")).await.unwrap(), ORIGINAL);
     let held = engine.command(Command::Snapshot).await.unwrap(); assert_eq!(held.disconnect_removals[0].identity.id, "alice");
+    assert!(!held.notifications.problems.iter().any(|problem| problem.account_id == "alice"), "fenced recovery evidence must not project new background problems");
     assert!(engine.command(Command::Mount { account_id: "alice".into() }).await.is_err());
     engine.command(Command::Quit).await.unwrap(); drop(engine);
     let engine = open_with_secrets(&database, &cloud, &secrets); engine.resume_mounts().await.unwrap(); mounted(&engine, "bob").await;

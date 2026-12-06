@@ -19,15 +19,6 @@ async fn run() -> Result<()> {
         Client::new()?.request(Command::OpenNativePath { path }).await?;
         return Ok(());
     }
-    if mode == "settings" {
-        let account_id = match args.next() {
-            None => None,
-            Some(flag) if flag == "--account" => Some(args.next().ok_or_else(|| anyhow::anyhow!("Usage: syncjetty settings [--account <account-id>]"))?),
-            Some(_) => bail!("Usage: syncjetty settings [--account <account-id>]"),
-        };
-        if args.next().is_some() { bail!("Usage: syncjetty settings [--account <account-id>]"); }
-        return settings::run_for_account(Client::new()?, account_id);
-    }
     if mode == "quit" {
         let wait = match args.next().as_deref() { None => false, Some("--wait") => true, _ => bail!("Usage: syncjetty quit [--wait]") };
         if args.next().is_some() { bail!("Usage: syncjetty quit [--wait]"); }
@@ -45,6 +36,18 @@ async fn run() -> Result<()> {
                 Err(error) => return Err(error),
             }
         }
+    }
+    if mode == "settings" {
+        let mut account = None;
+        let mut problem = "account".to_owned();
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--account" => account = Some(args.next().ok_or_else(|| anyhow::anyhow!("--account needs an account ID"))?),
+                "--problem" => problem = args.next().ok_or_else(|| anyhow::anyhow!("--problem needs a category"))?,
+                _ => bail!("Usage: syncjetty settings [--account ID] [--problem CATEGORY]"),
+            }
+        }
+        return settings::run_targeted(Client::new()?, account.map(|account| (account, problem)));
     }
     if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|tray|daemon|status|quit]"); }
     match mode.as_str() {
@@ -69,7 +72,6 @@ async fn run() -> Result<()> {
             daemon.serve(engine).await
         }
         "tui" => tui::run(Client::new()?).await,
-        "settings" => settings::run(Client::new()?),
         "tray" => tray::run(Client::new()?),
         "status" => {
             let snapshot = Client::new()?.request(Command::Snapshot).await?;

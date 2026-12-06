@@ -24,11 +24,11 @@ class LiveAcceptanceTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.session = self.root / "run"
         self.binary = self.root / "status-adapter"
-        self.binary.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'accounts': [], 'authorizing': False, 'notice': None}))\n")
+        self.binary.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'accounts': [], 'authorizing': False, 'notice': None, 'notifications': {'status': '', 'problems': []}}))\n")
         self.binary.chmod(0o700)
 
     def cli(self, *args):
-        # These private CLI sessions do not exercise desktop infrastructure.
+        # These private daemon/process tests do not exercise desktop surfaces.
         env = dict(os.environ)
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         env.pop("DBUS_STARTER_ADDRESS", None)
@@ -62,7 +62,7 @@ class LiveAcceptanceTests(unittest.TestCase):
     def test_bounded_wait_retains_raw_evidence_and_blocks_next_action_across_resume(self):
         self.init()
         expected = self.root / "expected.json"
-        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": None}))
+        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": None, "notifications": {"status": "", "problems": []}}))
         original = self.binary.read_text()
         self.binary.write_text(original.replace("'authorizing': False", "'authorizing': True"))
         start = time.monotonic()
@@ -79,7 +79,7 @@ class LiveAcceptanceTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(self.cli("handle", "--disposition", "investigated").returncode, 0)
         self.binary.write_text(original)
-        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": None}))
+        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": None, "notifications": {"status": "", "problems": []}}))
         self.assertEqual(self.cli("step", "--name", "reviewed", "--checkpoint", str(expected), "--", *action).returncode, 0)
         self.assertTrue(marker.exists())
         self.assertTrue(captures[0].exists())
@@ -88,7 +88,7 @@ class LiveAcceptanceTests(unittest.TestCase):
         self.init()
         self.approve()
         expected = self.root / "expected.json"
-        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": "old"}))
+        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": "old", "notifications": {"status": "", "problems": []}}))
         marker = self.root / "action"
         action = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
         result = self.cli("step", "--name", "mismatch", "--checkpoint", str(expected), "--", *action)
@@ -99,7 +99,7 @@ class LiveAcceptanceTests(unittest.TestCase):
         self.assertNotEqual(self.cli("step", "--name", "later", "--checkpoint", str(expected), "--", *action).returncode, 0)
         self.assertEqual(json.loads(self.cli("show").stdout)["blocked"], failure)
         self.assertEqual(self.cli("handle", "--disposition", "untested").returncode, 0)
-        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": None}))
+        expected.write_text(json.dumps({"accounts": [], "authorizing": False, "notice": None, "notifications": {"status": "", "problems": []}}))
         self.assertNotEqual(self.cli("step", "--name", "second", "--requires", "second-account", "--checkpoint", str(expected), "--", *action).returncode, 0)
         self.assertFalse(marker.exists())
         self.assertIn('"outcome": "untested"', self.cli("show").stdout)

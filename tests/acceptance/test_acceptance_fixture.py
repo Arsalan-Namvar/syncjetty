@@ -113,6 +113,7 @@ class AcceptanceFixtureTests(unittest.TestCase):
                 ],
             }],
             "authorizing": False, "notice": None,
+            "notifications": {"status": "", "problems": []},
         }
 
     def verify(self, snapshot, account="account", folder="fixture-root"):

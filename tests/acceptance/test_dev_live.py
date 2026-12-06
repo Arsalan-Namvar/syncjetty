@@ -25,7 +25,7 @@ import json, sys, time
 if sys.argv[1:] == ['daemon']:
     time.sleep(30)
 else:
-    print(json.dumps({{'accounts': [], 'authorizing': False, 'notice': None}}))
+    print(json.dumps({{'accounts': [], 'authorizing': False, 'notice': None, 'notifications': {{'status': '', 'problems': []}}}}))
 """
 
 

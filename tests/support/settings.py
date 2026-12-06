@@ -295,6 +295,41 @@ def launch(env, role, log, terminal=False):
                             stdout=log, stderr=log, start_new_session=True)
 
 
+def stop_fixture_trays(env):
+    # Production tray startup deliberately detaches from the daemon's process
+    # group and survives daemon loss. Match this fixture's private environment,
+    # command and executable; never signal an arbitrary session-bus owner.
+    for process in pathlib.Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        descriptor = None
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            descriptor = os.pidfd_open(int(process.name))
+            command = (process / "cmdline").read_bytes().split(b"\0")
+            if len(command) != 3 or command[1:] != [b"tray", b""]:
+                continue
+            executable = process / "exe"
+            if (executable.readlink().name != "syncjetty"
+                    or not os.path.samefile(os.fsdecode(command[0]), executable)):
+                continue
+            values = dict(item.split(b"=", 1) for item in (process / "environ").read_bytes().split(b"\0") if b"=" in item)
+            if any(values.get(key.encode()) != env[key].encode() for key in
+                   ("SYNCJETTY_SETTINGS_ROOT", "XDG_RUNTIME_DIR", "XDG_STATE_HOME")):
+                continue
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            if not select.select([descriptor], [], [], 3)[0]:
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                assert select.select([descriptor], [], [], 3)[0], f"Fixture tray {process.name} did not exit"
+        except (FileNotFoundError, ProcessLookupError):
+            # A process can exit between enumeration and inspection/signalling.
+            pass
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+
 def terminal_cache(env, log, expected_budget):
     process, master = launch(env, "tui", log, terminal=True)
     buffer = bytearray()
@@ -951,6 +986,10 @@ def exercise(backend):
                         process.wait(timeout=3)
             except Exception as error:
                 cleanup_errors.append(f"child {process.pid}: {error!r}")
+        try:
+            stop_fixture_trays(env)
+        except Exception as error:
+            cleanup_errors.append(f"fixture tray: {error!r}")
         # A failed assertion must not leave the test's real mounts behind.
         for mount in (root / "名前-é-alice-drive", root / "alice-reapproved-drive", root / "bob-drive"):
             try:
@@ -1361,6 +1400,7 @@ def conflict_exercise(backend):
                 try: process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=3)
+        stop_fixture_trays(env)
         if os.path.ismount(mount): subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)
         if os.path.ismount(root / "bob-drive"): subprocess.run(["fusermount3", "-u", str(root / "bob-drive")], check=True, timeout=3)
 
@@ -1781,6 +1821,7 @@ def disconnect_exercise(backend):
             # The Rust caller keeps this root on failure. Leave the live daemon,
             # mounts and acknowledged bytes intact for inspection and safe retry.
             raise AssertionError(f"Safe cleanup refused; daemon(s) and data retained at {root}: {'; '.join(retained)}. Close busy files/directories and retry Quit; no daemon was force-killed.")
+        stop_fixture_trays(env)
         for identity in ("alice", "bob", "carol", "dave"):
             mount = root / (identity + "-drive")
             if os.path.ismount(mount): subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)

@@ -18,7 +18,7 @@ impl Engine {
                 if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { continue; }
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
                 for id in ids {
-                    let Ok(work) = engine.admit_work() else { break; };
+                    let Ok(work) = engine.admit_account_work(&id) else { continue; };
                     engine.enqueue_sync_cycle(id, true, true, work);
                 }
             }
@@ -179,7 +179,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_create(&self, account_id: &str, parent: &str, name: &str, folder: bool) -> Result<Entry, i32> {
-        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
+        let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
         if parent == shortcuts::PORTAL_ID || name == shortcuts::PORTAL_NAME { return Err(libc::EOPNOTSUPP); }
         if parent == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
@@ -220,7 +220,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_writable(&self, account_id: &str, entry_id: &str) -> Result<fs::File, i32> {
-        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
+        let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         let entry = self.filesystem_entry(account_id, entry_id).await?;
         if entry.is_folder() { return Err(libc::EISDIR); }
         if entry.mime_type.starts_with("application/vnd.google-apps.") { return Err(libc::EOPNOTSUPP); }
@@ -250,7 +250,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_write(&self, account_id: &str, entry: &str, file: &fs::File, offset: u64, bytes: &[u8], truncate: Option<u64>) -> Result<u32, i32> {
-        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
+        let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry.into())).or_default().clone();
         let _guard = lock.lock().await;
         let opened_size = file.metadata().map_err(io_errno)?.len();

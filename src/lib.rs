@@ -488,11 +488,65 @@ impl Account {
     }
 }
 
+/// A review token covers pending state and the exact recoverable local bytes.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct DisconnectReview {
+    pub identity: Identity,
+    pub mount_path: PathBuf,
+    pub mount: MountState,
+    pub pending_uploads: usize,
+    pub conflicts: usize,
+    pub namespace_changes: usize,
+    pub revision: String,
+    pub export: Option<DisconnectExport>,
+    pub removing: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct DisconnectExport {
+    pub destination: PathBuf,
+    pub manifest_digest: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct DisconnectContent {
+    pub entry: Entry,
+    pub role: String,
+    pub file: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Recovery instructions and real content files, never a claim of cloud completion.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct DisconnectManifest {
+    pub identity: Identity,
+    pub revision: String,
+    pub contents: Vec<DisconnectContent>,
+    pub uploads: Vec<PendingUpload>,
+    pub conflicts: Vec<PendingConflict>,
+    pub namespace_changes: Vec<PendingNamespace>,
+    pub pending_deletions: Vec<Entry>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct DisconnectRemoval {
+    pub identity: Identity,
+    pub revision: String,
+    pub export: Option<DisconnectExport>,
+    pub cache_files: Vec<String>,
+    pub credentials_removed: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub authorizing: bool,
     pub notice: Option<String>,
+    #[serde(default)]
+    pub disconnect_reviews: Vec<DisconnectReview>,
+    #[serde(default)]
+    pub disconnect_removals: Vec<DisconnectRemoval>,
 }
 
 /// A metadata-only projection of the durable engine state; never contacts Drive.
@@ -533,6 +587,9 @@ pub enum Command {
     Browse { account_id: String, folder_id: String, more: bool },
     Mount { account_id: String },
     Unmount { account_id: String },
+    ReviewDisconnect { account_id: String },
+    ExportDisconnect { account_id: String, review: String, destination: PathBuf },
+    Disconnect { account_id: String, review: String },
     OpenStorage { account_id: String },
     Open { account_id: String, entry_id: String },
     Reveal { account_id: String, entry_id: String },
@@ -672,6 +729,8 @@ pub trait Drive: Send + Sync {
 pub trait CredentialStore: Send + Sync {
     fn load(&self, account: &str) -> anyhow::Result<Credentials>;
     fn save(&self, account: &str, credentials: &Credentials) -> anyhow::Result<()>;
+    /// Idempotently remove only this account. Errors must not remove other identities.
+    fn remove(&self, account: &str) -> anyhow::Result<()>;
 }
 
 pub struct Dependencies {

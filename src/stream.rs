@@ -69,7 +69,9 @@ impl Engine {
         tokio::spawn(async move { let _work = work; engine.mount_account(&account_id).await; });
     }
     pub async fn resume_mounts(&self) -> Result<()> {
-        let ids = self.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
+        let state = self.0.state.lock().await;
+        let ids = state.snapshot.accounts.iter().filter(|a| a.activated && !state.snapshot.disconnect_removals.iter().any(|removal| removal.identity.id == a.identity.id)).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
+        drop(state);
         for account_id in ids { self.command(Command::Mount { account_id }).await?; }
         self.start_sync_worker();
         Ok(())
@@ -112,7 +114,7 @@ impl Engine {
         let _lifecycle = self.0.lifecycle.lock().await;
         self.unmount_locked(id).await
     }
-    async fn unmount_locked(&self, id: &str) -> bool {
+    pub(super) async fn unmount_locked(&self, id: &str) -> bool {
         let path = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).map(|a| a.mount_path.clone());
         if !self.0.mounts.lock().unwrap().contains_key(id) {
             let account = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == id).cloned();
@@ -189,7 +191,9 @@ impl Engine {
             tokio::time::timeout_at(deadline, async {
                 loop {
                     let idle = self.0.idle.notified();
-                    if *self.0.work.lock().unwrap() == 0 { break; }
+                    tokio::pin!(idle);
+                    idle.as_mut().enable();
+                    if self.0.work.lock().unwrap().active == 0 { break; }
                     idle.await;
                 }
             }).await.context("Cannot quit while operations are still in flight. Let them finish and retry; the engine remains running")?;
@@ -251,7 +255,7 @@ impl Engine {
     }
 
     pub(crate) async fn filesystem_listing(&self, account_id: &str, folder_id: &str) -> Result<Vec<Entry>> {
-        let _work = self.admit_work()?;
+        let _work = self.admit_account_work(account_id)?;
         // FUSE consumes a complete namespace, unlike the UI's paginated metadata view.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
@@ -284,7 +288,7 @@ impl Engine {
         }
     }
     pub(crate) async fn filesystem_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File, i32> {
-        let _work = self.admit_work().map_err(|_| libc::EBUSY)?;
+        let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         let lock = self.0.content.lock().unwrap().entry((account_id.to_owned(), entry_id.to_owned())).or_default().clone();
         let _content = lock.lock().await;
         let result = self.download_content(account_id, entry_id).await;
@@ -543,6 +547,7 @@ impl Engine {
             let account = state.snapshot.accounts.iter().find(|a| matches!(a.mount, MountState::Mounted) && path.starts_with(&a.mount_path)).context("Path is not in an active Syncjetty mount")?;
             (account.identity.id.clone(), account.identity.root_id.clone(), account.mount_path.clone(), path.strip_prefix(&account.mount_path)?.to_path_buf())
         };
+        let _account_work = self.admit_account_work(&account_id)?;
         let mut ancestor = mount_path.to_path_buf();
         while ancestor.parent().is_some() {
             anyhow::ensure!(!fs::symlink_metadata(&ancestor)?.file_type().is_symlink(), "Symbolic-link paths outside the streamed drive cannot open Google documents");

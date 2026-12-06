@@ -96,6 +96,7 @@ fn account_snapshot() -> Snapshot {
             }],
         }],
         authorizing: false, notice: None,
+        disconnect_reviews: vec![], disconnect_removals: vec![],
     }
 }
 

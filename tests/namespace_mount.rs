@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Vault;
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Stateless namespace fixture does not support account removal") }
     fn load(&self, _: &str) -> anyhow::Result<Credentials> { Ok(Credentials { access_token: "test".into(), refresh_token: "test".into() }) }
     fn save(&self, _: &str, _: &Credentials) -> anyhow::Result<()> { Ok(()) }
 }

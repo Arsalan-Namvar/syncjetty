@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct Vault(Mutex<HashMap<String, Credentials>>);
 impl CredentialStore for Vault {
+    fn remove(&self, id: &str) -> anyhow::Result<()> { self.0.lock().unwrap().remove(id); Ok(()) }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> { self.0.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("Missing credentials")) }
     fn save(&self, id: &str, value: &Credentials) -> anyhow::Result<()> { self.0.lock().unwrap().insert(id.into(), value.clone()); Ok(()) }
 }

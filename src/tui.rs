@@ -97,6 +97,10 @@ struct View {
     conflict_visible: bool,
     search: SearchView,
     search_panel: bool,
+    disconnect_panel: bool,
+    disconnect_path: Option<String>,
+    disconnect_confirming: Option<(String, String)>,
+    disconnect_visible: bool,
 }
 
 impl View {
@@ -114,6 +118,9 @@ impl View {
         self.selected = 0;
         self.pending_selected = 0;
         self.pending_scroll = 0;
+        self.disconnect_panel = false;
+        self.disconnect_path = None;
+        self.disconnect_confirming = None;
         self.conflict_selected = 0;
         self.conflict_scroll = 0;
         self.review = None;
@@ -172,6 +179,60 @@ impl View {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') { return false; }
         // Uppercase Q is application Quit; lowercase q only closes controls.
         // A Q typed into an editable field remains text, not an exit request.
+        if self.disconnect_panel {
+            if let Some(text) = &mut self.disconnect_path {
+                match key.code {
+                    KeyCode::Esc => self.disconnect_path = None,
+                    KeyCode::Backspace => { text.pop(); },
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+                    KeyCode::Char(c) if !c.is_control() && text.len() < 4096 => text.push(c),
+                    KeyCode::Enter => {
+                        let destination = PathBuf::from(text.as_str());
+                        if let Some(account) = self.account() {
+                            if let Some(review) = self.snapshot.disconnect_reviews.iter().find(|review| review.identity.id == account.identity.id) {
+                                let command = Command::ExportDisconnect { account_id: review.identity.id.clone(), review: review.revision.clone(), destination };
+                                self.disconnect_path = None;
+                                self.send(sender, command);
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => { self.disconnect_panel = false; self.disconnect_confirming = None; },
+                    KeyCode::Char('q') => return false,
+                    KeyCode::Char('f') => {
+                        if let Some(account) = self.account() { self.send(sender, Command::ReviewDisconnect { account_id: account.identity.id.clone() }); }
+                        self.disconnect_confirming = None;
+                    },
+                    KeyCode::Char('e') if self.disconnect_visible => { self.disconnect_path = Some(String::new()); self.disconnect_confirming = None; },
+                    KeyCode::Char('d') if self.disconnect_visible => {
+                        self.disconnect_confirming = self.account().and_then(|account| self.snapshot.disconnect_reviews.iter()
+                            .find(|review| review.identity.id == account.identity.id))
+                            .map(|review| (review.identity.id.clone(), review.revision.clone()));
+                    },
+                    KeyCode::Char('y') if self.disconnect_visible => {
+                        if let Some((account_id, revision)) = self.disconnect_confirming.take() {
+                            if self.account().is_some_and(|account| account.identity.id == account_id)
+                                && self.snapshot.disconnect_reviews.iter().any(|review| review.identity.id == account_id && review.revision == revision) {
+                                self.send(sender, Command::Disconnect { account_id, review: revision });
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return true;
+        }
+        if key.code == KeyCode::Char('X') && !self.review.as_ref().is_some_and(|review| review.editing.is_some() || review.submitting) && self.resolution.is_none() && self.cache_settings.is_none() && !self.search_panel {
+            if let Some(account) = self.account() {
+                let id = account.identity.id.clone();
+                self.disconnect_panel = true; self.disconnect_confirming = None;
+                self.send(sender, Command::ReviewDisconnect { account_id: id });
+            }
+            return true;
+        }
         let editing = (self.search_panel && self.search.editing) || self.resolution.is_some()
             || self.cache_settings.as_ref().is_some_and(|(_, edit)| edit.is_some())
             || self.review.as_ref().is_some_and(|review| review.editing.is_some());
@@ -1223,7 +1284,7 @@ fn draw(view: &mut View) -> Result<()> {
     let mut lines = Vec::new();
     for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
         "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | h My Drive/Shared with you | q close interface | Q Quit app",
-        "/ search filenames | g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache"] {
+        "/ search filenames | g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache | X disconnect review"] {
         // Keep each key and its action together across terminal widths.
         // Character wrapping can otherwise split labels such as C conflicts.
         let mut row = String::new();
@@ -1430,6 +1491,27 @@ fn draw(view: &mut View) -> Result<()> {
         }
     }
     if view.search_panel { lines = search_lines(view, width, height); }
+    view.disconnect_visible = false;
+    if view.disconnect_panel {
+        lines.clear();
+        wrap(&mut lines, "DISCONNECT REVIEW | f refresh | e export to a NEW absolute directory | d review confirmation | Esc cancel", width);
+        if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
+        if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, notice, width); }
+        if let Some(account) = view.account() {
+            if let Some(review) = view.snapshot.disconnect_reviews.iter().find(|review| review.identity.id == account.identity.id) {
+                wrap(&mut lines, &format!("Selected identity: {} ({}) | Stable account ID: {}", review.identity.email, review.identity.name, review.identity.id), width);
+                wrap(&mut lines, &format!("Mount: {} | {:?}", review.mount_path.display(), review.mount), width);
+                wrap(&mut lines, &format!("Pending uploads: {} | Conflicts: {} | Namespace work: {}", review.pending_uploads, review.conflicts, review.namespace_changes), width);
+                wrap(&mut lines, if review.removing { "Interrupted staged removal: account fenced. Confirm again to finish; other accounts remain usable." } else { "Resolve all pending work or explicitly export before disconnect. Export is a recovery copy, NOT successful upload. No remote contents will be deleted." }, width);
+                if let Some(export) = &review.export { wrap(&mut lines, &format!("Durable recovery export: {}", export.destination.display()), width); }
+                else { wrap(&mut lines, "No export of this reviewed work. Dirty disconnect will be refused.", width); }
+                if let Some(path) = &view.disconnect_path { wrap(&mut lines, &format!("Export destination: {path} | Enter explicitly exports; Esc cancels"), width); }
+                if view.disconnect_confirming.is_some() { wrap(&mut lines, "CONFIRM: y safely unmounts and removes ONLY this account's credentials/cache. Busy files or new work refuse removal. Esc cancels.", width); }
+                view.disconnect_visible = width >= 60 && lines.len() <= height;
+                if !view.disconnect_visible { wrap(&mut lines, "Enlarge terminal to review all identity and preservation details before confirming.", width); }
+            } else { wrap(&mut lines, "Waiting for account review, or account disconnected. Esc returns to connected accounts.", width); }
+        } else { wrap(&mut lines, "Account disconnected. Esc returns to accounts.", width); }
+    }
     let mut stdout = io::stdout().lock();
     queue!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
     for (row, line) in lines.iter().take(height).enumerate() {
@@ -1469,7 +1551,7 @@ pub async fn run(client: Client) -> Result<()> {
         }
     });
     let search = SearchView { query: String::new(), editing: false, results: snapshot.search_filenames(""), selected: 0, scroll: 0, follow_selection: false };
-    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, cache_settings: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false, search, search_panel: false };
+    let mut view = View { snapshot, account: 0, accounts_panel: false, accounts_scroll: 0, selected: 0, folders: HashMap::new(), requested: HashSet::new(), review: None, cache_settings: None, error: None, review_visible: false, resolution: None, resolution_panel: false, pending_panel: false, pending_selected: 0, pending_scroll: 0, conflicts_panel: false, conflict_selected: 0, conflict_scroll: 0, conflict_confirmation: None, deletion_confirmation: None, namespace_confirmation: None, conflict_visible: false, search, search_panel: false, disconnect_panel: false, disconnect_path: None, disconnect_confirming: None, disconnect_visible: false };
     let result = async {
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         loop {
@@ -1484,6 +1566,13 @@ pub async fn run(client: Client) -> Result<()> {
                         let selected_id = view.account().map(|account| account.identity.id.clone());
                         let selected_account = selected_id.as_ref().and_then(|id| snapshot.accounts.iter().position(|account| &account.identity.id == id));
                         view.snapshot = snapshot;
+                        if view.disconnect_confirming.as_ref().is_some_and(|(id, revision)| {
+                            !view.snapshot.accounts.iter().any(|account| &account.identity.id == id)
+                                || !view.snapshot.disconnect_reviews.iter().any(|review| &review.identity.id == id && &review.revision == revision)
+                        }) {
+                            view.disconnect_confirming = None;
+                            view.error = Some("Disconnect confirmation cancelled: reviewed identity or pending work changed. Review again before confirming.".into());
+                        }
                         view.search.refresh(&view.snapshot);
                         if let Some((account_id, source)) = &reply.shortcut {
                             if let Some(account) = view.snapshot.accounts.iter().find(|account| &account.identity.id == account_id) {

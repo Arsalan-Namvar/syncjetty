@@ -13,6 +13,7 @@ struct Vault {
     release: (Mutex<bool>, std::sync::Condvar),
 }
 impl CredentialStore for Vault {
+    fn remove(&self, id: &str) -> anyhow::Result<()> { self.values.lock().unwrap().remove(id); Ok(()) }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> { self.values.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("locked")) }
     fn save(&self, id: &str, value: &Credentials) -> anyhow::Result<()> {
         if self.delay.swap(false, Ordering::SeqCst) {

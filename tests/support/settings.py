@@ -4,6 +4,10 @@ Only Google and credential storage are controlled in the Rust child. All widget
 operations use the desktop accessibility interfaces; no GTK objects are injected.
 Missing accessibility/display/FUSE prerequisites fail an explicitly opted-in run.
 """
+import configparser
+from contextlib import contextmanager
+import shlex
+from xml.sax.saxutils import quoteattr
 import errno
 import fcntl
 import json
@@ -25,7 +29,7 @@ import re
 import gi
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, GLib
+from gi.repository import Atspi, Gio, GLib
 
 
 EXE, DIRECTORY = sys.argv[1:]
@@ -119,7 +123,7 @@ class Window:
         return until(f"accessible control {name!r}", lambda: next(
             (node for node in walk(self.root) if (node.get_name() == name or node.get_description() == name)
              and node.get_role() != Atspi.Role.TABLE_CELL
-             and (name not in ("Mount location", "Cache budget (GiB)") or node.get_editable_text_iface())), None))
+             and (name not in ("Mount location", "Cache budget (GiB)", "Disconnect export directory") or node.get_editable_text_iface())), None))
 
     def click(self, name, already_completed=None):
         # AT-SPI do_action only queues GTK activation. Serialize actual daemon
@@ -131,6 +135,7 @@ class Window:
             "Pause background work", "Resume background work", "Work offline", "My Drive", "Shared with you", "Shared Drives",
             "Parent folder", "Refresh folder", "Load more remote entries", "Browse selected folder",
             "Make available offline", "Retry offline download", "Remove offline pin", "Remove retained offline pin",
+            "Review disconnect", "Export reviewed pending work", "Disconnect reviewed account",
         } or name.startswith("Review permissions — ") or name.startswith("Refresh folder — ")
         previous = text(self.find("Control result")) if engine_control else None
         previous_error = text(self.find("Action error")) if engine_control else None
@@ -1360,17 +1365,441 @@ def conflict_exercise(backend):
         if os.path.ismount(root / "bob-drive"): subprocess.run(["fusermount3", "-u", str(root / "bob-drive")], check=True, timeout=3)
 
 
+@contextmanager
+def accessibility():
+    # Keep both the registry and its bus owned by this acceptance process. Do
+    # not activate or change the user's possibly stale org.a11y.Bus service.
+    root = BASE / "a11y"; root.mkdir(mode=0o700)
+    runtime = root / "runtime"; runtime.mkdir(mode=0o700)
+    config = root / "config"; config.mkdir()
+    address = "unix:path=" + str(runtime / "bus")
+    bus_config = config / "bus.conf"
+    bus_config.write_text(
+        '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" '
+        '"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
+        '<busconfig><type>accessibility</type><auth>EXTERNAL</auth>'
+        f'<listen>{address}</listen><policy context="default">'
+        f'<allow user={quoteattr(str(os.getuid()))}/></policy>'
+        f'<policy user={quoteattr(str(os.getuid()))}>'
+        '<allow own="*"/><allow send_destination="*"/>'
+        '<allow receive_sender="*"/></policy></busconfig>\n')
+    service = configparser.ConfigParser(interpolation=None)
+    assert service.read("/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service"), "AT-SPI registry service is required"
+    registry = shlex.split(service["D-BUS Service"]["Exec"])[0]
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(config),
+               AT_SPI_BUS_ADDRESS=address, DBUS_SESSION_BUS_ADDRESS=address)
+    processes = []; connection = None
+    previous = os.environ.get("AT_SPI_BUS_ADDRESS")
+    with (root / "desktop.log").open("w") as log:
+        try:
+            processes.append(subprocess.Popen(["dbus-daemon", "--nofork", "--config-file=" + str(bus_config)], env=env, stdout=log, stderr=log))
+            until("owned accessibility bus", lambda: (runtime / "bus").is_socket())
+            connection = Gio.DBusConnection.new_for_address_sync(address,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+            processes.append(subprocess.Popen([registry], env=env, stdout=log, stderr=log))
+            until("owned AT-SPI registry", lambda: connection.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                GLib.Variant("(s)", ("org.a11y.atspi.Registry",)), None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0])
+            os.environ["AT_SPI_BUS_ADDRESS"] = address
+            yield
+        finally:
+            if previous is None: os.environ.pop("AT_SPI_BUS_ADDRESS", None)
+            else: os.environ["AT_SPI_BUS_ADDRESS"] = previous
+            if connection is not None: connection.close_sync(None)
+            for process in reversed(processes):
+                if process.poll() is None:
+                    process.terminate()
+                    try: process.wait(timeout=4)
+                    except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=3)
+
+
+def disconnect_exercise(backend):
+    """Controlled provider; actual daemon, mounted saves, GTK accessibility and TUI."""
+    root = BASE / (backend + "-disconnect")
+    root.mkdir(); (root / "runtime").mkdir(mode=0o700)
+    captures = root / "captures"; captures.mkdir(mode=0o700)
+    (root / "conflict-fixture").touch()
+    env = dict(os.environ, GDK_BACKEND=backend, GTK_A11Y="atspi", NO_AT_BRIDGE="0",
+               XDG_RUNTIME_DIR=str(root / "runtime"), XDG_STATE_HOME=str(root / "state"),
+               SYNCJETTY_SETTINGS_ROOT=str(root), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(captures))
+    if backend == "wayland":
+        display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
+        env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
+
+    def record(identity, folder=False):
+        contents = b"original bytes\x00\xff"
+        return {"file": {"entry": {"id": identity, "name": "My Drive" if folder else identity + ".bin",
+                "mime_type": "application/vnd.google-apps.folder" if folder else "application/octet-stream",
+                "parents": [] if folder else ["root"], "size": None if folder else str(len(contents)),
+                "modified_time": None, "version": "1", "content_revision": None if folder else "content-1",
+                "shortcut": None, "access": {"shared_with_me": False, "owners": [], "can_edit": True, "can_add_children": folder}},
+                "revision": "etag-1", "can_edit": True, "can_add_children": folder},
+                "bytes": [] if folder else list(contents), "trashed": False, "can_rename": True, "can_download": True}
+
+    for identity in ("alice", "bob", "carol", "dave"):
+        (root / ("remote-" + identity + ".json")).write_text(json.dumps({"root": record("root", True), "file": record("file"), "pin": record("pin")}))
+    original_remote = {identity: (root / ("remote-" + identity + ".json")).read_bytes() for identity in ("alice", "bob", "carol", "dave")}
+    original = b"original bytes\x00\xff"
+    saved = b"only durable local edit\x00\xfe"
+    processes = []; daemons = []; terminals = []; log_path = root / "children.log"
+    confirmation = "I reviewed this identity and resolved or exported its pending work"
+
+    def save(identity, value):
+        with (root / (identity + "-drive/file.bin")).open("wb") as file:
+            file.write(value); file.flush(); os.fsync(file.fileno())
+
+    def review_state(identity):
+        return next((review for review in request(root)["disconnect_reviews"] if review["identity"]["id"] == identity), None)
+
+    def confirm():
+        window.check(confirmation, True); window.click("Disconnect reviewed account")
+
+    def assert_export(destination, contents):
+        manifest = json.loads((destination / "manifest.json").read_text())
+        assert manifest["identity"]["id"] == "alice"
+        versions = [copy for copy in manifest["contents"] if copy["entry"]["id"] == "file"]
+        assert any((destination / copy["file"]).read_bytes() == contents for copy in versions), manifest
+        return manifest
+
+    def wait_terminal_exit(process, master):
+        # A real terminal keeps consuming redraws after q. An unread PTY can
+        # fill before the TUI handles the key or finishes restoring the screen.
+        output = bytearray()
+        evidence = root / f"tui-{process.pid}-exit.log"
+        deadline = time.monotonic() + TIMEOUT
+        with evidence.open("ab") as transcript:
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master, 65536)
+                        transcript.write(chunk)
+                        output.extend(chunk)
+                        if len(output) > 16000: del output[:-16000]
+                    except OSError as error:
+                        if error.errno != errno.EIO: raise
+                if process.poll() is not None:
+                    assert process.returncode == 0, f"TUI exited {process.returncode}; evidence {evidence}: {bytes(output)!r}"
+                    return
+        raise AssertionError(f"TUI did not exit within {TIMEOUT}s; evidence {evidence}: {bytes(output)!r}")
+
+    def cancel_export_editor(process, master):
+        # Consume queued editor redraws before Escape, then observe a complete
+        # fresh frame without the editor before sending any subsequent key.
+        deadline = time.monotonic() + TIMEOUT
+        while select.select([master], [], [], 0)[0]:
+            assert time.monotonic() < deadline, "TUI did not drain before cancelling export editor"
+            os.read(master, 65536)
+        os.write(master, b"\x1b")
+        frames = bytearray()
+        def cancelled():
+            assert process.poll() is None, "TUI exited while cancelling export editor"
+            if select.select([master], [], [], 0.02)[0]:
+                frames.extend(os.read(master, 65536))
+            # Clear(All) starts each redraw. A subsequent clear closes the
+            # previous frame, avoiding both stale text and partial-frame matches.
+            while frames.count(b"\x1b[2J") >= 2:
+                start = frames.index(b"\x1b[2J") + len(b"\x1b[2J")
+                end = frames.index(b"\x1b[2J", start)
+                frame = bytes(frames[start:end])
+                del frames[:end]
+                if b"DISCONNECT REVIEW" in frame and b"Export destination:" not in frame:
+                    return True
+            return False
+        until("fresh TUI review after export-editor Escape", cancelled)
+
+    def terminal(identity):
+        process, master = launch(env, "tui", log, terminal=True)
+        processes.append(process); terminals.append(master)
+        buffer = bytearray()
+        def expect(needle):
+            target = needle.encode()
+            def received():
+                if select.select([master], [], [], 0.02)[0]:
+                    try: buffer.extend(os.read(master, 65536))
+                    except OSError as error:
+                        if error.errno != errno.EIO: raise
+                assert process.poll() is None, f"TUI exited: {buffer!r}"
+                if target in buffer:
+                    del buffer[:buffer.index(target) + len(target)]
+                    return True
+                return False
+            until(f"actual TUI disconnect shows {needle!r}", received)
+        expect("@example.test")
+        identities = [value["identity"]["id"] for value in request(root)["accounts"]]
+        for _ in range(identities.index(identity)):
+            os.write(master, b"\t"); time.sleep(0.08)
+        os.write(master, b"X"); expect("Selected identity: " + identity + "@example.test")
+        return process, master, expect
+
+    try:
+        with log_path.open("wb") as log:
+            daemon = launch(env, "daemon", log); daemons.append(daemon)
+            until("isolated disconnect daemon", lambda: request(root))
+            process = launch(env, "window", log); processes.append(process)
+            window = Window(process, captures)
+            for identity in ("alice", "bob", "carol", "dave"):
+                (root / "next-identity").write_text(identity)
+                window.click("Connect Google")
+                until("authorized " + identity, lambda: any(a["identity"]["id"] == identity for a in request(root)["accounts"]))
+                if identity == "carol":
+                    # Browser-connected but not activated: automatic activation
+                    # review must not consume X or require creating a mount.
+                    assert not account(root, identity)["activated"]
+                    terminal_process, master, expect = terminal(identity)
+                    os.write(master, b"d"); expect("CONFIRM:")
+                    os.write(master, b"y")
+                    until("unactivated TUI removal", lambda: not any(a["identity"]["id"] == identity for a in request(root)["accounts"]))
+                    assert not (root / "credential-carol").exists()
+                    assert (root / "remote-carol.json").read_bytes() == original_remote["carol"]
+                    os.write(master, b"q"); wait_terminal_exit(terminal_process, master)
+                    (root / "next-identity").write_text(identity)
+                    window.click("Connect Google")
+                    until("reauthorized carol", lambda: any(a["identity"]["id"] == identity for a in request(root)["accounts"]))
+                window.select_account(identity)
+                window.fill("Mount location", root / (identity + "-drive"))
+                window.check("I understand permanent automatic deletion", True)
+                window.click("Activate account"); wait_account(root, identity, lambda a: a["mount"] == "Mounted")
+                # Mounted does not mean first discovery has settled. Pausing
+                # mid-check cancels its next provider phase, leaving an initial
+                # undiscovered root unavailable rather than a readable cache.
+                wait_account(root, identity, lambda a: not a["checking"] and any(
+                    listing["folder_id"] == a["identity"]["root_id"] and listing["state"] == "Complete"
+                    and listing["namespace_verified"] for listing in a["listings"]))
+                window.paused(True)
+                assert (root / (identity + "-drive/file.bin")).read_bytes() == original
+
+            # A second control interface removes Alice after the terminal's d.
+            # Bob already has a review and takes Alice's unchanged index zero:
+            # y must never turn Alice's confirmation into Bob's removal.
+            request(root, {"ReviewDisconnect": {"account_id": "bob"}})
+            bob_before = account(root, "bob")["identity"]
+            bob_credentials = (root / "credential-bob").read_bytes()
+            terminal_process, master, expect = terminal("alice")
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 59, 0, 0))
+            expect("Enlarge terminal")
+            os.write(master, b"dy")
+            # A queued refresh is a public-engine barrier after those keys.
+            os.write(master, b"f"); expect("Enlarge terminal")
+            assert (root / "credential-alice").exists()
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 180, 0, 0))
+            expect("Selected identity: alice@example.test")
+            os.write(master, b"d"); expect("CONFIRM:")
+            alice_review = review_state("alice")
+            request(root, {"Disconnect": {"account_id": "alice", "review": alice_review["revision"]}})
+            expect("Disconnect confirmation cancelled")
+            expect("Selected identity: bob@example.test")
+            os.write(master, b"y")
+            # Opening the local export editor proves y was processed without
+            # starting a fresh ReviewDisconnect that briefly fences Bob's FUSE
+            # lookups. A redraw of the old identity was not a reply barrier.
+            os.write(master, b"e"); expect("Export destination:")
+            cancel_export_editor(terminal_process, master)
+            assert account(root, "bob")["identity"] == bob_before
+            assert (root / "credential-bob").read_bytes() == bob_credentials
+            assert account(root, "bob")["mount"] == "Mounted"
+            assert (root / "bob-drive/file.bin").read_bytes() == original
+            assert (root / "remote-bob.json").read_bytes() == original_remote["bob"]
+            os.write(master, b"q"); wait_terminal_exit(terminal_process, master)
+            # Restore Alice for the independent dirty/export scenarios below.
+            (root / "next-identity").write_text("alice")
+            window.click("Connect Google")
+            until("reauthorized alice", lambda: any(a["identity"]["id"] == "alice" for a in request(root)["accounts"]))
+            window.select_account("alice")
+            window.fill("Mount location", root / "alice-drive")
+            window.check("I understand permanent automatic deletion", True)
+            window.click("Activate account"); wait_account(root, "alice", lambda a: a["mount"] == "Mounted")
+            wait_account(root, "alice", lambda a: not a["checking"] and any(
+                listing["folder_id"] == a["identity"]["root_id"] and listing["state"] == "Complete"
+                and listing["namespace_verified"] for listing in a["listings"]))
+            window.paused(True)
+            # Disconnect deliberately removed Alice's old clean cache. Fetch
+            # and verify this new connection's bytes before editing offline.
+            assert (root / "alice-drive/file.bin").read_bytes() == original
+
+            # Clean GTK path still refuses a real application handle.
+            window.select_account("carol"); window.click("Review disconnect")
+            window.label_contains("Disconnect review", "carol@example.test")
+            window.label_contains("Disconnect review", "Pending uploads: 0")
+            with (root / "carol-drive/file.bin").open("rb"):
+                confirm(); window.label_contains("Action error", "busy")
+                assert (root / "credential-carol").exists()
+                assert (root / "carol-drive/file.bin").read_bytes() == original
+            window.click("Review disconnect"); confirm()
+            until("clean GTK removal", lambda: not any(a["identity"]["id"] == "carol" for a in request(root)["accounts"]))
+            assert not (root / "credential-carol").exists()
+            assert (root / "remote-carol.json").read_bytes() == original_remote["carol"]
+
+            # Dirty offline GTK: explicit export, stale-work rejection, disk/path failures.
+            window.select_account("alice"); window.check("Work offline", True)
+            wait_account(root, "alice", lambda a: a["work_offline"]); save("alice", saved)
+            window.click("Review disconnect"); window.label_contains("Disconnect review", "Pending uploads: 1")
+            confirm(); window.label_contains("Action error", "must be resolved")
+            destination = root / "collision"; destination.mkdir()
+            link = root / "symlink"; link.symlink_to(destination, target_is_directory=True)
+            for destination in (destination, link, link / "nested", root / "missing/export"):
+                window.fill("Disconnect export directory", destination); window.click("Export reviewed pending work")
+                until("export failure is visible", lambda: bool(text(window.find("Action error"))))
+                assert not review_state("alice")["export"]
+                assert (root / "alice-drive/file.bin").read_bytes() == saved
+                assert (root / "credential-alice").exists()
+            (root / "low-space").touch(); destination = root / "disk-full"
+            window.fill("Disconnect export directory", destination); window.click("Export reviewed pending work")
+            window.label_contains("Action error", "space")
+            assert not destination.exists(); (root / "low-space").unlink()
+            destination = root / "old-export"
+            window.fill("Disconnect export directory", destination); window.click("Export reviewed pending work")
+            assert_export(destination, saved); window.label_contains("Disconnect review", str(destination))
+            new_saved = b"new work after export\x00\xfd"; save("alice", new_saved)
+            confirm(); window.label_contains("Action error", "New work")
+            assert (root / "alice-drive/file.bin").read_bytes() == new_saved
+            path = root / "remote-alice.json"; values = json.loads(path.read_text())
+            values["file"]["bytes"] = list(b"GTK concurrent provider bytes")
+            values["file"]["file"]["entry"].update(version="2", content_revision="content-2", size=str(len(b"GTK concurrent provider bytes")))
+            values["file"]["file"]["revision"] = "etag-2"
+            partial = path.with_suffix(".fixture-partial"); partial.write_text(json.dumps(values)); partial.replace(path)
+            remote_alice = path.read_bytes()
+            window.check("Work offline", False); window.click("Sync now")
+            wait_account(root, "alice", lambda a: bool(a["conflicts"]) and not a["checking"])
+            window.check("Work offline", True)
+            window.click("Review disconnect")
+            destination = root / "current-export"
+            window.fill("Disconnect export directory", destination); window.click("Export reviewed pending work")
+            assert assert_export(destination, new_saved)["conflicts"], "GTK conflict export must retain its hold and real local version"
+
+            # A blocked Secret Service call outlasts the ordinary IPC deadline;
+            # close its real window and crash the daemon at a durable staged intent.
+            (root / "hold-credential-removal").touch()
+            window.check(confirmation, True)
+            node = window.find("Disconnect reviewed account")
+            assert node.get_action_iface().do_action(0)
+            until("credential deletion stage entered", lambda: (root / "credential-removal-entered").exists())
+            time.sleep(5.2)
+            assert (root / "credential-alice").exists()
+            held = request(root); assert any(r["identity"]["id"] == "alice" for r in held["disconnect_removals"])
+            assert (root / "bob-drive/file.bin").read_bytes() == original
+            window.close(); assert daemon.poll() is None
+            daemon.kill(); daemon.wait(timeout=TIMEOUT)
+            (root / "hold-credential-removal").unlink()
+            daemon = launch(env, "daemon", log); daemons.append(daemon)
+            until("restart preserves staged identity", lambda: any(r["identity"]["id"] == "alice" for r in request(root)["disconnect_removals"]))
+            wait_account(root, "bob", lambda a: a["mount"] == "Mounted")
+            assert account(root, "alice")["mount"] == "Unmounted"
+            assert (root / "credential-alice").exists(); assert_export(destination, new_saved)
+            process = launch(env, "window", log); processes.append(process)
+            window = Window(process, captures); window.select_account("alice")
+            window.click("Review disconnect"); window.label_contains("Disconnect review", "Interrupted removal")
+            confirm()
+            until("staged GTK removal settles", lambda: not any(a["identity"]["id"] == "alice" for a in request(root)["accounts"]))
+            assert not (root / "credential-alice").exists()
+            assert (root / "credential-bob").exists()
+            assert (root / "bob-drive/file.bin").read_bytes() == original
+            assert (root / "remote-alice.json").read_bytes() == remote_alice
+            assert (root / "remote-bob.json").read_bytes() == original_remote["bob"]
+            window.close()
+
+            # Full TUI: create a conflict through actual mounted save and metadata
+            # check, review the correct identity, export its bytes and confirm.
+            request(root, {"SetOffline": {"account_id": "bob", "offline": True}})
+            save("bob", b"TUI conflict survivor\x00\xfc")
+            path = root / "remote-bob.json"; values = json.loads(path.read_text())
+            values["file"]["bytes"] = list(b"concurrent provider bytes")
+            values["file"]["file"]["entry"].update(version="2", content_revision="content-2", size=str(len(b"concurrent provider bytes")))
+            values["file"]["file"]["revision"] = "etag-2"
+            partial = path.with_suffix(".fixture-partial"); partial.write_text(json.dumps(values)); partial.replace(path)
+            request(root, {"SetOffline": {"account_id": "bob", "offline": False}})
+            request(root, {"SyncNow": {"account_id": "bob"}})
+            wait_account(root, "bob", lambda a: bool(a["conflicts"]) and not a["checking"])
+            request(root, {"SetOffline": {"account_id": "bob", "offline": True}})
+            remote_bob = path.read_bytes()
+            terminal_process, master, expect = terminal("bob")
+            expect("Conflicts: 1"); os.write(master, b"dy")
+            expect("must be resolved")
+            failed_export = root / "tui-collision"; failed_export.mkdir()
+            os.write(master, b"e" + str(failed_export).encode() + b"\r")
+            expect("collision")
+            assert not review_state("bob")["export"]
+            assert (root / "bob-drive/file.bin").read_bytes() == b"TUI conflict survivor\x00\xfc"
+            (root / "low-space").touch()
+            os.write(master, b"e" + str(root / "tui-full").encode() + b"\r")
+            expect("space"); (root / "low-space").unlink()
+            tui_export = root / "tui-conflict-export"
+            os.write(master, b"e" + str(tui_export).encode() + b"\r")
+            expect("Durable recovery export:")
+            recovered = json.loads((tui_export / "manifest.json").read_text())
+            assert recovered["identity"]["id"] == "bob" and recovered["conflicts"]
+            assert any((tui_export / copy["file"]).read_bytes() == b"TUI conflict survivor\x00\xfc" for copy in recovered["contents"])
+            with (root / "bob-drive/file.bin").open("rb"):
+                os.write(master, b"dy"); expect("busy")
+                assert (root / "credential-bob").exists()
+            (root / "fail-credential-removal").touch()
+            os.write(master, b"dy"); expect("locked keyring")
+            os.write(master, b"q"); wait_terminal_exit(terminal_process, master)
+            assert (root / "credential-bob").exists()
+            daemon.send_signal(signal.SIGTERM); assert daemon.wait(timeout=TIMEOUT) == 0
+            daemon = launch(env, "daemon", log); daemons.append(daemon)
+            until("TUI staged removal restart", lambda: any(r["identity"]["id"] == "bob" for r in request(root)["disconnect_removals"]))
+            wait_account(root, "dave", lambda a: a["mount"] == "Mounted")
+            (root / "fail-credential-removal").unlink()
+            terminal_process, master, expect = terminal("bob")
+            expect("Interrupted staged removal")
+            os.write(master, b"dy")
+            until("TUI conflict disconnect", lambda: not any(a["identity"]["id"] == "bob" for a in request(root)["accounts"]))
+            os.write(master, b"q"); wait_terminal_exit(terminal_process, master)
+            assert not (root / "credential-bob").exists(); assert path.read_bytes() == remote_bob
+            assert (root / "credential-dave").exists()
+            assert (root / "dave-drive/file.bin").read_bytes() == original
+            assert (root / "remote-dave.json").read_bytes() == original_remote["dave"]
+            # Clean TUI removal is also an explicit visible d/y confirmation.
+            terminal_process, master, expect = terminal("dave")
+            expect("Pending uploads: 0"); os.write(master, b"dy")
+            until("clean TUI removal", lambda: not request(root)["accounts"])
+            os.write(master, b"q"); wait_terminal_exit(terminal_process, master)
+            daemon.send_signal(signal.SIGTERM); assert daemon.wait(timeout=TIMEOUT) == 0
+    except BaseException:
+        if log_path.exists(): print(log_path.read_text(errors="replace"), file=sys.stderr)
+        raise
+    finally:
+        (root / "hold-credential-removal").unlink(missing_ok=True)
+        # Only UI children may be force-closed. Every daemon, including earlier
+        # instances, is tracked separately and must complete its real safe Quit.
+        for process in reversed(processes):
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try: process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=3)
+        for master in terminals: os.close(master)
+        retained = []
+        for daemon in reversed(daemons):
+            if daemon.poll() is None:
+                try:
+                    request(root, "Quit")
+                    daemon.wait(timeout=TIMEOUT)
+                except (OSError, ConnectionError, AssertionError, subprocess.TimeoutExpired) as error:
+                    retained.append(f"pid={daemon.pid}: {error}")
+        if retained:
+            # The Rust caller keeps this root on failure. Leave the live daemon,
+            # mounts and acknowledged bytes intact for inspection and safe retry.
+            raise AssertionError(f"Safe cleanup refused; daemon(s) and data retained at {root}: {'; '.join(retained)}. Close busy files/directories and retry Quit; no daemon was force-killed.")
+        for identity in ("alice", "bob", "carol", "dave"):
+            mount = root / (identity + "-drive")
+            if os.path.ismount(mount): subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=3)
+    print(f"PASS {backend}: actual GTK/TUI disconnect review, clean/dirty/conflict/offline, busy files, export failures/low space/stale work, blocked keyring, crash/restart and account isolation")
+
+
 assert os.environ.get("SYNCJETTY_TEST_DESKTOP") == "1", "Desktop acceptance requires explicit opt-in"
 assert os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "Desktop acceptance requires a user D-Bus session"
 assert pathlib.Path("/dev/fuse").exists(), "Desktop acceptance requires /dev/fuse and mount permission"
-Atspi.init()
-Atspi.set_timeout(1000, 3000)
 backends = []
-if os.environ.get("WAYLAND_DISPLAY"):
-    backends.append("wayland")
-if os.environ.get("DISPLAY"):
-    backends.append("x11")
+if os.environ.get("WAYLAND_DISPLAY"): backends.append("wayland")
+if os.environ.get("DISPLAY"): backends.append("x11")
 assert backends, "Desktop acceptance requires WAYLAND_DISPLAY and/or DISPLAY; no display was skipped"
-for backend in backends:
-    exercise(backend)
-    conflict_exercise(backend)
+requested = os.environ.get("SYNCJETTY_TEST_BACKEND")
+if requested:
+    assert requested in backends, f"Required {requested} desktop infrastructure unavailable"
+    backends = [requested]
+with accessibility():
+    Atspi.init(); Atspi.set_timeout(1000, 3000)
+    for backend in backends:
+        if os.environ.get("SYNCJETTY_TEST_DISCONNECT") == "1": disconnect_exercise(backend)
+        else: exercise(backend); conflict_exercise(backend)

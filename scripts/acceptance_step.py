@@ -182,7 +182,7 @@ def public_snapshot(raw):
             if copy["completed"] is not None:
                 remote_file(copy["completed"])
 
-    fields(snapshot, ("accounts", "authorizing", "notice", "notifications"))
+    fields(snapshot, ("accounts", "authorizing", "notice", "notifications"), ("disconnect_reviews", "disconnect_removals"))
     notifications = snapshot["notifications"]
     fields(notifications, ("status", "problems"))
     text(notifications["status"])
@@ -199,14 +199,42 @@ def public_snapshot(raw):
             natural(problem["native_id"])
             if problem["native_id"] > 4294967295:
                 raise ValueError("invalid public notification identity")
+    def public_identity(value):
+        fields(value, ("id", "email", "name", "root_id"))
+        for item in value.values():
+            text(item)
+
+    def disconnect_export(value):
+        if value is not None:
+            fields(value, ("destination", "manifest_digest"))
+            text(value["destination"])
+            text(value["manifest_digest"])
+
     boolean(snapshot["authorizing"])
     text(snapshot["notice"], nullable=True)
+    for review in sequence(snapshot.get("disconnect_reviews", [])):
+        fields(review, ("identity", "mount_path", "mount", "pending_uploads", "conflicts",
+                        "namespace_changes", "revision", "export", "removing"))
+        public_identity(review["identity"])
+        text(review["mount_path"])
+        variant_state(review["mount"], ("Unmounted", "Mounting", "Mounted"))
+        for key in ("pending_uploads", "conflicts", "namespace_changes"):
+            natural(review[key])
+        text(review["revision"])
+        disconnect_export(review["export"])
+        boolean(review["removing"])
+    for removal in sequence(snapshot.get("disconnect_removals", [])):
+        fields(removal, ("identity", "revision", "export", "cache_files", "credentials_removed"))
+        public_identity(removal["identity"])
+        text(removal["revision"])
+        disconnect_export(removal["export"])
+        for filename in sequence(removal["cache_files"]):
+            text(filename)
+        boolean(removal["credentials_removed"])
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
                ("work_offline", "paused", "checking", "last_successful_check", "check_error", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
-        fields(account["identity"], ("id", "email", "name", "root_id"))
-        for value in account["identity"].values():
-            text(value)
+        public_identity(account["identity"])
         text(account["mount_path"])
         if type(account["cache_bytes"]) is not int or account["cache_bytes"] < 0:
             raise ValueError("invalid public status cache budget")

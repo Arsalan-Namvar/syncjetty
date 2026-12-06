@@ -250,7 +250,6 @@ def exercise(backend):
             window.check("I understand permanent automatic deletion", True)
             window.click("Activate account")
             s.wait_account(root, identity, lambda a: a["mount"] == "Mounted")
-            control("Browse", account_id=identity, folder_id="root", more=False)
             s.wait_account(root, identity, lambda a: any(l["folder_id"] == "root" and l["state"] == "Complete" for l in a["listings"]))
         mount = root / "alice-drive"
         assert (mount / "file.txt").read_bytes() == b"original bytes"
@@ -463,6 +462,7 @@ def exercise(backend):
                 "runtime": str(root / "runtime"), "state": str(root / "state"),
                 "session_bus": env["DBUS_SESSION_BUS_ADDRESS"], "fixture": s.EXE}, indent=2))
             raise RetainedDaemonError(f"Safe Quit refused or timed out; retained live daemon(s) and mounted work: {evidence}")
+        s.stop_fixture_trays(env)
         for identity in ("alice", "bob"):
             path = root / (identity + "-drive")
             if os.path.ismount(path): subprocess.run(["fusermount3", "-u", str(path)], check=True, timeout=3)

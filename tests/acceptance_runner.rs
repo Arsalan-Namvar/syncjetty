@@ -31,12 +31,16 @@ fn account_snapshot() -> Snapshot {
         baseline: Some(remote.clone()), entry: entry.clone(), committed_generation: 1,
         attempt_generation: Some(2), write_denied: true,
     };
+    let identity = Identity {
+        id: "account-1".into(), email: "test@example.invalid".into(),
+        name: "Dedicated test".into(), root_id: "root".into(),
+    };
+    let export = syncjetty::DisconnectExport {
+        destination: "/private/recovery".into(), manifest_digest: "manifest-digest".into(),
+    };
     Snapshot {
         accounts: vec![Account {
-            identity: Identity {
-                id: "account-1".into(), email: "test@example.invalid".into(),
-                name: "Dedicated test".into(), root_id: "root".into(),
-            },
+            identity: identity.clone(),
             mount_path: "/private/test-drive".into(), cache_bytes: 1024,
             activated: true, needs_reconnect: false, work_offline: false, mount: MountState::Unmounted,
             paused: false, checking: false, last_successful_check: None, check_error: None,
@@ -115,6 +119,16 @@ fn account_snapshot() -> Snapshot {
                 },
             ],
         },
+        disconnect_reviews: vec![syncjetty::DisconnectReview {
+            identity: identity.clone(), mount_path: "/private/test-drive".into(),
+            mount: MountState::Failed("Busy files retain the drive".into()),
+            pending_uploads: 2, conflicts: 1, namespace_changes: 1,
+            revision: "disconnect-revision".into(), export: Some(export.clone()), removing: true,
+        }],
+        disconnect_removals: vec![syncjetty::DisconnectRemoval {
+            identity, revision: "disconnect-revision".into(), export: Some(export),
+            cache_files: vec!["pending-content".into()], credentials_removed: false,
+        }],
     }
 }
 

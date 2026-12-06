@@ -1735,6 +1735,26 @@ impl CredentialStore for SecretService {
         secret_tool(&["store", "--label=Syncjetty Google Drive", "application", "syncjetty", "account", account], Some(&credentials.refresh_token))?;
         Ok(())
     }
+
+    fn remove(&self, account: &str) -> anyhow::Result<()> {
+        use gtk::{gio, glib::{self, variant::ToVariant}};
+        validate_account(account)?;
+        // SearchItems distinguishes an already-removed credential from a locked
+        // or unavailable service; secret-tool's exit status cannot do that.
+        let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+            .map_err(|_| anyhow::anyhow!("Cannot reach the desktop Secret Service; account removal remains staged"))?;
+        let attributes = HashMap::from([("application", "syncjetty"), ("account", account)]);
+        let items = connection.call_sync(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems", Some(&(attributes,).to_variant()), None::<&glib::VariantTy>, gio::DBusCallFlags::NONE, 30_000, None::<&gio::Cancellable>)
+            .map_err(|_| anyhow::anyhow!("Secret Service search failed; unlock the keyring and retry disconnect"))?;
+        anyhow::ensure!(items.n_children() == 2 && items.child_value(1).n_children() == 0, "Selected credentials are locked; unlock the keyring and retry disconnect");
+        for item in items.child_value(0).iter() {
+            let path = item.str().ok_or_else(|| anyhow::anyhow!("Invalid Secret Service item identity"))?;
+            let response = connection.call_sync(Some("org.freedesktop.secrets"), path, "org.freedesktop.Secret.Item", "Delete", None::<&glib::Variant>, None::<&glib::VariantTy>, gio::DBusCallFlags::NONE, 30_000, None::<&gio::Cancellable>)
+                .map_err(|_| anyhow::anyhow!("Secret Service removal did not finish; account remains staged, retry disconnect"))?;
+            anyhow::ensure!(response.n_children() == 1 && response.child_value(0).str() == Some("/"), "Keyring requires approval; unlock it and retry disconnect. Cached contents remain retained");
+        }
+        Ok(())
+    }
 }
 
 fn validate_account(account: &str) -> anyhow::Result<()> {

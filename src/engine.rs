@@ -25,6 +25,8 @@ mod cache;
 mod pins;
 #[path = "search.rs"]
 mod search;
+#[path = "disconnect.rs"]
+mod disconnect;
 use discovery::{apply_observations, reconcile_observed_entry};
 
 pub(crate) fn filesystem_error(error: anyhow::Error) -> i32 { uploads::filesystem_errno(error) }
@@ -65,6 +67,7 @@ struct AccountLocks {
     cycle: Mutex<Option<tokio::time::Instant>>,
     pins: Mutex<()>,
     explicit_check: std::sync::atomic::AtomicBool,
+    disconnect: Mutex<()>,
 }
 
 struct Shared {
@@ -77,7 +80,7 @@ struct Shared {
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     transfers: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     stopping: std::sync::atomic::AtomicBool,
-    work: StdMutex<usize>,
+    work: StdMutex<Admission>,
     idle: tokio::sync::Notify,
     quit: Mutex<()>,
     stopped: CancellationToken,
@@ -99,20 +102,31 @@ impl Drop for StorageOpenGuard {
     fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
 }
 
+#[derive(Default)]
+struct Admission {
+    active: usize,
+    accounts: HashMap<String, usize>,
+    fenced: HashSet<String>,
+    removed: HashMap<String, u64>,
+}
+
 /// Admission and shutdown share the counter lock: shutdown cannot miss work
 /// between its policy check and its registration, including queued tasks.
-struct WorkGuard(Arc<Shared>);
+struct WorkGuard(Arc<Shared>, Option<String>);
 impl Clone for WorkGuard {
     fn clone(&self) -> Self {
-        *self.0.work.lock().unwrap() += 1;
-        Self(self.0.clone())
+        let mut active = self.0.work.lock().unwrap();
+        active.active += 1;
+        if let Some(account) = &self.1 { *active.accounts.entry(account.clone()).or_default() += 1; }
+        Self(self.0.clone(), self.1.clone())
     }
 }
 impl Drop for WorkGuard {
     fn drop(&mut self) {
         let mut active = self.0.work.lock().unwrap();
-        *active -= 1;
-        if *active == 0 { self.0.idle.notify_one(); }
+        active.active -= 1;
+        if let Some(account) = &self.1 { *active.accounts.get_mut(account).unwrap() -= 1; }
+        self.0.idle.notify_waiters();
     }
 }
 
@@ -149,11 +163,17 @@ impl State {
 }
 
 impl Engine {
-    fn admit_work(&self) -> Result<WorkGuard> {
+    fn admit_work(&self) -> Result<WorkGuard> { self.admit_scoped_work(None) }
+
+    fn admit_account_work(&self, account: &str) -> Result<WorkGuard> { self.admit_scoped_work(Some(account)) }
+
+    fn admit_scoped_work(&self, account: Option<&str>) -> Result<WorkGuard> {
         let mut active = self.0.work.lock().unwrap();
         anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine is stopping; no new work accepted. Pending contents and conflicts are retained.");
-        *active += 1;
-        Ok(WorkGuard(self.0.clone()))
+        anyhow::ensure!(!account.is_some_and(|id| active.fenced.contains(id)), "Account disconnect is fenced; pending contents are retained. Finish or retry disconnect before using this account.");
+        active.active += 1;
+        if let Some(account) = account { *active.accounts.entry(account.into()).or_default() += 1; }
+        Ok(WorkGuard(self.0.clone(), account.map(str::to_owned)))
     }
 
     pub(crate) async fn stopped(&self) { self.0.stopped.cancelled().await; }
@@ -266,7 +286,8 @@ impl Engine {
         let metadata = fs::symlink_metadata(&cache)?;
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
-        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(0), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
+        let fenced = state.snapshot.disconnect_removals.iter().map(|removal| removal.identity.id.clone()).collect();
+        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(Admission { fenced, ..Default::default() }), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
         engine.recover_cache()?;
         Ok(engine)
     }
@@ -279,7 +300,12 @@ impl Engine {
             tokio::spawn(async move { engine.shutdown_checked().await }).await??;
             return Ok(self.0.state.lock().await.snapshot.clone());
         }
-        let _work = if matches!(command, Command::Snapshot) { None } else { Some(self.admit_work()?) };
+        if matches!(command, Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. }) {
+            let work = self.admit_work()?;
+            let engine = self.clone();
+            return tokio::spawn(async move { let _work = work; engine.disconnect_control(command).await }).await?;
+        }
+        let _work = if matches!(command, Command::Snapshot) { None } else { Some(self.admit_scoped_work(disconnect::command_account(&command))?) };
         let _publication = if matches!(command, Command::Cancel | Command::Connect { .. }) {
             Some(self.0.publication.lock().await)
         } else { None };
@@ -294,6 +320,7 @@ impl Engine {
         let reveal = matches!(&command, Command::Reveal { .. });
         let mut state = self.0.state.lock().await;
         match command {
+            Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. } => unreachable!("handled by owned disconnect operation"),
             Command::OpenNativePath { path } => {
                 let work = _work.as_ref().unwrap().clone();
                 drop(state);
@@ -508,8 +535,9 @@ impl Engine {
                 state.snapshot.notice = Some("Complete authorization in the system browser; Esc cancels".into());
                 state.persist()?;
                 let work = _work.as_ref().unwrap().clone();
+                let removed = self.0.work.lock().unwrap().removed.clone();
                 let engine = self.clone();
-                tokio::spawn(async move { engine.authorize(generation, cancel, reconnect, work).await; });
+                tokio::spawn(async move { engine.authorize(generation, cancel, reconnect, work, removed).await; });
             },
             Command::Activate { account_id, mount_path, cache_bytes, accept_deletion } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -579,7 +607,7 @@ impl Engine {
     }
 
     async fn resolve_name_owned(&self, account: String, entry: String, reviewed: Option<Entry>, name: Option<String>, destination: Option<PathBuf>) -> Result<()> {
-        let work = self.admit_work()?;
+        let work = self.admit_account_work(&account)?;
         let engine = self.clone();
         tokio::spawn(async move {
             let _work = work;
@@ -706,7 +734,7 @@ impl Engine {
         Ok(())
     }
 
-    async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>, work: WorkGuard) {
+    async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>, _work: WorkGuard, removed: HashMap<String, u64>) {
         let authorization = self.0.dependencies.drive.authorize(cancel.clone());
         let authorized = match &reconnect {
             // Authorization must bypass the auth pause it is repairing, but
@@ -722,6 +750,8 @@ impl Engine {
         let result = async {
             let (identity, credentials) = authorized?;
             anyhow::ensure!(!identity.id.is_empty() && !identity.root_id.is_empty() && !identity.email.is_empty(), "Google returned incomplete account identity");
+            anyhow::ensure!(!self.0.work.lock().unwrap().fenced.contains(&identity.id), "This account has a staged disconnect; finish removal before connecting it again");
+            anyhow::ensure!(removed.get(&identity.id) == self.0.work.lock().unwrap().removed.get(&identity.id), "This account was disconnected during browser authorization; start a fresh connection explicitly");
             let locks = self.account_locks(&identity.id);
             let _credentials = locks.credentials.lock().await;
             if let Some(id) = &reconnect {
@@ -730,6 +760,8 @@ impl Engine {
             if cancel.is_cancelled() { bail!("Authorization cancelled"); }
             {
                 let state = self.0.state.lock().await;
+                anyhow::ensure!(!self.0.work.lock().unwrap().fenced.contains(&identity.id), "This account has a staged disconnect; finish removal before connecting it again");
+                anyhow::ensure!(removed.get(&identity.id) == self.0.work.lock().unwrap().removed.get(&identity.id), "This account was disconnected during browser authorization; start a fresh connection explicitly");
                 anyhow::ensure!(!state.snapshot.accounts.iter().any(|account| account.identity.id == identity.id && account.work_offline), "Authorization completed while working offline; turn online and reconnect again");
             }
             let store = self.0.dependencies.credentials.clone();
@@ -747,7 +779,7 @@ impl Engine {
                 account.identity = identity;
                 account.needs_reconnect = false;
                 if account.activated && !account.paused && !account.work_offline { account.checking = true; }
-                if account.activated { self.enqueue_sync(account.identity.id.clone(), work.clone()); }
+                if account.activated { self.enqueue_sync(account.identity.id.clone(), self.admit_account_work(&account.identity.id)?); }
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
                 state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, paused: false, checking: false, last_successful_check: None, check_error: None, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
@@ -1093,6 +1125,7 @@ mod request_policy_tests {
     impl CredentialStore for UnusedCredentials {
         fn load(&self, _: &str) -> Result<Credentials> { unreachable!("Scoped adapter regression does not load credentials") }
         fn save(&self, _: &str, _: &Credentials) -> Result<()> { unreachable!("Scoped adapter regression does not save credentials") }
+        fn remove(&self, _: &str) -> Result<()> { unreachable!("Scoped adapter regression does not remove credentials") }
     }
 
     #[tokio::test]

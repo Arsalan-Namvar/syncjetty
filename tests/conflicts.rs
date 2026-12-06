@@ -25,6 +25,7 @@ const FOLDER_REFRESH: usize = 6;
 
 struct Vault;
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Stateless conflict fixture does not support account removal") }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> { Ok(credentials(id)) }
     fn save(&self, _: &str, _: &Credentials) -> anyhow::Result<()> { Ok(()) }
 }

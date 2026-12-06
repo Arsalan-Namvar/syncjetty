@@ -28,8 +28,12 @@ class LiveAcceptanceTests(unittest.TestCase):
         self.binary.chmod(0o700)
 
     def cli(self, *args):
+        # These private daemon/process tests do not exercise desktop surfaces.
+        env = dict(os.environ)
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        env.pop("DBUS_STARTER_ADDRESS", None)
         return subprocess.run([sys.executable, str(HARNESS), "--session", str(self.session), *args],
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True, timeout=5, env=env)
 
     def init(self):
         result = self.cli("init", "--binary", str(self.binary), "--kind", "controlled-adapter")

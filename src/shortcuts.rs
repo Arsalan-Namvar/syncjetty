@@ -18,7 +18,7 @@ fn cycle() -> anyhow::Error {
 
 impl Engine {
     pub(crate) async fn shortcut_portal_target(&self, account_id: &str, source: &str) -> Result<Entry> {
-        let _work = self.admit_work()?;
+        let _work = self.admit_account_work(account_id)?;
         self.resolve_shortcut(account_id, source).await
     }
 

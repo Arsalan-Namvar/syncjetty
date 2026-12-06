@@ -16,7 +16,7 @@ impl Engine {
         entry_id: &str,
         pinned: bool,
     ) -> Result<()> {
-        let work = self.admit_work()?;
+        let work = self.admit_account_work(account_id)?;
         {
             let mut state = self.0.state.lock().await;
             anyhow::ensure!(

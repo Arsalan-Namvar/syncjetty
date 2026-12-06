@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct Secrets(Mutex<HashMap<String, Credentials>>);
 impl CredentialStore for Secrets {
+    fn remove(&self, id: &str) -> anyhow::Result<()> { self.0.lock().unwrap().remove(id); Ok(()) }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> { self.0.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("locked")) }
     fn save(&self, id: &str, value: &Credentials) -> anyhow::Result<()> { self.0.lock().unwrap().insert(id.into(), value.clone()); Ok(()) }
 }
@@ -109,6 +110,7 @@ struct DelayedSecrets {
     delay: AtomicBool,
 }
 impl CredentialStore for DelayedSecrets {
+    fn remove(&self, id: &str) -> anyhow::Result<()> { self.values.lock().unwrap().remove(id); Ok(()) }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> {
         self.values.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("absent"))
     }

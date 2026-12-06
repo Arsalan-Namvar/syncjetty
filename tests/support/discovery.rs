@@ -9,6 +9,7 @@ pub const LOCAL: &[u8] = b"durably saved local bytes\0\xfd\n";
 
 pub struct Vault;
 impl CredentialStore for Vault {
+    fn remove(&self, _: &str) -> anyhow::Result<()> { anyhow::bail!("Stateless discovery fixture does not support account removal") }
     fn load(&self, _: &str) -> anyhow::Result<Credentials> { Ok(credentials()) }
     fn save(&self, _: &str, _: &Credentials) -> anyhow::Result<()> { Ok(()) }
 }

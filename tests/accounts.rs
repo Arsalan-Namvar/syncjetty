@@ -16,6 +16,7 @@ const IDS: [&str; 4] = ["alice", "bob", "carol", "dave"];
 #[derive(Default)]
 struct Vault(Mutex<BTreeMap<String, Credentials>>);
 impl CredentialStore for Vault {
+    fn remove(&self, id: &str) -> anyhow::Result<()> { self.0.lock().unwrap().remove(id); Ok(()) }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> {
         self.0.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("Missing credentials for {id}"))
     }

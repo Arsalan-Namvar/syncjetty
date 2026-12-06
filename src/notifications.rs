@@ -37,6 +37,9 @@ pub(crate) fn reconcile(snapshot: &mut Snapshot) {
     }
     let mut problems = Vec::new();
     for a in &snapshot.accounts {
+        // A staged removal has safely unmounted and fenced this account. Its
+        // retained state is recovery evidence, not newly actionable work.
+        if snapshot.disconnect_removals.iter().any(|removal| removal.identity.id == a.identity.id) { continue; }
         let mut previous = previous.remove(&a.identity.id).unwrap_or_default();
         let mut add = |kind: &str, entry: Option<&str>, reason: &str| {
             let key = serde_json::to_string(&(&a.identity.id, kind, entry)).unwrap();

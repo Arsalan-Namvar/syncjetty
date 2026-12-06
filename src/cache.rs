@@ -15,8 +15,8 @@ impl Drop for Reservation {
     fn drop(&mut self) { self.total.fetch_sub(self.bytes, Ordering::SeqCst); }
 }
 
-struct Copy {
-    name: String,
+pub(super) struct Copy {
+    pub(super) name: String,
     entry: String,
     bytes: u64,
     protected: bool,
@@ -47,7 +47,7 @@ fn pinned(account: &Account, id: &str) -> bool {
 }
 
 impl Engine {
-    fn copies(&self, account: &Account, opened: &HashSet<(u64, u64)>) -> Result<Vec<Copy>> {
+    pub(super) fn copies(&self, account: &Account, opened: &HashSet<(u64, u64)>) -> Result<Vec<Copy>> {
         let mut copies = HashMap::new();
         let mut add = |name: String, entry: &str, protected: bool| -> Result<()> {
             if name.is_empty() { return Ok(()); } // Shortcut journals contain metadata, not content.
@@ -152,6 +152,7 @@ impl Engine {
     }
 
     fn evict_locked(&self, state: &mut State, account_id: &str, target: u64, exclude: Option<&str>) -> Result<()> {
+        if state.snapshot.disconnect_removals.iter().any(|removal| removal.identity.id == account_id) { return Ok(()); }
         let opened = self.opened_cache_inodes()?;
         let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
         let mut copies = self.copies(account, &opened)?;
@@ -190,7 +191,7 @@ impl Engine {
     }
 
     pub(crate) fn enqueue_cache_trim(&self, account: String) {
-        let Ok(work) = self.admit_work() else { return; };
+        let Ok(work) = self.admit_account_work(&account) else { return; };
         let engine = self.clone();
         tokio::spawn(async move {
             let _work = work;

@@ -20,6 +20,7 @@ const PINNED: &[u8] = b"pinned shortcut target\0\xfc\n";
 #[derive(Default)]
 struct Vault(Mutex<BTreeMap<String, Credentials>>);
 impl CredentialStore for Vault {
+    fn remove(&self, id: &str) -> anyhow::Result<()> { self.0.lock().unwrap().remove(id); Ok(()) }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> {
         self.0.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("credentials unavailable"))
     }
@@ -31,6 +32,10 @@ impl CredentialStore for Vault {
 
 struct PersistentVault(PathBuf);
 impl CredentialStore for PersistentVault {
+    fn remove(&self, id: &str) -> anyhow::Result<()> {
+        match std::fs::remove_file(self.0.join(format!("{id}.json"))) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+        std::fs::File::open(&self.0)?.sync_all()?; Ok(())
+    }
     fn load(&self, id: &str) -> anyhow::Result<Credentials> {
         let (access_token, refresh_token) = serde_json::from_slice::<(String, String)>(&std::fs::read(self.0.join(format!("{id}.json")))?)?;
         Ok(Credentials { access_token, refresh_token })

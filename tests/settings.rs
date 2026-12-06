@@ -5,6 +5,15 @@ use tokio_util::sync::CancellationToken;
 
 struct Vault(PathBuf);
 impl CredentialStore for Vault {
+    fn remove(&self, account: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.0.join("fail-credential-removal").exists(), "controlled locked keyring; selected account stays staged");
+        if self.0.join("hold-credential-removal").exists() {
+            std::fs::write(self.0.join("credential-removal-entered"), account)?;
+            while self.0.join("hold-credential-removal").exists() { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        }
+        match std::fs::remove_file(self.0.join(format!("credential-{account}"))) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+        std::fs::File::open(&self.0)?.sync_all()?; Ok(())
+    }
     fn load(&self, account: &str) -> anyhow::Result<Credentials> {
         std::fs::read(self.0.join(format!("credential-{account}")))?;
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })

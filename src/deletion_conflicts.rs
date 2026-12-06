@@ -3,7 +3,7 @@ use super::conflicts::{atomic_install, digest_file, durable_copy, publish_resolv
 
 impl Engine {
     pub(super) async fn deletion_conflict_owned(&self, account: String, entry: String, resolution: Option<(DeletionReview, DeletionChoice)>) -> Result<()> {
-        let work = self.admit_work()?;
+        let work = self.admit_account_work(&account)?;
         let engine = self.clone();
         tokio::spawn(async move {
             let _work = work;

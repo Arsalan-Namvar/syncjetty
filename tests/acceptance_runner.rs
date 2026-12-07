@@ -100,6 +100,7 @@ fn account_snapshot() -> Snapshot {
             }],
         }],
         authorizing: false, notice: None,
+        drive_presentation_error: None, drive_unmount_errors: Default::default(),
         notifications: syncjetty::notifications::DeliveryState {
             status: "Desktop notifications available".into(),
             problems: vec![

@@ -49,6 +49,9 @@ pub(crate) fn reconcile(snapshot: &mut Snapshot) {
         };
         if a.needs_reconnect { add("authentication", None, "Google authorization needs reconnection. Pending work is preserved."); }
         if a.activated && matches!(a.mount, MountState::Failed(_)) { add("mount", None, "The streamed drive could not mount. Review the approved mount location and FUSE permissions, then retry mounting this account."); }
+        if snapshot.drive_unmount_errors.contains_key(&a.identity.id) {
+            add("unmount", None, "Safe unmount was refused. Close this account's open files, working directories and storage opener, then retry Unmount. The drive and pending contents remain available; review account status for the exact reason.");
+        }
         for conflict in &a.conflicts { add("conflict", Some(&conflict.entry_id), "Incompatible local and Drive changes need an explicit choice. Both states remain held."); }
         for upload in &a.uploads {
             if upload.write_denied || matches!(upload.state, UploadState::Failed(_)) {

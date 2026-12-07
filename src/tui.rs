@@ -888,8 +888,10 @@ fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     if let Some(error) = &view.error { wrap(&mut lines, &format!("Error: {error}"), width); }
     if let Some(notice) = &view.snapshot.notice { wrap(&mut lines, &format!("Daemon notice: {notice}"), width); }
     wrap(&mut lines, &format!("Desktop notifications: {} ({} pending problems; dismissal never resolves work)", view.snapshot.notifications.status, view.snapshot.notifications.problems.len()), width);
+    if let Some(error) = &view.snapshot.drive_presentation_error { wrap(&mut lines, &format!("Desktop devices: {error}"), width); }
     wrap(&mut lines, "Controls target selected account: b Pause/Resume | s Sync now (metadata even paused) | o Work offline/online | r browser reconnect | M mount | U safe unmount | B cache budget | E clean cache | c add account", width);
     if let Some(account) = view.account() {
+        if let Some(error) = view.snapshot.drive_unmount_errors.get(&account.identity.id) { wrap(&mut lines, error, width); }
         wrap(&mut lines, &format!("Selected account {}/{}: {} | stable ID: {}", view.account + 1, view.snapshot.accounts.len(), account.identity.email, account.identity.id), width);
     }
     if view.snapshot.authorizing { wrap(&mut lines, "Authorizing: finish sign-in in your browser. Close overview, then Esc to cancel.", width); }

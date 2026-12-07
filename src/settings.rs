@@ -557,7 +557,11 @@ impl Window {
             *self.identities.borrow_mut() = identities;
             if let Some(index) = index { self.accounts.select_row(self.accounts.row_at_index(index as i32).as_ref()); }
         }
-        self.notice.set_text(snapshot.notice.as_deref().unwrap_or(if snapshot.authorizing { "Complete sign-in in your browser, or cancel sign-in." } else if snapshot.accounts.is_empty() { "No connected accounts. Connect Google to begin." } else { "" }));
+        let notice = snapshot.notice.as_deref().unwrap_or(if snapshot.authorizing { "Complete sign-in in your browser, or cancel sign-in." } else if snapshot.accounts.is_empty() { "No connected accounts. Connect Google to begin." } else { "" });
+        self.notice.set_text(&match &snapshot.drive_presentation_error { Some(error) => format!("{notice}\nDesktop devices: {error}"), None => notice.into() });
+        if let Some(error) = self.selected.borrow().as_ref().and_then(|id| snapshot.drive_unmount_errors.get(id)) {
+            self.notice.set_text(&format!("{}\n{error}", self.notice.text()));
+        }
         let enabled = self.ready.get() && !self.busy.get();
         self.connect.set_sensitive(enabled && !snapshot.authorizing && snapshot.accounts.len() < 4);
         self.cancel.set_sensitive(enabled && snapshot.authorizing);

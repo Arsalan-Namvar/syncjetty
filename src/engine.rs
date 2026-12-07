@@ -254,6 +254,8 @@ impl Engine {
             }
         };
         snapshot.authorizing = false;
+        snapshot.drive_presentation_error = None;
+        snapshot.drive_unmount_errors.clear();
         for account in &mut snapshot.accounts {
             account.mount = MountState::Unmounted;
             if account.checking {

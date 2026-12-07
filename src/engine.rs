@@ -94,6 +94,7 @@ struct MountedSession {
     session: fuser::BackgroundSession,
     namespace: Arc<StdMutex<crate::filesystem::Namespace>>,
     root_identity: (u64, u64),
+    mount_id: u64,
     storage_opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -305,6 +306,11 @@ impl Engine {
             let engine = self.clone();
             return tokio::spawn(async move { let _work = work; engine.disconnect_control(command).await }).await?;
         }
+        // Mount must not lose a retry while another lifecycle operation owns
+        // the lock. Snapshot stays nonblocking during those operations.
+        let _mount_lifecycle = if matches!(command, Command::Mount { .. }) { Some(self.0.lifecycle.lock().await) } else { None };
+        if _mount_lifecycle.is_some() { self.reconcile_mounts_locked().await?; }
+        else { self.reconcile_mounts().await?; }
         let _work = if matches!(command, Command::Snapshot) { None } else { Some(self.admit_scoped_work(disconnect::command_account(&command))?) };
         let _publication = if matches!(command, Command::Cancel | Command::Connect { .. }) {
             Some(self.0.publication.lock().await)

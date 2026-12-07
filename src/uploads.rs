@@ -16,6 +16,9 @@ impl Engine {
                 let Some(engine) = weak.upgrade() else { break; };
                 if engine.0.stopped.is_cancelled() { break; }
                 if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { continue; }
+                if let Err(error) = engine.reconcile_mounts().await {
+                    eprintln!("syncjetty: Cannot reconcile streamed drives: {error:#}");
+                }
                 let ids = engine.0.state.lock().await.snapshot.accounts.iter().filter(|a| a.activated).map(|a| a.identity.id.clone()).collect::<Vec<_>>();
                 for id in ids {
                     let Ok(work) = engine.admit_account_work(&id) else { continue; };

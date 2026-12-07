@@ -75,6 +75,7 @@ struct Cloud {
     failures: Mutex<BTreeMap<(String, String), ProviderError>>,
     incremental: Mutex<BTreeMap<String, Vec<String>>>,
     download_gate: Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    refresh_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 impl Default for Cloud {
     fn default() -> Self {
@@ -109,7 +110,7 @@ impl Default for Cloud {
                 });
             }
         }
-        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), incremental: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None) }
+        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), incremental: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None), refresh_gate: Mutex::new(None) }
     }
 }
 impl Cloud {
@@ -154,7 +155,15 @@ impl Drive for Cloud {
         let id = match self.authorizations.fetch_add(1, Ordering::SeqCst) { 0 => "alice", 1 => "bob", _ => return Err(ProviderError::InvalidResponse) };
         Ok((Identity { id: id.into(), name: id.into(), email: format!("{id}@example.test"), root_id: "root".into() }, Credentials { access_token: id.into(), refresh_token: id.into() }))
     }
-    async fn refresh(&self, c: &Credentials) -> Result<Credentials, ProviderError> { self.id(c)?; Ok(c.clone()) }
+    async fn refresh(&self, c: &Credentials) -> Result<Credentials, ProviderError> {
+        self.id(c)?;
+        let gate = self.refresh_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        Ok(c.clone())
+    }
     async fn verify_scope(&self, c: &Credentials, folder: &str) -> Result<(), ProviderError> {
         if self.inspect(c, folder).await?.entry.is_folder() { Ok(()) } else { Err(ProviderError::InvalidResponse) }
     }
@@ -1131,12 +1140,24 @@ async fn overlapping_folder_file_and_shortcut_pins_release_only_their_own_retent
     pin(&engine, "alice", "alpha", true).await;
     tokio::time::timeout(Duration::from_secs(2), engine.command(Command::PinShortcut { account_id: "alice".into(), entry_id: "keep-link".into(), pinned: true })).await.expect("shortcut pin controls must not wait for downloads").unwrap();
     wait(&engine, |snapshot| ["project", "alpha", "keep-link"].iter().all(|id| matches!(pin_state(snapshot, "alice", id), Some(PinState::Available { .. })))).await;
+    engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.refresh_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let resolving = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.command(Command::ResolveShortcut { account_id: "alice".into(), entry_id: "keep-link".into() }).await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await.unwrap();
     offline(&engine, "alice", true).await;
+    release.notify_one();
+    assert!(tokio::time::timeout(Duration::from_secs(3), resolving).await.unwrap().unwrap().is_err(), "the offline switch must stop the next provider phase");
     pin(&engine, "alice", "project", false).await;
     let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
     assert!(pin_state(&snapshot, "alice", "project").is_none());
     assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })));
     assert!(matches!(pin_state(&snapshot, "alice", "keep-link"), Some(PinState::Available { .. })));
+    assert!(!account(&snapshot, "alice").shortcut_errors.contains_key("keep-link"), "an offline policy refusal must not invalidate a previously resolved shortcut");
     assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
     assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);
     assert_eq!(read(mount.join("keep-link/nested/beta.bin")).await.unwrap(), BETA);

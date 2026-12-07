@@ -16,6 +16,24 @@ fn mountinfo_path(path: &Path) -> Vec<u8> {
     encoded
 }
 
+fn kernel_mount_id(path: &Path, identity: (u64, u64)) -> Result<u64> {
+    let encoded = mountinfo_path(path);
+    let device = format!("{}:{}", libc::major(identity.0), libc::minor(identity.0));
+    let mounts = fs::read("/proc/self/mountinfo").context("Read mounted drive identity")?;
+    let mut matched = None;
+    for line in mounts.split(|byte| *byte == b'\n') {
+        let mut fields = line.split(|byte| *byte == b' ');
+        let id = fields.next().unwrap_or_default();
+        let mounted_device = fields.nth(1);
+        let root = fields.next();
+        if fields.next() != Some(encoded.as_slice()) { continue; }
+        anyhow::ensure!(matched.is_none(), "Multiple mounts occupy the account location; refusing ambiguous ownership");
+        anyhow::ensure!(mounted_device == Some(device.as_bytes()) && root == Some(b"/"), "Account mount location is occupied by a different filesystem");
+        matched = Some(std::str::from_utf8(id)?.parse()?);
+    }
+    matched.context("Streamed mount disappeared before its identity could be recorded")
+}
+
 async fn recover_disconnected_mount(account: &Account) -> Result<()> {
     let path = &account.mount_path;
     anyhow::ensure!(account.activated && account.mount_identity.is_some(), "Only approved account mounts can be recovered");
@@ -64,6 +82,43 @@ async fn recover_disconnected_mount(account: &Account) -> Result<()> {
 }
 
 impl Engine {
+    pub(super) async fn reconcile_mounts(&self) -> Result<()> {
+        // Snapshot polling must remain available while mounting or an opener is
+        // handing off. Those lifecycle owners publish their own final outcome.
+        let Ok(_lifecycle) = self.0.lifecycle.try_lock() else { return Ok(()); };
+        self.reconcile_mounts_locked().await
+    }
+
+    pub(super) async fn reconcile_mounts_locked(&self) -> Result<()> {
+        if self.0.mounts.lock().unwrap().is_empty() { return Ok(()); }
+        let mounts = fs::read("/proc/self/mountinfo").context("Reconcile streamed drive availability")?;
+        let live = mounts.split(|byte| *byte == b'\n').filter_map(|line| {
+            std::str::from_utf8(line.split(|byte| *byte == b' ').next()?).ok()?.parse::<u64>().ok()
+        }).collect::<HashSet<_>>();
+        let mut state = self.0.state.lock().await;
+        let retired = {
+            let mut sessions = self.0.mounts.lock().unwrap();
+            let ids = sessions.iter().filter(|(_, mount)| !live.contains(&mount.mount_id)).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            ids.into_iter().map(|id| { let mount = sessions.remove(&id).unwrap(); (id, mount) }).collect::<Vec<_>>()
+        };
+        if retired.is_empty() { return Ok(()); }
+        for (id, _) in &retired {
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|account| &account.identity.id == id) {
+                account.mount = MountState::Unmounted;
+            }
+        }
+        // Publish before awaiting cleanup: a cancelled Snapshot caller must not
+        // leave Mounted behind after its obsolete session was removed.
+        let persisted = state.persist();
+        drop(state);
+        for (_, mount) in retired {
+            // fuser's mount guard checks its original FUSE fd on drop, so this
+            // does not unmount a replacement filesystem at the old path.
+            let _ = tokio::task::spawn_blocking(move || mount.session.join()).await;
+        }
+        persisted
+    }
+
     pub(super) fn enqueue_mount(&self, account_id: String, work: WorkGuard) {
         let engine = self.clone();
         tokio::spawn(async move { let _work = work; engine.mount_account(&account_id).await; });
@@ -96,12 +151,14 @@ impl Engine {
             let namespace = Arc::new(StdMutex::new(crate::filesystem::Namespace::default()));
             let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id, namespace.clone());
             let mounted_path = path.clone();
-            let (session, root_identity) = tokio::task::spawn_blocking(move || {
+            let (session, root_identity, mount_id) = tokio::task::spawn_blocking(move || {
                 let session = fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])?;
-                let metadata = fs::symlink_metadata(mounted_path)?;
-                Ok::<_, anyhow::Error>((session, (metadata.dev(), metadata.ino())))
+                let metadata = fs::symlink_metadata(&mounted_path)?;
+                let root_identity = (metadata.dev(), metadata.ino());
+                let mount_id = kernel_mount_id(&mounted_path, root_identity)?;
+                Ok::<_, anyhow::Error>((session, root_identity, mount_id))
             }).await??;
-            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, mount_id, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
             Ok::<_, anyhow::Error>(())
         }.await;
         let mut state = self.0.state.lock().await;
@@ -123,6 +180,12 @@ impl Engine {
         state.persist().is_ok()
     }
     pub(super) async fn unmount_locked(&self, id: &str) -> bool {
+        if let Err(error) = self.reconcile_mounts_locked().await {
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some(format!("Cannot reconcile account {id} before safe unmount: {error:#}"));
+            let _ = state.persist();
+            return false;
+        }
         let path = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).map(|a| a.mount_path.clone());
         if !self.0.mounts.lock().unwrap().contains_key(id) {
             let account = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == id).cloned();
@@ -144,6 +207,13 @@ impl Engine {
             return false;
         }
         let Some(path) = path else { return false; };
+        let expected = self.0.mounts.lock().unwrap().get(id).map(|mount| (mount.root_identity, mount.mount_id)).unwrap();
+        if kernel_mount_id(&path, expected.0).ok() != Some(expected.1) {
+            let mut state = self.0.state.lock().await;
+            state.snapshot.notice = Some(format!("Cannot unmount account {id}: its mount location changed; refusing to remove unrelated storage. Restore the account mount location and retry."));
+            let _ = state.persist();
+            return false;
+        }
         // Never use lazy (-z) or forced unmount. Busy applications retain their drive.
         let result = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(&path).output().await;
         let success = result.as_ref().is_ok_and(|output| output.status.success());
@@ -173,6 +243,7 @@ impl Engine {
     pub(super) async fn shutdown_checked(&self) -> Result<()> {
         let _quit = self.0.quit.lock().await;
         if self.0.stopped.is_cancelled() { return Ok(()); }
+        self.reconcile_mounts().await?;
         {
             let _active = self.0.work.lock().unwrap();
             self.0.stopping.store(true, std::sync::atomic::Ordering::SeqCst);

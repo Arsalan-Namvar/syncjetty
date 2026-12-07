@@ -5,6 +5,152 @@ use syncjetty::*;
 use std::{path::PathBuf, time::Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Requires mount capability in an isolated user/mount namespace"]
+async fn unrelated_mount_over_account_location_is_not_unmounted_by_controls() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&root.path().join("state.sqlite"), &cloud);
+    let mount = root.path().join("drive");
+    connect(&engine, "alice", &mount).await;
+    pause(&engine, "alice", true).await;
+    let unrelated = root.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(unrelated.join("sentinel"), b"unrelated mounted bytes").unwrap();
+    let source = std::ffi::CString::new(unrelated.as_os_str().as_encoded_bytes()).unwrap();
+    let target = std::ffi::CString::new(mount.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mount(source.as_ptr(), target.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) }, 0, "isolated bind mount: {}", std::io::Error::last_os_error());
+    engine.command(Command::Unmount { account_id: "alice".into() }).await.unwrap();
+    wait(&engine, |s| s.notice.as_deref().is_some_and(|notice| notice.contains("refusing to remove unrelated storage"))).await;
+    assert_eq!(std::fs::read(mount.join("sentinel")).unwrap(), b"unrelated mounted bytes");
+    assert!(engine.command(Command::Quit).await.is_err());
+    assert_eq!(std::fs::read(mount.join("sentinel")).unwrap(), b"unrelated mounted bytes");
+    assert_eq!(unsafe { libc::umount(target.as_ptr()) }, 0);
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), ORIGINAL);
+    engine.command(Command::Quit).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn independent_unmount_recovers_retained_work_with_and_without_snapshot_reconciliation() {
+    if !fuse_enabled() { return; }
+    let root = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&root.path().join("state.sqlite"), &cloud);
+    let mount = root.path().join("alice");
+    connect(&engine, "alice", &mount).await;
+    connect(&engine, "bob", &root.path().join("bob")).await;
+    assert_eq!(read(root.path().join("bob/file.bin")).await.unwrap(), ORIGINAL);
+    pause(&engine, "bob", true).await;
+    offline(&engine, "bob", true).await;
+    engine.command(Command::PinFile { account_id: "alice".into(), entry_id: "pin".into(), pinned: true }).await.unwrap();
+    wait(&engine, |s| account(s, "alice").pins.iter().any(|p| p.entry_id == "pin" && matches!(p.state, PinState::Available { .. }))).await;
+    pause(&engine, "alice", true).await;
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), ORIGINAL);
+    assert_eq!(read(mount.join("cold.bin")).await.unwrap(), ORIGINAL);
+    save(mount.join("file.bin"), SAVED).await;
+    save(mount.join("cold.bin"), b"separate pending upload\0\xff").await;
+    cloud.replace("alice", "file", REMOTE);
+    check(&engine, "alice").await;
+    engine.command(Command::SetCacheBudget { account_id: "alice".into(), cache_bytes: DEFAULT_CACHE_BYTES / 2 }).await.unwrap();
+    offline(&engine, "alice", true).await;
+    let before = engine.command(Command::Snapshot).await.unwrap();
+    let retained = account(&before, "alice");
+    assert!(retained.conflicts.iter().any(|c| c.entry_id == "file"));
+    assert!(retained.uploads.iter().any(|u| u.entry_id == "cold" && u.state != UploadState::Uploaded));
+    let effects = [cloud.effects("alice"), cloud.effects("bob")];
+
+    for reconcile_first in [true, false] {
+        let output = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(&mount).output().await.unwrap();
+        assert!(output.status.success(), "independent unmount: {}", String::from_utf8_lossy(&output.stderr));
+        if reconcile_first {
+            let detached = engine.command(Command::Snapshot).await.unwrap();
+            assert_eq!(account(&detached, "alice").mount, MountState::Unmounted);
+            assert_eq!(account(&detached, "bob").mount, MountState::Mounted);
+            assert_eq!(read(root.path().join("bob/file.bin")).await.unwrap(), ORIGINAL);
+        }
+        // The second iteration deliberately sends Mount before any Snapshot.
+        engine.command(Command::Mount { account_id: "alice".into() }).await.unwrap();
+        mounted(&engine, "alice").await;
+        let recovered = engine.command(Command::Snapshot).await.unwrap();
+        let actual = account(&recovered, "alice");
+        assert_eq!(actual.mount_path, retained.mount_path);
+        assert_eq!(actual.mount_identity, retained.mount_identity);
+        assert_eq!(actual.activated, retained.activated);
+        assert_eq!(actual.cache_bytes, retained.cache_bytes);
+        assert!(actual.paused && actual.work_offline);
+        assert_eq!(serde_json::to_value(&actual.uploads).unwrap(), serde_json::to_value(&retained.uploads).unwrap());
+        assert_eq!(serde_json::to_value(&actual.conflicts).unwrap(), serde_json::to_value(&retained.conflicts).unwrap());
+        assert_eq!(actual.pins, retained.pins);
+        assert_eq!(read(mount.join("file.bin")).await.unwrap(), SAVED);
+        assert_eq!(read(mount.join("cold.bin")).await.unwrap(), b"separate pending upload\0\xff");
+        assert_eq!(read(mount.join("pin.bin")).await.unwrap(), ORIGINAL);
+        assert_eq!(account(&recovered, "bob").mount, MountState::Mounted);
+        assert_eq!(read(root.path().join("bob/file.bin")).await.unwrap(), ORIGINAL);
+        assert_eq!([cloud.effects("alice"), cloud.effects("bob")], effects);
+        assert_eq!(cloud.bytes("alice", "file"), REMOTE);
+        assert_eq!(cloud.bytes("alice", "cold"), ORIGINAL);
+    }
+    engine.command(Command::Quit).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmount_refuses_an_open_file_then_retries_without_losing_pending_bytes() {
+    if !fuse_enabled() { return; }
+    let root = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&root.path().join("state.sqlite"), &cloud);
+    let mount = root.path().join("drive");
+    connect(&engine, "alice", &mount).await;
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), ORIGINAL);
+    pause(&engine, "alice", true).await;
+    save(mount.join("file.bin"), SAVED).await;
+    offline(&engine, "alice", true).await;
+    let busy = tokio::task::spawn_blocking({ let path = mount.join("file.bin"); move || std::fs::File::open(path).unwrap() }).await.unwrap();
+    engine.command(Command::Unmount { account_id: "alice".into() }).await.unwrap();
+    let refused = wait(&engine, |s| s.notice.as_deref().is_some_and(|n| n.contains("Cannot unmount account alice") && n.contains("remains mounted"))).await;
+    assert_eq!(account(&refused, "alice").mount, MountState::Mounted);
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), SAVED);
+    drop(busy);
+    engine.command(Command::Unmount { account_id: "alice".into() }).await.unwrap();
+    wait(&engine, |s| account(s, "alice").mount == MountState::Unmounted).await;
+    engine.command(Command::Mount { account_id: "alice".into() }).await.unwrap();
+    mounted(&engine, "alice").await;
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), SAVED);
+    assert_eq!(cloud.bytes("alice", "file"), ORIGINAL);
+    engine.command(Command::Quit).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmount_refuses_a_subprocess_working_directory_then_retries_after_it_exits() {
+    if !fuse_enabled() { return; }
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let root = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&root.path().join("state.sqlite"), &cloud);
+    let mount = root.path().join("drive");
+    connect(&engine, "alice", &mount).await;
+    pause(&engine, "alice", true).await;
+    let mut child = tokio::process::Command::new("sh").arg("-c").arg("printf 'ready\\n'; read release")
+        .current_dir(&mount).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    tokio::time::timeout(Duration::from_secs(2), output.read_line(&mut ready)).await.unwrap().unwrap();
+    assert_eq!(ready, "ready\n");
+    engine.command(Command::Unmount { account_id: "alice".into() }).await.unwrap();
+    let refused = wait(&engine, |s| s.notice.as_deref().is_some_and(|n| n.contains("Cannot unmount account alice") && n.contains("remains mounted"))).await;
+    assert_eq!(account(&refused, "alice").mount, MountState::Mounted);
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), ORIGINAL);
+    child.stdin.take().unwrap().write_all(b"release\n").await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), child.wait()).await.unwrap().unwrap().success());
+    engine.command(Command::Unmount { account_id: "alice".into() }).await.unwrap();
+    wait(&engine, |s| account(s, "alice").mount == MountState::Unmounted).await;
+    engine.command(Command::Mount { account_id: "alice".into() }).await.unwrap();
+    mounted(&engine, "alice").await;
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), ORIGINAL);
+    engine.command(Command::Quit).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quit_refuses_busy_files_and_retries_without_losing_four_accounts_or_conflicts() {
     if !fuse_enabled() { return; }
     let root = tempfile::tempdir().unwrap();
@@ -32,6 +178,10 @@ async fn quit_refuses_busy_files_and_retries_without_losing_four_accounts_or_con
     assert!(error.contains("dave") && error.contains("remains"), "actionable refusal: {error}");
     let retained = engine.command(Command::Snapshot).await.unwrap();
     assert_eq!(account(&retained, "dave").mount, MountState::Mounted);
+    for id in ["alice", "bob", "carol"] {
+        assert_eq!(account(&retained, id).mount, MountState::Unmounted, "Quit must report each successfully detached account accurately");
+    }
+    assert_eq!(read(root.path().join("dave/file.bin")).await.unwrap(), b"dave");
     assert!(account(&retained, "alice").conflicts.iter().any(|c| c.entry_id == "file"));
     engine.command(Command::SetPaused { account_id: "dave".into(), paused: true }).await.unwrap();
     drop(busy);

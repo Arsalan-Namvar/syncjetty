@@ -96,9 +96,47 @@ async fn opens_only_selected_live_mount_and_preserves_pending_saves() {
     tokio::task::spawn_blocking(move || std::fs::write(saved, b"durable pending contents")).await.unwrap().unwrap();
     let pending = serde_json::to_value(engine.command(Command::Snapshot).await.unwrap().accounts[1].uploads.clone()).unwrap();
     assert!(!pending.as_array().unwrap().is_empty());
+    let approved = engine.command(Command::Snapshot).await.unwrap().accounts[1].clone();
+    let log = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_STORAGE_LOG").unwrap());
+    let unmounted = std::process::Command::new("fusermount3").arg("-u").arg(&mount).output().unwrap();
+    assert!(unmounted.status.success(), "{}", String::from_utf8_lossy(&unmounted.stderr));
+    assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
+    assert!(!log.exists(), "The exposed backing directory must never reach the opener");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !matches!(engine.command(Command::Snapshot).await.unwrap().accounts[1].mount, MountState::Unmounted) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(matches!(snapshot.accounts[0].mount, MountState::Mounted));
+    let other_mount = temp.path().join("account-1");
+    tokio::task::spawn_blocking(move || std::fs::read_dir(other_mount).unwrap().collect::<Result<Vec<_>, _>>().unwrap()).await.unwrap();
+    // Foreign contents in the still-approved directory cannot be adopted or hidden.
+    let sentinel = mount.join("foreign.txt");
+    std::fs::write(&sentinel, b"unrelated local contents").unwrap();
+    engine.command(Command::Mount { account_id: "account-2".into() }).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !matches!(engine.command(Command::Snapshot).await.unwrap().accounts[1].mount, MountState::Failed(_)) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
+    assert!(!log.exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated local contents");
+    let refused = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(refused.accounts[1].mount_identity, approved.mount_identity);
+    assert_eq!(refused.accounts[1].mount_path, approved.mount_path);
+    assert_eq!(refused.accounts[1].activated, approved.activated);
+    assert!(refused.accounts[1].work_offline);
+    assert_eq!(serde_json::to_value(&refused.accounts[1].uploads).unwrap(), pending);
+    std::fs::remove_file(sentinel).unwrap();
+    engine.command(Command::Mount { account_id: "account-2".into() }).await.unwrap();
+    mounted(&engine, "account-2").await;
+    let saved = mount.join("unsent.txt");
+    assert_eq!(tokio::task::spawn_blocking(move || std::fs::read(saved)).await.unwrap().unwrap(), b"durable pending contents");
     engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.unwrap();
     notice(&engine, "Open storage requested").await;
-    let log = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_STORAGE_LOG").unwrap());
+    // Only the live, recovered mount may be passed to the opener.
     assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{}\n", mount.display()));
     std::fs::write(std::env::var_os("SYNCJETTY_STORAGE_FAIL").unwrap(), b"").unwrap();
     let gate = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_STORAGE_GATE").unwrap());
@@ -126,16 +164,18 @@ async fn opens_only_selected_live_mount_and_preserves_pending_saves() {
     assert!(failure.contains("account-2") && failure.contains("default application"), "{failure}");
     assert_eq!(std::fs::read(std::env::var_os("SYNCJETTY_STORAGE_READ").unwrap()).unwrap(), b"durable pending contents");
     assert_eq!(serde_json::to_value(engine.command(Command::Snapshot).await.unwrap().accounts[1].uploads.clone()).unwrap(), pending);
-    assert!(engine.shutdown().await);
+    let unmounted = std::process::Command::new("fusermount3").arg("-u").arg(&mount).output().unwrap();
+    assert!(unmounted.status.success(), "{}", String::from_utf8_lossy(&unmounted.stderr));
     assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
-    drop(engine);
-    let engine = Engine::open(&database, dependencies).unwrap();
-    assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
-    let retained = engine.command(Command::Snapshot).await.unwrap();
-    assert_eq!(serde_json::to_value(retained.accounts[1].uploads.clone()).unwrap(), pending);
-    // Replacing an approved directory makes mounting fail; opening must not launch its bare directory.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !matches!(engine.command(Command::Snapshot).await.unwrap().accounts[1].mount, MountState::Unmounted) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    // Replacing an externally unmounted approved directory must not adopt a new identity.
     std::fs::rename(&mount, temp.path().join("old-directory")).unwrap();
     std::fs::create_dir(&mount).unwrap();
+    let replacement_sentinel = mount.join("replacement.txt");
     engine.command(Command::Mount { account_id: "account-2".into() }).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
@@ -143,7 +183,25 @@ async fn opens_only_selected_live_mount_and_preserves_pending_saves() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }).await.unwrap();
+    std::fs::write(&replacement_sentinel, b"replacement directory contents").unwrap();
     assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
     assert_eq!(std::fs::read_to_string(log).unwrap(), format!("{0}\n{0}\n", mount.display()));
+    assert_eq!(std::fs::read(&replacement_sentinel).unwrap(), b"replacement directory contents");
+    let refused = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(refused.accounts[1].mount_identity, approved.mount_identity);
+    assert_eq!(refused.accounts[1].mount_path, approved.mount_path);
+    assert_eq!(refused.accounts[1].activated, approved.activated);
+    assert_eq!(serde_json::to_value(&refused.accounts[1].uploads).unwrap(), pending);
+    assert!(engine.shutdown().await);
+    assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
+    drop(engine);
+    let engine = Engine::open(&database, dependencies).unwrap();
+    assert!(engine.command(Command::OpenStorage { account_id: "account-2".into() }).await.is_err());
+    let retained = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(serde_json::to_value(&retained.accounts[1].uploads).unwrap(), pending);
+    assert_eq!(retained.accounts[1].mount_identity, approved.mount_identity);
+    assert_eq!(retained.accounts[1].mount_path, approved.mount_path);
+    assert_eq!(retained.accounts[1].activated, approved.activated);
+    assert_eq!(std::fs::read(&replacement_sentinel).unwrap(), b"replacement directory contents");
     assert!(engine.shutdown().await);
 }

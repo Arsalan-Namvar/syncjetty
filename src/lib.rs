@@ -3,6 +3,7 @@ mod filesystem;
 pub mod google;
 pub mod ipc;
 pub mod notifications;
+pub mod drives;
 pub mod settings;
 pub mod tray;
 pub mod tui;
@@ -561,6 +562,11 @@ pub struct Snapshot {
     pub disconnect_reviews: Vec<DisconnectReview>,
     #[serde(default)]
     pub disconnect_removals: Vec<DisconnectRemoval>,
+    /// Desktop publication is independent of whether the filesystem is usable.
+    #[serde(default)]
+    pub drive_presentation_error: Option<String>,
+    #[serde(default)]
+    pub drive_unmount_errors: HashMap<String, String>,
 }
 
 /// A metadata-only projection of the durable engine state; never contacts Drive.

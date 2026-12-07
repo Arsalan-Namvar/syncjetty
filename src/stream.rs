@@ -82,6 +82,58 @@ async fn recover_disconnected_mount(account: &Account) -> Result<()> {
 }
 
 impl Engine {
+    /// Metadata-only desktop projection of live, engine-owned mount sessions.
+    pub async fn mounted_drives(&self) -> Result<Vec<crate::drives::MountedDrive>> {
+        let _lifecycle = self.0.lifecycle.lock().await;
+        self.reconcile_mounts_locked().await?;
+        let state = self.0.state.lock().await;
+        let sessions = self.0.mounts.lock().unwrap();
+        state.snapshot.accounts.iter().filter_map(|account| {
+            let session = sessions.get(&account.identity.id)?;
+            if kernel_mount_id(&account.mount_path, session.root_identity).ok() != Some(session.mount_id) {
+                return Some(Err(anyhow::anyhow!("Account {} mount location changed; desktop publication refused to expose unrelated storage. Restore its approved mounted root and retry", account.identity.id)));
+            }
+            Some(url::Url::from_file_path(&account.mount_path)
+                .map_err(|_| anyhow::anyhow!("Approved mount location cannot be represented as a file URI"))
+                .map(|uri| crate::drives::MountedDrive {
+                    account_id: account.identity.id.clone(), email: account.identity.email.clone(),
+                    mount_id: session.presentation_token, root_uri: uri.into(), icon: "folder-google-drive".into(),
+                }))
+        }).collect()
+    }
+
+    /// Acknowledged, session-fenced safe removal for desktop adapters. Caller
+    /// cancellation never cancels an admitted filesystem lifecycle operation.
+    pub async fn unmount_drive(&self, account_id: &str, mount_id: u64) -> Result<()> {
+        let work = self.admit_account_work(account_id)?;
+        let engine = self.clone();
+        let id = account_id.to_owned();
+        tokio::spawn(async move {
+            let _work = work;
+            let _lifecycle = engine.0.lifecycle.lock().await;
+            engine.reconcile_mounts_locked().await?;
+            anyhow::ensure!(engine.0.mounts.lock().unwrap().get(&id).is_some_and(|session| session.presentation_token == mount_id),
+                "This account drive changed or was unmounted. Refresh the device list before retrying; no mount was removed");
+            let success = engine.unmount_locked(&id).await;
+            let mut state = engine.0.state.lock().await;
+            if !success {
+                anyhow::bail!("{}", state.snapshot.drive_unmount_errors.get(&id).map(String::as_str).unwrap_or("Safe unmount failed; review account status and retry"));
+            }
+            state.snapshot.notifications.problems.retain(|problem| problem.account_id != id || problem.kind != "mount");
+            state.snapshot.notice = Some(format!("Account {id} safely unmounted. Pending contents and credentials retained; this does not confirm cloud completion."));
+            state.persist()
+        }).await?
+    }
+
+    pub(crate) async fn drive_presentation_error(&self, error: Option<String>) -> Result<()> {
+        let mut state = self.0.state.lock().await;
+        if state.snapshot.drive_presentation_error != error {
+            state.snapshot.drive_presentation_error = error;
+            state.persist()?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn reconcile_mounts(&self) -> Result<()> {
         // Snapshot polling must remain available while mounting or an opener is
         // handing off. Those lifecycle owners publish their own final outcome.
@@ -106,6 +158,7 @@ impl Engine {
             if let Some(account) = state.snapshot.accounts.iter_mut().find(|account| &account.identity.id == id) {
                 account.mount = MountState::Unmounted;
             }
+            state.snapshot.drive_unmount_errors.remove(id);
         }
         // Publish before awaiting cleanup: a cancelled Snapshot caller must not
         // leave Mounted behind after its obsolete session was removed.
@@ -151,6 +204,10 @@ impl Engine {
             let namespace = Arc::new(StdMutex::new(crate::filesystem::Namespace::default()));
             let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id, namespace.clone());
             let mounted_path = path.clone();
+            // Kernel mount IDs may be reused immediately after unmount. Desktop
+            // actions must identify this engine session, not a recycled mount ID.
+            let presentation_token = self.0.next_mount_token.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |token| token.checked_add(1))
+                .map_err(|_| anyhow::anyhow!("Mount session tokens exhausted; restart the engine before mounting"))?;
             let (session, root_identity, mount_id) = tokio::task::spawn_blocking(move || {
                 let session = fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])?;
                 let metadata = fs::symlink_metadata(&mounted_path)?;
@@ -158,7 +215,7 @@ impl Engine {
                 let mount_id = kernel_mount_id(&mounted_path, root_identity)?;
                 Ok::<_, anyhow::Error>((session, root_identity, mount_id))
             }).await??;
-            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, mount_id, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, mount_id, presentation_token, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
             Ok::<_, anyhow::Error>(())
         }.await;
         let mut state = self.0.state.lock().await;
@@ -180,60 +237,45 @@ impl Engine {
         state.persist().is_ok()
     }
     pub(super) async fn unmount_locked(&self, id: &str) -> bool {
-        if let Err(error) = self.reconcile_mounts_locked().await {
-            let mut state = self.0.state.lock().await;
-            state.snapshot.notice = Some(format!("Cannot reconcile account {id} before safe unmount: {error:#}"));
-            let _ = state.persist();
-            return false;
-        }
-        let path = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).map(|a| a.mount_path.clone());
-        if !self.0.mounts.lock().unwrap().contains_key(id) {
-            let account = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == id).cloned();
-            if let Some(account) = account {
-                if let Err(error) = recover_disconnected_mount(&account).await {
-                    let mut state = self.0.state.lock().await;
-                    state.snapshot.notice = Some(format!("Cannot unmount account {id}: {error:#}"));
-                    let _ = state.persist();
-                    return false;
-                }
+        let result = async {
+            self.reconcile_mounts_locked().await.context("Reconcile account before safe unmount")?;
+            let account = self.0.state.lock().await.snapshot.accounts.iter().find(|a| a.identity.id == id).cloned().context("Unknown account")?;
+            if !self.0.mounts.lock().unwrap().contains_key(id) {
+                recover_disconnected_mount(&account).await?;
+                return Ok::<_, anyhow::Error>(());
             }
-            return true;
-        }
-        let opening = self.0.mounts.lock().unwrap().get(id).is_some_and(|mount| mount.storage_opens.load(std::sync::atomic::Ordering::SeqCst) != 0);
-        if opening {
-            let mut state = self.0.state.lock().await;
-            state.snapshot.notice = Some(format!("Cannot unmount account {id} while its storage opener is running. Close the file manager if needed, then retry; the drive remains mounted."));
-            let _ = state.persist();
-            return false;
-        }
-        let Some(path) = path else { return false; };
-        let expected = self.0.mounts.lock().unwrap().get(id).map(|mount| (mount.root_identity, mount.mount_id)).unwrap();
-        if kernel_mount_id(&path, expected.0).ok() != Some(expected.1) {
-            let mut state = self.0.state.lock().await;
-            state.snapshot.notice = Some(format!("Cannot unmount account {id}: its mount location changed; refusing to remove unrelated storage. Restore the account mount location and retry."));
-            let _ = state.persist();
-            return false;
-        }
-        // Never use lazy (-z) or forced unmount. Busy applications retain their drive.
-        let result = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(&path).output().await;
-        let success = result.as_ref().is_ok_and(|output| output.status.success());
-        if success {
+            let (opening, expected) = {
+                let sessions = self.0.mounts.lock().unwrap();
+                let mount = sessions.get(id).unwrap();
+                (mount.storage_opens.load(std::sync::atomic::Ordering::SeqCst) != 0, (mount.root_identity, mount.mount_id))
+            };
+            anyhow::ensure!(!opening, "while its storage opener is running. Close the file manager if needed, then retry");
+            anyhow::ensure!(kernel_mount_id(&account.mount_path, expected.0).ok() == Some(expected.1),
+                "its mount location changed; refusing to remove unrelated storage. Restore the account mount location and retry");
+            // Never use lazy (-z) or forced unmount. Kernel busy checks retain
+            // active open files and working directories, including other apps.
+            let output = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(&account.mount_path).output().await
+                .context("Could not run fusermount3; install fuse3 and retry")?;
+            anyhow::ensure!(output.status.success(), "fusermount3 exited {}: {}. Close files and working directories or fix the unmount error, then retry", output.status, String::from_utf8_lossy(&output.stderr).trim());
             let session = self.0.mounts.lock().unwrap().remove(id);
             if let Some(mount) = session { let _ = tokio::task::spawn_blocking(move || mount.session.join()).await; }
-        }
+            Ok(())
+        }.await;
         let mut state = self.0.state.lock().await;
-        if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == id) {
-            if success { account.mount = MountState::Unmounted; }
+        match result {
+            Ok(()) => {
+                if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == id) { account.mount = MountState::Unmounted; }
+                state.snapshot.drive_unmount_errors.remove(id);
+            }
+            Err(error) => {
+                let message = format!("Cannot unmount account {id}: {error:#}; the drive remains mounted.");
+                state.snapshot.notice = Some(message.clone());
+                state.snapshot.drive_unmount_errors.insert(id.into(), message);
+                let _ = state.persist();
+                return false;
+            }
         }
-        if !success {
-            let reason = match &result {
-                Ok(output) => format!("fusermount3 exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
-                Err(error) => format!("Could not run fusermount3: {error}"),
-            };
-            state.snapshot.notice = Some(format!("Cannot unmount account {id} at {}: {reason}. Close files and working directories or fix the unmount error, then retry; the drive remains mounted.", path.display()));
-        }
-        let _ = state.persist();
-        success
+        state.persist().is_ok()
     }
     pub async fn shutdown(&self) -> bool {
         let engine = self.clone();
@@ -262,6 +304,13 @@ impl Engine {
                 state.authorization.cancel();
                 state.generation += 1;
                 state.snapshot.authorizing = false;
+                self.0.discovery_cancellation.lock().unwrap().cancel();
+                for account in &mut state.snapshot.accounts {
+                    if account.checking {
+                        account.checking = false;
+                        account.check_error = Some("Check interrupted by Quit; use Sync now to retry. Pending work retained.".into());
+                    }
+                }
                 state.snapshot.notice = Some("Stopping: waiting for admitted operations; pending contents and conflicts are retained.".into());
                 state.persist()?;
             }
@@ -294,6 +343,10 @@ impl Engine {
         match result {
             Ok(()) => { self.0.stopped.cancel(); Ok(()) }
             Err(error) => {
+                {
+                    let mut cancel = self.0.discovery_cancellation.lock().unwrap();
+                    if cancel.is_cancelled() { *cancel = CancellationToken::new(); }
+                }
                 self.0.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
                 let mut state = self.0.state.lock().await;
                 state.snapshot.notice = Some(format!("Quit refused: {error:#}"));

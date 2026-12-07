@@ -208,7 +208,7 @@ async fn quit_refuses_busy_files_and_retries_without_losing_four_accounts_or_con
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn quit_drains_an_admitted_check_and_rejects_new_work_until_it_finishes() {
+async fn quit_interrupts_metadata_before_busy_refusal_and_allows_a_fresh_check() {
     if !fuse_enabled() { return; }
     let root = tempfile::tempdir().unwrap();
     let cloud = Cloud::new();
@@ -218,23 +218,27 @@ async fn quit_drains_an_admitted_check_and_rejects_new_work_until_it_finishes() 
     let gate = cloud.gate_next_check();
     engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), gate.entered.notified()).await.unwrap();
-    let quit = tokio::spawn({ let engine = engine.clone(); async move { engine.command(Command::Quit).await } });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let snapshot = engine.command(Command::Snapshot).await.unwrap();
-            if snapshot.notice.as_deref().is_some_and(|n| n.contains("Stopping")) { break; }
-            tokio::task::yield_now().await;
-        }
-    }).await.unwrap();
-    assert!(!quit.is_finished(), "shutdown must not abandon an admitted provider request");
-    assert!(engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.is_err());
+    let path = root.path().join("drive/file.bin");
+    let held = std::fs::File::open(&path).unwrap();
+    let error = engine.command(Command::Quit).await.unwrap_err();
+    assert!(error.to_string().contains("remains"));
+    let interrupted = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(account(&interrupted, "alice").mount, MountState::Mounted);
+    assert!(!account(&interrupted, "alice").checking);
+    assert!(account(&interrupted, "alice").check_error.as_deref().is_some_and(|error| error.contains("interrupted")));
+    assert_eq!(read(path).await.unwrap(), ORIGINAL);
     gate.release.notify_one();
-    let stopped = quit.await.unwrap().unwrap();
-    assert_eq!(stopped.accounts[0].mount, MountState::Unmounted);
+    let checks = cloud.effects("alice").checks;
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    wait(&engine, |snapshot| !account(snapshot, "alice").checking && account(snapshot, "alice").check_error.is_none()).await;
+    assert!(cloud.effects("alice").checks > checks, "retry must reach the provider");
+    drop(held);
+    let stopped = engine.command(Command::Quit).await.unwrap();
+    assert_eq!(account(&stopped, "alice").mount, MountState::Unmounted);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn quit_timeout_leaves_admitted_operations_owned_and_retryable() {
+async fn quit_interrupts_blocked_metadata_and_retires_the_mount_without_provider_release() {
     if !fuse_enabled() { return; }
     let root = tempfile::tempdir().unwrap();
     let cloud = Cloud::new();
@@ -244,13 +248,13 @@ async fn quit_timeout_leaves_admitted_operations_owned_and_retryable() {
     let gate = cloud.gate_next_check();
     engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), gate.entered.notified()).await.unwrap();
-    let error = engine.command(Command::Quit).await.unwrap_err();
-    assert!(format!("{error:#}").contains("in flight"));
-    assert_eq!(account(&engine.command(Command::Snapshot).await.unwrap(), "alice").mount, MountState::Mounted);
+    let stopped = tokio::time::timeout(Duration::from_secs(2), engine.command(Command::Quit)).await.unwrap().unwrap();
+    assert_eq!(account(&stopped, "alice").mount, MountState::Unmounted);
+    assert!(!account(&stopped, "alice").checking);
+    assert!(account(&stopped, "alice").check_error.as_deref().is_some_and(|error| error.contains("interrupted")));
+    assert!(engine.command(Command::SyncNow { account_id: "alice".into() }).await.is_err());
     gate.release.notify_one();
-    settled(&engine).await;
-    engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
-    engine.command(Command::Quit).await.unwrap();
+    assert!(engine.shutdown().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

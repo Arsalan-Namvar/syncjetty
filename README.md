@@ -13,6 +13,30 @@ Before **Activate account**, review the selected identity, exposed storage, dedi
 
 Graphical acceptance is opt-in: `SYNCJETTY_TEST_DESKTOP=1 cargo test --locked --test settings -- --nocapture` requires a desktop session, AT-SPI accessibility, and FUSE; both `GDK_BACKEND=wayland` and `GDK_BACKEND=x11` are exercised when available. Controlled-provider/opener checks do not prove live Google consent or the user's default file manager; record those separately.
 
+## GTK file-manager devices
+
+The optional GIO module exposes each currently mounted account as **Google Drive — email** in Strata's Devices section and GNOME Files' mounted-device sidebar. Opening the row uses the existing FUSE root, not a bookmark or a second filesystem. Its Unmount action asks the background engine to perform its normal safe unmount first; busy files/openers and kernel refusals remain errors and leave the drive mounted. Unmounted accounts have no device row; mount them again from Settings or the TUI.
+
+Build the adapter separately with a C compiler and GLib/GIO 2.84 or newer development files (`base-devel`, `glib2` and `pkgconf` on Arch):
+
+```sh
+sh packaging/gio/build.sh
+# System package staging (no live installation):
+DESTDIR="$PWD/target/gio-package" sh packaging/gio/install.sh install
+# Explicit machine-wide installation, when desired:
+sudo sh packaging/gio/install.sh install
+# Explicit machine-wide removal:
+sudo sh packaging/gio/install.sh uninstall
+```
+
+System packages install `libsyncjetty-gio.so` into `pkg-config --variable=giomoduledir gio-2.0` and regenerate that directory's cache with `gio-querymodules` after installation/removal. Restart file managers normally after installing or removing the module; already running processes do not reload GIO modules. Neither script starts/stops a file manager, changes bookmarks or associations, alters desktop settings, nor creates privileged per-account configuration. Do not remove the engine or force/lazy unmount while files are busy.
+
+For an explicitly launched, rootless file manager, `sh packaging/gio/install.sh install --user` installs into `~/.local/lib/gio/modules`; remove it with `sh packaging/gio/install.sh uninstall --user`. GIO does **not** scan that user directory automatically. Before starting a fresh file-manager process, include it in the inherited environment, for example `export GIO_EXTRA_MODULES="$HOME/.local/lib/gio/modules${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"`. This cannot inject the adapter into an already running process, and launching an existing single-instance application may only contact its old process. The scripts do not change the login environment. Engine and file manager must inherit the same `XDG_RUNTIME_DIR` and `XDG_STATE_HOME` values. Sandboxed/bundled file managers need the module installed in their own compatible GIO runtime and access to the engine's session bus; installing only on the host does not provide that.
+
+The adapter selects GIO's native extension point and transparently delegates unrelated drives, volumes, mounts and events to the highest-priority supported existing native monitor (normally UDisks/GVfs). Native Syncjetty objects are filtered even before account publication or during a service outage, preventing an unsafe native Unmount fallback. Both device-row Unmount and GNOME Files' native-directory Unmount resolve to the engine-owned safe action; if the engine cannot confirm an owned mount, native-path lookup refuses rather than falling back to unsafe native unmount. An explicit `GIO_USE_VOLUME_MONITOR` value other than `syncjetty` bypasses this integration and is unsupported; remove that override from the file manager and engine environment before starting them. External `umount` commands remain independent unmounts detected afterward, not operations a GIO notification can veto. The engine reports a missing adapter, conflicting monitor override or presentation-service failure in status; a binary-only installation does not claim GTK device integration.
+
+Native Devices acceptance uses isolated controlled accounts and actual Strata/Files controls: `SYNCJETTY_TEST_DEVICES=1 SYNCJETTY_TEST_GIO_MODULES="$PWD/target/gio" cargo test --locked --test devices native_devices_in_strata_and_gnome_files -- --exact --nocapture`. Build the module first. The opt-in fixture requires usable FUSE, both file managers, AT-SPI, a C compiler and Wayland client headers, and a Hyprland session exposing Wayland and XWayland. It sends real pointer input only to its owned file-manager windows; avoid concurrent mouse input. Its X11 coverage is XWayland, not a standalone Xorg session. If the invoking terminal/tool namespace denies FUSE, run the command through a clean `systemd-run --user --wait --pipe --collect --working-directory="$PWD"` service with both test variables passed using `--setenv`.
+
 Packaged builds require publisher-owned Google desktop OAuth configuration. A source build without it launches normally but explains that authorization is unavailable. End users are not asked to create Google projects or edit configuration. See [publisher provisioning, runtime requirements, and authorized live acceptance](docs/publisher-oauth.md).
 
 Install `fuse3`, `xdg-utils`, and the Secret Service requirements below. Activation mounts only the approved empty dedicated directory. The TUI shows mount and download failures, cloud-only/cached state, and entries held for duplicate or Linux-incompatible names. Enter opens ordinary files through the default application; `M` mounts/retries and `U` safely unmounts. Lowercase `q`, Ctrl-C, or closing the TUI only closes controls; closing GTK settings also leaves the engine and mounted drives running. `syncjetty status` reports the shared state; `syncjetty daemon` starts it directly.

@@ -227,6 +227,7 @@ impl Daemon {
     pub async fn serve_with_settings_program(self, engine: Engine, settings_program: PathBuf) -> Result<()> {
         engine.resume_mounts().await?;
         let notifications = std::sync::Arc::new(tokio::sync::Mutex::new(Some(crate::notifications::Service::start(engine.clone(), settings_program))));
+        let drives = crate::drives::Service::start(engine.clone());
         let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
         let mut clients = tokio::task::JoinSet::new();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -285,6 +286,7 @@ impl Daemon {
             if let Some(service) = service.take() { service.stop().await; }
         }
         while clients.join_next().await.is_some() {}
+        drives.stop().await;
         Ok(())
     }
 }

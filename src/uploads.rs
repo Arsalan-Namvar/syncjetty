@@ -40,6 +40,7 @@ impl Engine {
 
     fn enqueue_sync_cycle(&self, account: String, automatic: bool, periodic: bool, work: WorkGuard) {
         let engine = self.clone();
+        let cancel = self.0.discovery_cancellation.lock().unwrap().clone();
         tokio::spawn(async move {
             let _work = work;
             let locks = engine.account_locks(&account);
@@ -49,6 +50,22 @@ impl Engine {
             } else {
                 locks.cycle.lock().await
             };
+            if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut state = engine.0.state.lock().await;
+                // A refused Quit may have reopened admission while this worker
+                // waited for state. In that case run the coalesced check instead.
+                if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    if !automatic {
+                        locks.explicit_check.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(account) = state.snapshot.accounts.iter_mut().find(|known| known.identity.id == account) {
+                            account.checking = false;
+                            account.check_error = Some("Check interrupted by Quit; use Sync now to retry. Pending work retained.".into());
+                            let _ = state.persist();
+                        }
+                    }
+                    return;
+                }
+            }
             let mut check_metadata = true;
             if automatic {
                 // Rate-limit periodic checks, never a requested resume/reconnect.
@@ -70,7 +87,7 @@ impl Engine {
                 }
             }
             if check_metadata {
-                let result = BACKGROUND_WORK.scope(automatic, engine.poll_discovery(&account)).await;
+                let result = DISCOVERY_CANCELLATION.scope(cancel, BACKGROUND_WORK.scope(automatic, engine.poll_discovery(&account))).await;
                 let mut state = engine.0.state.lock().await;
                 let Some(account) = state.snapshot.accounts.iter_mut().find(|known| known.identity.id == account) else { return; };
                 if !automatic { locks.explicit_check.store(false, std::sync::atomic::Ordering::SeqCst); }
@@ -84,6 +101,7 @@ impl Engine {
                 };
                 if state.persist().is_err() { return; }
             }
+            if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
             // A failed storage scope must not starve unrelated, eligible work.
             // Each mutation revalidates its own current scope and baseline.
             BACKGROUND_WORK.scope(true, async {

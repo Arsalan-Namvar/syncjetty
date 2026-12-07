@@ -3,6 +3,7 @@
 No injected sidebar rows, settings changes, personal accounts or direct bridge
 Unmount calls: removal is always activated through the native accessible UI.
 """
+import json
 import os
 import pathlib
 import shutil
@@ -19,6 +20,9 @@ from gi.repository import Atspi, Gio, GLib
 
 EXE, DIRECTORY = sys.argv[1:]
 BASE = pathlib.Path(DIRECTORY).resolve()
+POINTER = BASE / "device-pointer"
+subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", str(pathlib.Path(__file__).with_name("device_pointer.c")),
+                "-o", str(POINTER), "-lwayland-client"], check=True)
 ORIGINAL = b"original bytes\0\xff"
 SAVED = b"durable local edit\0\xfe"
 
@@ -68,7 +72,19 @@ def visible(node):
 
 
 def row(pid, label):
-    return next((node for node in nodes(pid) if visible(node) and label in node.get_name()), None)
+    fallback = None
+    for node in nodes(pid):
+        if not visible(node) or label not in node.get_name():
+            continue
+        # Files names the image/label, but focus and removal belong to its row.
+        parent = node
+        while parent and parent.get_role() != Atspi.Role.APPLICATION:
+            if parent.get_role() == Atspi.Role.LIST_ITEM:
+                return parent
+            parent = parent.get_parent()
+        if fallback is None:
+            fallback = node
+    return fallback
 
 
 def activate(node, preferred=None):
@@ -76,10 +92,42 @@ def activate(node, preferred=None):
     if action:
         for index in range(action.get_n_actions()):
             description = " ".join((action.get_action_name(index) or "", action.get_action_description(index) or "")).lower()
-            if preferred is None or any(word in description for word in preferred):
+            if any(word in description for word in (preferred or ("click", "activate", "open"))):
                 assert action.do_action(index), "native accessible action refused"
                 return True
+    if preferred is None:
+        return pointer_click(node)
     return False
+
+
+def dispatch(code):
+    result = subprocess.run(["hyprctl", "repl",
+        "local function run(d) local r=hl.dispatch(d); if not r.ok then error(r.error or r.code) end end; "
+        + code + "; return 'syncjetty-input-ok'"], capture_output=True, timeout=3)
+    assert result.returncode == 0 and result.stdout.strip() == b"syncjetty-input-ok", result
+
+
+def manager_window(pid, title):
+    clients = json.loads(subprocess.check_output(["hyprctl", "-j", "clients"]))
+    owned = [client for client in clients if client.get("pid") == pid and client.get("mapped") and client.get("title") == title]
+    assert len(owned) == 1, "Expected one owned file-manager window"
+    return owned[0]
+
+
+def pointer_click(node, button=272):
+    frame = node
+    while frame.get_role() != Atspi.Role.FRAME:
+        frame = frame.get_parent()
+    window = manager_window(node.get_process_id(), frame.get_name())
+    target = json.dumps("address:" + window["address"])
+    dispatch(f"run(hl.dsp.focus({{window={target}}}))")
+    rect = node.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+    assert rect.width > 0 and rect.height > 0, "Native row must have a clickable rectangle"
+    x = window["at"][0] + rect.x + rect.width // 2
+    y = window["at"][1] + rect.y + rect.height // 2
+    dispatch(f"run(hl.dsp.cursor.move({{x={x},y={y}}}))")
+    subprocess.run([str(POINTER), str(button)], check=True, timeout=3)
+    return True
 
 
 def unmount(pid, label):
@@ -88,16 +136,16 @@ def unmount(pid, label):
         return
     # GTK sidebars expose the eject button next to the named row. Restrict
     # selection to that row's own accessible subtree; never another account.
-    parent = drive.get_parent()
+    parent = drive if drive.get_role() == Atspi.Role.LIST_ITEM else drive.get_parent()
     def children(node, depth=0):
-        if depth > 3:
+        if depth > 6:
             return
         yield node
         for index in range(node.get_child_count()):
             yield from children(node.get_child_at_index(index), depth + 1)
     for node in children(parent):
         name = node.get_name().lower()
-        if visible(node) and ("unmount" in name or "eject" in name):
+        if visible(node) and any(word in name for word in ("unmount", "eject", "disconnect")):
             if activate(node):
                 return
     # Some file managers put removal in the row's normal context menu.
@@ -109,8 +157,9 @@ def unmount(pid, label):
 def directory_unmount(pid):
     # This is the ordinary folder item in the parent's content view, not a
     # sidebar GMount. Files resolves its mount again for this context action.
-    folder = until("native mounted root folder in parent directory", lambda: next((n for n in nodes(pid) if visible(n) and n.get_name() == "alice" and n.get_role() in (Atspi.Role.ICON, Atspi.Role.LIST_ITEM, Atspi.Role.TABLE_CELL)), None))
-    assert activate(folder, ("menu", "popup")), "Mounted-root folder context menu is not accessible; directory-context safe routing is unverified"
+    folder = until("native mounted root folder in parent directory", lambda: next((n for n in nodes(pid) if visible(n) and n.get_name() in ("alice", "alice. Folder") and n.get_role() in (Atspi.Role.ICON, Atspi.Role.LIST_ITEM, Atspi.Role.TABLE_CELL)), None))
+    if not activate(folder, ("menu", "popup")):
+        pointer_click(folder, 273)
     button = until("directory context Unmount", lambda: next((n for n in nodes(pid) if visible(n) and n.get_name().lower() in ("unmount", "eject")), None))
     assert activate(button), "Directory context Unmount failed"
 
@@ -215,6 +264,11 @@ def exercise(manager, backend, accessibility):
                     finally:
                         if blocker == "file": held.close()
                         else: held.terminate(); held.wait(timeout=3)
+                    # Files displays a modal refusal. Acknowledge it before
+                    # activating the same native row again; never bypass it.
+                    if manager == "nautilus":
+                        acknowledgement = until("native busy refusal acknowledgement", lambda: next((n for n in nodes(pid) if visible(n) and n.get_role() == Atspi.Role.BUTTON and n.get_name() == "OK"), None))
+                        assert activate(acknowledgement)
                     unmount(pid, labels["alice"])
                     until("busy blocker released and row retired", lambda: not row(pid, labels["alice"]))
                     assert "alice" not in request(root).get("drive_unmount_errors", {})

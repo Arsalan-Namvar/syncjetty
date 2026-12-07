@@ -97,7 +97,7 @@ impl Engine {
                 .map_err(|_| anyhow::anyhow!("Approved mount location cannot be represented as a file URI"))
                 .map(|uri| crate::drives::MountedDrive {
                     account_id: account.identity.id.clone(), email: account.identity.email.clone(),
-                    mount_id: session.mount_id, root_uri: uri.into(), icon: "folder-google-drive".into(),
+                    mount_id: session.presentation_token, root_uri: uri.into(), icon: "folder-google-drive".into(),
                 }))
         }).collect()
     }
@@ -112,7 +112,7 @@ impl Engine {
             let _work = work;
             let _lifecycle = engine.0.lifecycle.lock().await;
             engine.reconcile_mounts_locked().await?;
-            anyhow::ensure!(engine.0.mounts.lock().unwrap().get(&id).is_some_and(|session| session.mount_id == mount_id),
+            anyhow::ensure!(engine.0.mounts.lock().unwrap().get(&id).is_some_and(|session| session.presentation_token == mount_id),
                 "This account drive changed or was unmounted. Refresh the device list before retrying; no mount was removed");
             let success = engine.unmount_locked(&id).await;
             let mut state = engine.0.state.lock().await;
@@ -204,6 +204,10 @@ impl Engine {
             let namespace = Arc::new(StdMutex::new(crate::filesystem::Namespace::default()));
             let adapter = crate::filesystem::StreamedFs::new(EngineRef(Arc::downgrade(&self.0)), tokio::runtime::Handle::current(), id.to_owned(), account.identity.root_id, namespace.clone());
             let mounted_path = path.clone();
+            // Kernel mount IDs may be reused immediately after unmount. Desktop
+            // actions must identify this engine session, not a recycled mount ID.
+            let presentation_token = self.0.next_mount_token.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |token| token.checked_add(1))
+                .map_err(|_| anyhow::anyhow!("Mount session tokens exhausted; restart the engine before mounting"))?;
             let (session, root_identity, mount_id) = tokio::task::spawn_blocking(move || {
                 let session = fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])?;
                 let metadata = fs::symlink_metadata(&mounted_path)?;
@@ -211,7 +215,7 @@ impl Engine {
                 let mount_id = kernel_mount_id(&mounted_path, root_identity)?;
                 Ok::<_, anyhow::Error>((session, root_identity, mount_id))
             }).await??;
-            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, mount_id, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, mount_id, presentation_token, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
             Ok::<_, anyhow::Error>(())
         }.await;
         let mut state = self.0.state.lock().await;
@@ -300,6 +304,13 @@ impl Engine {
                 state.authorization.cancel();
                 state.generation += 1;
                 state.snapshot.authorizing = false;
+                self.0.discovery_cancellation.lock().unwrap().cancel();
+                for account in &mut state.snapshot.accounts {
+                    if account.checking {
+                        account.checking = false;
+                        account.check_error = Some("Check interrupted by Quit; use Sync now to retry. Pending work retained.".into());
+                    }
+                }
                 state.snapshot.notice = Some("Stopping: waiting for admitted operations; pending contents and conflicts are retained.".into());
                 state.persist()?;
             }
@@ -332,6 +343,10 @@ impl Engine {
         match result {
             Ok(()) => { self.0.stopped.cancel(); Ok(()) }
             Err(error) => {
+                {
+                    let mut cancel = self.0.discovery_cancellation.lock().unwrap();
+                    if cancel.is_cancelled() { *cancel = CancellationToken::new(); }
+                }
                 self.0.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
                 let mut state = self.0.state.lock().await;
                 state.snapshot.notice = Some(format!("Quit refused: {error:#}"));

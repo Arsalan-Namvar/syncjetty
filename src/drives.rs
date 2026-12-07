@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::{Duration, Instant}};
 pub struct MountedDrive {
     pub account_id: String,
     pub email: String,
-    /// Kernel mount session identity: stale sidebar actions cannot eject a remount.
+    /// Opaque engine-session identity; unlike a kernel mount ID, never reused on remount.
     pub mount_id: u64,
     pub root_uri: String,
     pub icon: String,

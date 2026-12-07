@@ -100,7 +100,6 @@ fn account_snapshot() -> Snapshot {
             }],
         }],
         authorizing: false, notice: None,
-        drive_presentation_error: None, drive_unmount_errors: Default::default(),
         notifications: syncjetty::notifications::DeliveryState {
             status: "Desktop notifications available".into(),
             problems: vec![
@@ -130,6 +129,8 @@ fn account_snapshot() -> Snapshot {
             identity, revision: "disconnect-revision".into(), export: Some(export),
             cache_files: vec!["pending-content".into()], credentials_removed: false,
         }],
+        drive_presentation_error: Some("Desktop device publication unavailable".into()),
+        drive_unmount_errors: [("account-1".into(), "Busy files retain the drive".into())].into(),
     }
 }
 

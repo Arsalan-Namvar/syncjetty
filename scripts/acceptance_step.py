@@ -182,7 +182,15 @@ def public_snapshot(raw):
             if copy["completed"] is not None:
                 remote_file(copy["completed"])
 
-    fields(snapshot, ("accounts", "authorizing", "notice", "notifications"), ("disconnect_reviews", "disconnect_removals"))
+    fields(snapshot, ("accounts", "authorizing", "notice", "notifications"),
+           ("disconnect_reviews", "disconnect_removals", "drive_presentation_error", "drive_unmount_errors"))
+    text(snapshot.get("drive_presentation_error"), nullable=True)
+    unmount_errors = snapshot.get("drive_unmount_errors", {})
+    if not isinstance(unmount_errors, dict):
+        raise ValueError("invalid public drive unmount errors")
+    for account_id, error in unmount_errors.items():
+        text(account_id)
+        text(error)
     notifications = snapshot["notifications"]
     fields(notifications, ("status", "problems"))
     text(notifications["status"])

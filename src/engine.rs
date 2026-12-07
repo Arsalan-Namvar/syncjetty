@@ -41,6 +41,7 @@ impl EngineRef {
 tokio::task_local! {
     static PROVIDER_POLICY: (Engine, Arc<str>, bool);
     static BACKGROUND_WORK: bool;
+    static DISCOVERY_CANCELLATION: CancellationToken;
 }
 
 /// Google operations can contain several HTTP requests. Recheck the account at
@@ -76,6 +77,7 @@ struct Shared {
     dependencies: Dependencies,
     account_locks: StdMutex<HashMap<String, Arc<AccountLocks>>>,
     mounts: StdMutex<HashMap<String, MountedSession>>,
+    next_mount_token: std::sync::atomic::AtomicU64,
     lifecycle: Mutex<()>,
     content: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     transfers: StdMutex<HashMap<(String, String), Arc<Mutex<()>>>>,
@@ -84,6 +86,7 @@ struct Shared {
     idle: tokio::sync::Notify,
     quit: Mutex<()>,
     stopped: CancellationToken,
+    discovery_cancellation: StdMutex<CancellationToken>,
     cache: PathBuf,
     storage: Mutex<()>,
     disk: Arc<dyn DiskSpace>,
@@ -95,6 +98,7 @@ struct MountedSession {
     namespace: Arc<StdMutex<crate::filesystem::Namespace>>,
     root_identity: (u64, u64),
     mount_id: u64,
+    presentation_token: u64,
     storage_opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -209,7 +213,16 @@ impl Engine {
     /// provider phase checks the durable account policy before it starts.
     async fn provider_call<T>(&self, account_id: &str, request: impl Future<Output = Result<T, ProviderError>>) -> Result<T, ProviderError> {
         self.network_available(account_id).await?;
-        let result = PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id), false), request).await;
+        let request = PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id), false), request);
+        let result = if let Ok(cancel) = DISCOVERY_CANCELLATION.try_with(Clone::clone) {
+            // Only metadata scopes opt in. Never drop a provider mutation whose
+            // result still has to be committed to the local journal.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+                result = request => result,
+            }
+        } else { request.await };
         // Requests admitted before an offline switch may publish their exact
         // result; dropping an upload future could hide a committed remote write.
         if matches!(&result, Err(ProviderError::Unauthorized)) {
@@ -290,7 +303,7 @@ impl Engine {
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
         let fenced = state.snapshot.disconnect_removals.iter().map(|removal| removal.identity.id.clone()).collect();
-        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(Admission { fenced, ..Default::default() }), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
+        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), next_mount_token: std::sync::atomic::AtomicU64::new(1), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(Admission { fenced, ..Default::default() }), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), discovery_cancellation: StdMutex::new(CancellationToken::new()), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
         engine.recover_cache()?;
         Ok(engine)
     }
@@ -607,7 +620,8 @@ impl Engine {
                 let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
                 let background = BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false);
-                tokio::spawn(BACKGROUND_WORK.scope(background, async move { let _work = work; engine.browse(account_id, folder_id, page).await; }));
+                let cancel = DISCOVERY_CANCELLATION.try_with(Clone::clone).unwrap_or_else(|_| self.0.discovery_cancellation.lock().unwrap().clone());
+                tokio::spawn(DISCOVERY_CANCELLATION.scope(cancel, BACKGROUND_WORK.scope(background, async move { let _work = work; engine.browse(account_id, folder_id, page).await; })));
             },
             Command::Quit => unreachable!("Quit is handled before admission"),
         }
@@ -1195,5 +1209,187 @@ mod request_policy_tests {
         release_tx.send(()).unwrap();
         assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(2), running).await.unwrap().unwrap(), Err(ProviderError::Unavailable)));
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    #[derive(Default)]
+    struct SlowInventory {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        upload_entered: tokio::sync::Notify,
+        upload_release: tokio::sync::Notify,
+        uploading: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Drive for SlowInventory {
+        async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> { unreachable!() }
+        async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { Ok(credentials.clone()) }
+        async fn verify_scope(&self, _: &Credentials, _: &str) -> Result<(), ProviderError> { Ok(()) }
+        async fn list(&self, _: &Credentials, _: &str, _: Option<&str>) -> Result<Page, ProviderError> { unreachable!("The retained inventory must use its change cursor") }
+        async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> { Ok(Page { entries: vec![], next_page: None, incomplete: false }) }
+        async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
+        async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
+            if !self.uploading.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("checked".into()) })
+        }
+        async fn inspect(&self, _: &Credentials, entry: &str) -> Result<RemoteFile, ProviderError> {
+            if entry == "retained" { Err(ProviderError::NotFound) }
+            else { Err(ProviderError::Configuration("Metadata-only fixture root".into())) }
+        }
+        async fn upload(&self, _: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
+            assert_eq!(request.entry.id, "retained", "Quit must not start a later queued upload");
+            assert_eq!(fs::read(source).unwrap(), b"acknowledged local save");
+            self.upload_entered.notify_one();
+            self.upload_release.notified().await;
+            let mut entry = request.entry.clone();
+            entry.version = Some("committed".into());
+            Ok(RemoteFile { entry, revision: "committed-revision".into(), can_edit: true, can_add_children: false })
+        }
+    }
+
+    struct Vault;
+    impl CredentialStore for Vault {
+        fn load(&self, _: &str) -> Result<Credentials> { Ok(Credentials { access_token: "test".into(), refresh_token: "test".into() }) }
+        fn save(&self, _: &str, _: &Credentials) -> Result<()> { Ok(()) }
+        fn remove(&self, _: &str) -> Result<()> { unreachable!() }
+    }
+
+    #[tokio::test]
+    async fn quit_interrupts_background_inventory_without_losing_retained_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        let drive = Arc::new(SlowInventory::default());
+        let deps = || Dependencies { drive: drive.clone(), credentials: Arc::new(Vault) };
+        let engine = seeded_engine(&database, deps()).await;
+        engine.enqueue_sync("account".into(), engine.admit_account_work("account").unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(1), drive.entered.notified()).await.unwrap();
+        let quit = tokio::time::timeout(std::time::Duration::from_secs(4), engine.command(Command::Quit)).await;
+        drive.release.notify_waiters();
+        quit.expect("Quit must finish without waiting for read-only background inventory").unwrap();
+        drop(engine);
+        let restarted = Engine::open(&database, deps()).unwrap();
+        let snapshot = restarted.command(Command::Snapshot).await.unwrap();
+        let listing = &snapshot.accounts[0].listings[0];
+        assert_eq!(listing.entries[0].id, "retained");
+        assert_eq!(listing.change_cursor.as_deref(), Some("retained-cursor"));
+        assert!(listing.namespace_available(), "Interrupted inventory must preserve the previously verified namespace");
+        restarted.command(Command::Quit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quit_waits_for_started_upload_and_retains_later_pending_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        let drive = Arc::new(SlowInventory::default());
+        drive.uploading.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deps = || Dependencies { drive: drive.clone(), credentials: Arc::new(Vault) };
+        let engine = seeded_engine(&database, deps()).await;
+        for id in ["retained", "queued"] {
+            fs::write(engine.working_path("account", id), b"acknowledged local save").unwrap();
+            let mut state = engine.0.state.lock().await;
+            let account = &mut state.snapshot.accounts[0];
+            let mut entry = account.listings[0].entries[0].clone();
+            entry.id = id.into();
+            account.uploads.push(PendingUpload { entry_id: id.into(), remote_id: Some(id.into()), parent_id: "root".into(), generation: 1,
+                state: UploadState::Pending, baseline: None, entry, committed_generation: 0, attempt_generation: None, write_denied: false });
+            state.persist().unwrap();
+        }
+        engine.enqueue_sync("account".into(), engine.admit_account_work("account").unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(1), drive.upload_entered.notified()).await.unwrap();
+        let mut quit = tokio::spawn({ let engine = engine.clone(); async move { engine.command(Command::Quit).await } });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut quit).await.is_err(), "Quit must wait for the remote mutation and its durable publication");
+        drive.upload_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), quit).await.unwrap().unwrap().unwrap();
+        drop(engine);
+        let restarted = Engine::open(&database, deps()).unwrap();
+        let snapshot = restarted.command(Command::Snapshot).await.unwrap();
+        let uploads = &snapshot.accounts[0].uploads;
+        assert_eq!(uploads[0].state, UploadState::Uploaded);
+        assert_eq!(uploads[0].committed_generation, 1);
+        assert_eq!(uploads[0].baseline.as_ref().unwrap().revision, "committed-revision");
+        assert_eq!(uploads[1].state, UploadState::Pending);
+        assert_eq!(uploads[1].committed_generation, 0);
+        for id in ["retained", "queued"] {
+            assert_eq!(fs::read(restarted.working_path("account", id)).unwrap(), b"acknowledged local save");
+        }
+        restarted.command(Command::Quit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_quit_releases_skipped_explicit_check_for_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let drive = Arc::new(SlowInventory::default());
+        let engine = seeded_engine(&directory.path().join("state.sqlite"), Dependencies { drive: drive.clone(), credentials: Arc::new(Vault) }).await;
+        let locks = engine.account_locks("account");
+        let cycle = locks.cycle.lock().await;
+        let publication = engine.0.publication.lock().await;
+        engine.command(Command::SyncNow { account_id: "account".into() }).await.unwrap();
+        let quit = tokio::spawn({ let engine = engine.clone(); async move { engine.command(Command::Quit).await } });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        drop(cycle);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let idle = engine.0.idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if engine.0.work.lock().unwrap().active == 0 { break; }
+                idle.await;
+            }
+        }).await.unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(4), quit).await.unwrap().unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("credential publication"));
+        drop(publication);
+        let interrupted = engine.command(Command::Snapshot).await.unwrap();
+        let account = &interrupted.accounts[0];
+        assert!(!account.checking, "A skipped check must not stay visibly active after Quit is refused");
+        assert!(account.check_error.as_deref().is_some_and(|error| error.contains("interrupted") && error.contains("Sync now")));
+        engine.command(Command::SyncNow { account_id: "account".into() }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), drive.entered.notified()).await.expect("Retry must perform a new provider check");
+        drive.uploading.store(true, std::sync::atomic::Ordering::SeqCst);
+        drive.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let snapshot = engine.command(Command::Snapshot).await.unwrap();
+                if !snapshot.accounts[0].checking {
+                    assert!(snapshot.accounts[0].check_error.is_none());
+                    assert!(snapshot.accounts[0].last_successful_check.is_some());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        engine.command(Command::Quit).await.unwrap();
+    }
+
+    async fn seeded_engine(database: &Path, dependencies: Dependencies) -> Engine {
+        let mount = database.parent().unwrap().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let metadata = fs::metadata(&mount).unwrap();
+        let engine = Engine::open(database, dependencies).unwrap();
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "identity": { "id": "account", "email": "account@example.test", "name": "Account", "root_id": "root" },
+            "mount_path": mount, "mount_identity": [metadata.dev(), metadata.ino()], "cache_bytes": DEFAULT_CACHE_BYTES,
+            "activated": true, "needs_reconnect": false,
+            "listings": [{ "folder_id": "root", "entries": [{ "id": "retained", "name": "retained.txt", "mime_type": "text/plain", "parents": ["root"] }],
+                "state": "Complete", "next_page": null, "last_success": 1, "incomplete": false, "change_cursor": "retained-cursor", "replay_pending": false }]
+        })).unwrap();
+        {
+            let mut state = engine.0.state.lock().await;
+            state.snapshot.accounts.push(account);
+            state.snapshot.accounts[0].listings[0].refresh_namespace();
+            state.persist().unwrap();
+        }
+        engine
     }
 }

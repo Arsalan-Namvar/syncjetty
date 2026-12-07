@@ -132,7 +132,7 @@ static void mount_unmount_with_operation(GMount *mount, GMountUnmountFlags flags
         return;
     }
     /* Address the unique owner that supplied this mount, never its replacement.
-     * The engine additionally fences the stable account ID with kernel mount ID. */
+     * The engine additionally fences the stable account ID with its session token. */
     g_dbus_connection_call(self->connection, self->owner, DRIVE_PATH, DRIVE_INTERFACE,
         "Unmount", g_variant_new("(st)", self->account_id, self->mount_id),
         G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NO_AUTO_START, -1,

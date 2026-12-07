@@ -114,6 +114,24 @@ class PublicSnapshotContractTests(unittest.TestCase):
             del snapshot[field]
         self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
 
+    def test_desktop_drive_errors_are_preserved_and_defaulted(self):
+        snapshot = public_snapshot(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
+        self.assertEqual(snapshot["drive_presentation_error"], "Desktop device publication unavailable")
+        self.assertEqual(snapshot["drive_unmount_errors"], {"account-1": "Busy files retain the drive"})
+        snapshot["drive_presentation_error"] = None
+        snapshot["drive_unmount_errors"] = {}
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field in ("drive_presentation_error", "drive_unmount_errors"):
+            del snapshot[field]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field, value in (("drive_presentation_error", False),
+                             ("drive_unmount_errors", []),
+                             ("drive_unmount_errors", {"account-1": None})):
+            with self.subTest(field=field, value=value):
+                malformed = dict(snapshot, **{field: value})
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(malformed))
+
     def test_notification_contract_preserves_delivery_identity(self):
         snapshot = public_snapshot(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
         self.assertEqual(snapshot["notifications"]["status"], "Desktop notifications available")

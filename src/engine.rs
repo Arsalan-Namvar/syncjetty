@@ -1304,11 +1304,12 @@ mod shutdown_tests {
             state.persist().unwrap();
         }
         engine.enqueue_sync("account".into(), engine.admit_account_work("account").unwrap());
-        tokio::time::timeout(std::time::Duration::from_secs(1), drive.upload_entered.notified()).await.unwrap();
+        // Setup includes durable writes; this is a deadlock guard, not a latency assertion.
+        tokio::time::timeout(std::time::Duration::from_secs(5), drive.upload_entered.notified()).await.expect("Pending upload must reach the provider before Quit");
         let mut quit = tokio::spawn({ let engine = engine.clone(); async move { engine.command(Command::Quit).await } });
         assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut quit).await.is_err(), "Quit must wait for the remote mutation and its durable publication");
         drive.upload_release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(1), quit).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), quit).await.expect("Quit must finish after the started upload is released").unwrap().unwrap();
         drop(engine);
         let restarted = Engine::open(&database, deps()).unwrap();
         let snapshot = restarted.command(Command::Snapshot).await.unwrap();

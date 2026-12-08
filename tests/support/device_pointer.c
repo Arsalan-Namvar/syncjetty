@@ -37,7 +37,8 @@ static void removed(void *data, struct wl_registry *registry, uint32_t name) {
     (void)data; (void)registry; (void)name;
 }
 int main(int argc, char **argv) {
-    uint32_t button = argc == 2 ? (uint32_t)strtoul(argv[1], NULL, 10) : 272u;
+    if (argc != 6) { fputs("Expected button x y width height\n", stderr); return 1; }
+    uint32_t button = (uint32_t)strtoul(argv[1], NULL, 10);
     struct wl_display *display = wl_display_connect(NULL);
     if (!display) { perror("Wayland connection"); return 1; }
     struct wl_registry *registry = wl_display_get_registry(display);
@@ -51,10 +52,14 @@ int main(int argc, char **argv) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint32_t ms = (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
-    /* Zero relative motion establishes the new device at the existing cursor. */
-    wl_proxy_marshal(pointer, 0, ms, wl_fixed_from_int(0), wl_fixed_from_int(0));
+    /* Position this device explicitly before its button events. */
+    wl_proxy_marshal(pointer, 1, ms, (uint32_t)strtoul(argv[2], NULL, 10),
+        (uint32_t)strtoul(argv[3], NULL, 10), (uint32_t)strtoul(argv[4], NULL, 10),
+        (uint32_t)strtoul(argv[5], NULL, 10));
     wl_proxy_marshal(pointer, 4);
     wl_display_roundtrip(display);
+    /* A compositor roundtrip does not wait for the application's enter event. */
+    usleep(50000);
     wl_proxy_marshal(pointer, 2, ms, button, 1u);
     wl_proxy_marshal(pointer, 4);
     wl_display_roundtrip(display);
@@ -62,6 +67,8 @@ int main(int argc, char **argv) {
     wl_proxy_marshal(pointer, 2, ms + 30, button, 0u);
     wl_proxy_marshal(pointer, 4);
     int result = wl_display_roundtrip(display);
+    /* Keep the device alive while the application consumes the release. */
+    usleep(50000);
     wl_proxy_marshal_flags(pointer, 8, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
     wl_proxy_marshal_flags(manager, 1, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
     wl_registry_destroy(registry);

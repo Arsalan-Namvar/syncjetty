@@ -190,6 +190,7 @@ impl Filesystem for StreamedFs {
         if entry.is_folder() { reply.error(libc::EISDIR); return; }
         if entry.is_shortcut() { reply.error(libc::ELOOP); return; }
         if entry.native_kind().is_some() {
+            if writable { reply.error(libc::EACCES); return; }
             let Some(engine) = self.engine.upgrade() else { reply.error(libc::EIO); return; };
             let valid = self.runtime.block_on(engine.native_link_available(&self.account, &entry.id));
             if !valid { reply.error(libc::ENOENT); return; }
@@ -301,9 +302,11 @@ impl Filesystem for StreamedFs {
         match result { Ok(attr) => reply.attr(&Duration::ZERO, &attr), Err(error) => reply.error(error) }
     }
     fn flush(&mut self, _: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
+        if self.link_handles.contains_key(&fh) { reply.ok(); return; }
         match self.handles.lock().unwrap().get(&fh).ok_or(libc::EBADF).and_then(|handle| handle.file.sync_all().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))) { Ok(()) => reply.ok(), Err(error) => reply.error(error) }
     }
     fn fsync(&mut self, _: &Request<'_>, _: u64, fh: u64, _: bool, reply: ReplyEmpty) {
+        if self.link_handles.contains_key(&fh) { reply.ok(); return; }
         match self.handles.lock().unwrap().get(&fh).ok_or(libc::EBADF).and_then(|handle| handle.file.sync_all().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))) { Ok(()) => reply.ok(), Err(error) => reply.error(error) }
     }
     fn symlink(&mut self, _: &Request<'_>, _: u64, _: &OsStr, _: &std::path::Path, reply: ReplyEntry) { reply.error(libc::EOPNOTSUPP); }

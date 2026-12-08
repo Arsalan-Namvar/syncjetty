@@ -34,6 +34,7 @@ async fn native_mount_links_preserve_identity_and_hold_emitted_collisions(){
  assert_eq!(names.len(),5);for name in ["notes.txt.gdoc","budget.pdf.gsheet","talk.gslides","Shared Drives","Shared with you"]{assert!(names.contains(&name.into()));}
  let m=mount.clone();let bytes=tokio::task::spawn_blocking(move||std::fs::read(m.join("notes.txt.gdoc")).unwrap()).await.unwrap();
  let link:serde_json::Value=serde_json::from_slice(&bytes).unwrap();assert_eq!(link["kind"],"Google Docs browser link");assert_eq!(link["account_id"],"account");assert_eq!(link["entry_id"],"doc");assert_eq!(link["url"],"https://docs.google.com/document/d/doc/edit");assert_eq!(link["offline_editing"],false);
+ let m=mount.clone();let expected=bytes.clone();tokio::task::spawn_blocking(move||{use std::io::Read;let mut file=std::fs::File::open(m.join("notes.txt.gdoc")).unwrap();assert_eq!(file.metadata().unwrap().len(),expected.len() as u64);file.sync_all().unwrap();let mut actual=Vec::new();file.read_to_end(&mut actual).unwrap();assert_eq!(actual,expected);assert!(std::fs::OpenOptions::new().write(true).open(m.join("notes.txt.gdoc")).is_err());}).await.unwrap();
  assert!(engine.command(Command::OpenNativePath{path:temp.path().join("outside.gdoc")}).await.is_err());
  assert!(engine.command(Command::Open{account_id:"different-account".into(),entry_id:"doc".into()}).await.is_err());
  provider.denied.store(true,std::sync::atomic::Ordering::SeqCst);

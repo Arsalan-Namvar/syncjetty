@@ -2,6 +2,8 @@
 mod controls;
 use controls::*;
 use syncjetty::*;
+#[path = "support/device_fixture.rs"]
+mod device_fixture;
 
 fn enabled() -> bool {
     if std::env::var("SYNCJETTY_TEST_FUSE").as_deref() != Ok("1") {
@@ -97,23 +99,34 @@ async fn mounted_drive_tokens_preserve_busy_offline_work_and_other_accounts() {
 
 #[test]
 fn native_devices_in_strata_and_gnome_files() {
-    if std::env::var_os("SYNCJETTY_DEVICES_CHILD").is_some() {
+    if let Some(role) = std::env::var_os("SYNCJETTY_DEVICES_CHILD") {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-        runtime.block_on(async {
-            let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_DEVICES_ROOT").unwrap());
-            let daemon = ipc::Daemon::acquire().unwrap();
-            let cloud = Cloud::new();
-            let engine = open(daemon.state_path(), &cloud);
-            for id in ["alice", "bob", "carol", "dave"] {
-                cloud.next_identity(id);
-                connect(&engine, id, &root.join(id)).await;
-                pause(&engine, id, true).await;
-                assert_eq!(read(root.join(id).join("file.bin")).await.unwrap(), ORIGINAL);
-                offline(&engine, id, true).await;
-            }
-            save(root.join("alice/file.bin"), SAVED).await;
-            daemon.serve(engine).await.unwrap();
-        });
+        match role.to_str().unwrap() {
+            "daemon" => runtime.block_on(async {
+                let root = std::path::PathBuf::from(std::env::var_os("SYNCJETTY_DEVICES_ROOT").unwrap());
+                let daemon = ipc::Daemon::acquire().unwrap();
+                let cloud = device_fixture::DeviceCloud::new(root.clone());
+                let engine = Engine::open(daemon.state_path(), Dependencies {
+                    drive: cloud, credentials: std::sync::Arc::new(device_fixture::DeviceVault(root.join("credentials"))),
+                }).unwrap();
+                // Separately owned real storage is not published by this daemon.
+                let unrelated_cloud = Cloud::new();
+                let unrelated = open(&root.join("unrelated.sqlite"), &unrelated_cloud);
+                if unrelated.command(Command::Snapshot).await.unwrap().accounts.is_empty() {
+                    connect(&unrelated, "alice", &root.join("unrelated-fuse")).await;
+                    pause(&unrelated, "alice", true).await;
+                    assert_eq!(read(root.join("unrelated-fuse/file.bin")).await.unwrap(), ORIGINAL);
+                    offline(&unrelated, "alice", true).await;
+                } else {
+                    unrelated.resume_mounts().await.unwrap();
+                    mounted(&unrelated, "alice").await;
+                }
+                // Serving restores mounts without reauthorizing or rewriting saves.
+                daemon.serve_with_settings_program(engine, env!("CARGO_BIN_EXE_syncjetty").into()).await.unwrap();
+                assert!(unrelated.shutdown().await);
+            }),
+            role => panic!("unknown Devices acceptance child: {role}"),
+        }
         return;
     }
     if std::env::var("SYNCJETTY_TEST_DEVICES").as_deref() != Ok("1") {
@@ -122,10 +135,27 @@ fn native_devices_in_strata_and_gnome_files() {
     }
     let root = tempfile::tempdir().unwrap();
     let output = std::process::Command::new("python3").arg("tests/support/devices.py")
+        .env("SYNCJETTY_DEVICES_PROGRAM", env!("CARGO_BIN_EXE_syncjetty"))
         .arg(std::env::current_exe().unwrap()).arg(root.path()).output().unwrap();
     if !output.status.success() {
         let retained = root.keep();
         panic!("Native Devices acceptance failed; evidence {}\n{}\n{}", retained.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+    let evidence = root.keep();
+    eprintln!("Native Devices evidence retained at {}", evidence.display());
+}
+
+#[test]
+fn isolated_gio_install_update_and_removal() {
+    if std::env::var("SYNCJETTY_TEST_GIO_INSTALL").as_deref() != Ok("1") {
+        eprintln!("SKIPPED isolated GIO install acceptance: set SYNCJETTY_TEST_GIO_INSTALL=1");
+        return;
+    }
+    let modules = std::env::var_os("SYNCJETTY_TEST_GIO_MODULES")
+        .map(std::path::PathBuf::from).unwrap_or_else(|| "target/gio".into());
+    let output = std::process::Command::new("python3").arg("tests/support/gio_install.py")
+        .arg(modules.join("libsyncjetty-gio.so")).output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     eprint!("{}", String::from_utf8_lossy(&output.stdout));
 }

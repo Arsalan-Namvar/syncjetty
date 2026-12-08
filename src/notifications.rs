@@ -136,6 +136,7 @@ impl Service {
                         next_retry = Instant::now() + Duration::from_secs(30);
                         connection = gio::bus_get_sync(gio::BusType::Session, Some(&stop)).ok();
                         if let Some(bus) = &connection {
+                            bus.set_exit_on_close(false);
                             let routes = routes.clone();
                             let engine = engine.clone();
                             let runtime = runtime.clone();

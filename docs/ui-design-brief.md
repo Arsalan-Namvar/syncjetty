@@ -1,6 +1,6 @@
 # Graphical UI design brief
 
-Status: confirmed product-design direction. This brief does not authorize a production rewrite or select a graphical toolkit. Detailed screen compositions and implementation architecture remain open.
+Status: confirmed product-design direction. Concrete compositions, interaction states, preference/accessibility decisions, and explicit user approval are recorded in the [Material workspace interaction contract](ui-interaction-contract.md). Neither document authorizes a production rewrite or selects a graphical toolkit.
 
 ## Product boundary
 

@@ -1,0 +1,9 @@
+{
+  "name": "syncjetty-disposable-stack85",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Disposable graphical-stack evidence; never a production entry point",
+  "scripts": { "start": "electron .", "check": "node --check main.cjs && node --check preload.cjs && node --check renderer.js" },
+  "main": "main.cjs",
+  "devDependencies": { "electron": "45.6.1", "playwright-core": "1.61.0" }
+}

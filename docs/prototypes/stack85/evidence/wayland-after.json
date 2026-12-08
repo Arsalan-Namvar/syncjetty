@@ -1,0 +1,98 @@
+{
+  "accounts": [
+    {
+      "identity": {
+        "id": "alice",
+        "email": "alice@example.test",
+        "name": "\u540d\u524d-\u00e9-alice",
+        "root_id": "root"
+      },
+      "mount_path": "",
+      "cache_bytes": 10737418240,
+      "cache_usage": {
+        "evictable_bytes": 0,
+        "protected_bytes": 0,
+        "reclaimable_bytes": 0
+      },
+      "cache_access": {},
+      "activated": false,
+      "needs_reconnect": false,
+      "work_offline": false,
+      "paused": false,
+      "checking": false,
+      "last_successful_check": null,
+      "check_error": null,
+      "listings": [],
+      "mount": "Unmounted",
+      "downloads": [],
+      "mount_identity": null,
+      "uploads": [],
+      "conflicts": [],
+      "remote_files": [],
+      "discovery_holds": {},
+      "pending_deletions": [],
+      "cached_entries": [],
+      "shared_drives": [],
+      "shared_drive_check": null,
+      "shared_drive_error": null,
+      "change_scopes": {},
+      "namespace_changes": [],
+      "shortcut_targets": [],
+      "shortcut_errors": {},
+      "pinned_shortcuts": [],
+      "pins": []
+    },
+    {
+      "identity": {
+        "id": "bob",
+        "email": "bob@example.test",
+        "name": "\u540d\u524d-\u00e9-bob",
+        "root_id": "root"
+      },
+      "mount_path": "",
+      "cache_bytes": 10737418240,
+      "cache_usage": {
+        "evictable_bytes": 0,
+        "protected_bytes": 0,
+        "reclaimable_bytes": 0
+      },
+      "cache_access": {},
+      "activated": false,
+      "needs_reconnect": false,
+      "work_offline": false,
+      "paused": true,
+      "checking": false,
+      "last_successful_check": null,
+      "check_error": null,
+      "listings": [],
+      "mount": "Unmounted",
+      "downloads": [],
+      "mount_identity": null,
+      "uploads": [],
+      "conflicts": [],
+      "remote_files": [],
+      "discovery_holds": {},
+      "pending_deletions": [],
+      "cached_entries": [],
+      "shared_drives": [],
+      "shared_drive_check": null,
+      "shared_drive_error": null,
+      "change_scopes": {},
+      "namespace_changes": [],
+      "shortcut_targets": [],
+      "shortcut_errors": {},
+      "pinned_shortcuts": [],
+      "pins": []
+    }
+  ],
+  "authorizing": false,
+  "notice": "Background activity paused. Explicit opens and Sync now checks remain available unless Work offline is enabled; requests already started may finish.",
+  "notifications": {
+    "status": "Desktop notifications unavailable. Problems remain pending; open settings or the TUI.",
+    "problems": []
+  },
+  "disconnect_reviews": [],
+  "disconnect_removals": [],
+  "drive_presentation_error": "GTK device integration is not installed. Install the Syncjetty GIO module and GVfs, then restart Strata/GNOME Files. The streamed drives remain usable at their approved locations.",
+  "drive_unmount_errors": {}
+}

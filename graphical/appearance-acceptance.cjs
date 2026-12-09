@@ -222,8 +222,19 @@ let app;
     for (const mode of ['Light', 'Dark']) {
       await choose('Appearance', mode); await choose('Accent', 'Blue');
       for (const [width, height] of [[360, 640], [640, 480]]) {
-        await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(...size), [width, height]);
-        await until('constrained native window', () => page.evaluate(size => innerWidth === size, width));
+        await app.evaluate(({ BrowserWindow }, size) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          window.setMinimumSize(0, 0); window.setMaximumSize(...size);
+          window.setResizable(false); window.setContentSize(...size); window.hide();
+        }, [width, height]);
+        await page.waitForTimeout(100);
+        await app.evaluate(({ BrowserWindow }, size) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          window.setContentSize(...size); window.show();
+        }, [width, height]);
+        await until('constrained native window', () => page.evaluate(size => innerWidth === size[0] && innerHeight === size[1], [width, height]));
+        await page.waitForTimeout(500);
+        assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight]), [width, height], 'Compositor changed the constrained viewport');
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Horizontal overflow');
         const rendered = await page.evaluate(() => {
           const styles = getComputedStyle(document.body);
@@ -241,6 +252,7 @@ let app;
         assert(contrast(rendered.primary, rendered.onPrimary) >= 4.5, 'Unreadable control contrast');
         evidence.push({ mode, width, height, ...rendered });
         await page.screenshot({ path: path.join(root, `${backend}-${mode}-${width}x${height}.png`), fullPage: true });
+        assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight]), [width, height], 'Screenshot viewport changed');
       }
     }
     assert.notEqual(evidence[0].background, evidence[2].background);

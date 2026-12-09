@@ -52,10 +52,7 @@
     @if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
         <mat-card-content>
-          <h2>Appearance</h2>
-          <p>Appearance: <strong data-appearance>{{ appearance() }}</strong></p>
-          <p>System accent unavailable; using Indigo — app default.</p>
-          <p class="supporting">This workspace follows the operating system light/dark input live. Manual appearance, accent selection, and saved appearance preferences are not available in this staged workspace.</p>
+          <sj-appearance />
           <mat-divider />
           <h2>Login startup</h2>
           <p>Login startup is managed by the existing user service, not by an account. No startup setting is changed when this workspace opens.</p>
@@ -64,7 +61,7 @@
           <p>Check the service, or disable future login startup without discarding account data:</p>
           <pre>systemctl --user status syncjetty.service
 systemctl --user disable syncjetty.service</pre>
-          <p class="supporting">Disabling startup does not stop the running engine. Use Quit Syncjetty for safe shutdown; busy drives can refuse. Graphical startup editing and saved appearance preferences are part of the subsequent preferences slice.</p>
+          <p class="supporting">Disabling startup does not stop the running engine. Use Quit Syncjetty for safe shutdown; busy drives can refuse.</p>
         </mat-card-content>
       </mat-card>
     } @else if (health() !== null) {

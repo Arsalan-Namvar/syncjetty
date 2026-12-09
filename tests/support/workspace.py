@@ -21,6 +21,36 @@ ROOT.mkdir(parents=True, exist_ok=True)
 log = (ROOT / "fixture.log").open("wb")
 daemon = None
 windows = []
+portal = None
+session_bus = None
+portal_owner = None
+desktop_input = {"appearance": None, "accent": None}
+
+
+def desktop_values():
+    values = {}
+    appearance = desktop_input["appearance"]
+    accent = desktop_input["accent"]
+    if appearance is not None:
+        values["color-scheme"] = fixture.GLib.Variant("u", appearance) if isinstance(appearance, int) else fixture.GLib.Variant("s", str(appearance))
+    if accent is not None:
+        values["accent-color"] = fixture.GLib.Variant("(ddd)", tuple(accent)) if isinstance(accent, list) else fixture.GLib.Variant("s", str(accent))
+    return values
+
+
+def desktop_read(connection, sender, path, interface, method, parameters, invocation):
+    assert method == "ReadAll", "Only the read-only Settings method is allowed"
+    invocation.return_value(fixture.GLib.Variant("(a{sa{sv}})", ({"org.freedesktop.appearance": desktop_values()},)))
+
+
+def own_portal(value):
+    global portal_owner
+    operation = "RequestName" if value else "ReleaseName"
+    parameters = fixture.GLib.Variant("(su)", ("org.freedesktop.portal.Desktop", 4)) if value else fixture.GLib.Variant("(s)", ("org.freedesktop.portal.Desktop",))
+    reply = session_bus.connection.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", operation,
+                                           parameters, None, fixture.Gio.DBusCallFlags.NONE, 1000, None)
+    assert reply.unpack()[0] in (1, 4), "Could not control owned fixture portal"
+    portal_owner = value
 env = dict(os.environ, XDG_RUNTIME_DIR=str(ROOT / "runtime"),
            XDG_STATE_HOME=str(ROOT / "state"), XDG_CONFIG_HOME=str(ROOT / "config"),
            SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"))
@@ -52,6 +82,21 @@ def command(value):
     if action == "start":
         start()
         return env
+    if action == "desktop":
+        desktop_input.update(appearance=value.get("appearance"), accent=value.get("accent"))
+        for key, setting in desktop_values().items():
+            session_bus.connection.emit_signal(None, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged",
+                fixture.GLib.Variant("(ssv)", ("org.freedesktop.appearance", key, setting)))
+        return None
+    if action == "desktop-owner":
+        own_portal(value["value"])
+        return None
+    if action == "preference-disk":
+        directory = ROOT / "config/syncjetty"
+        # A real unwritable directory is an external disk fixture, never an
+        # injected renderer save result. Preserve the existing saved file.
+        directory.chmod(0o700 if value["writable"] else 0o500)
+        return None
     if action == "suspend":
         daemon.send_signal(signal.SIGSTOP if value["value"] else signal.SIGCONT)
         return None
@@ -155,6 +200,10 @@ def command(value):
 
 try:
     with fixture.PrivateBus(ROOT / "session") as bus, fixture.desktop_accessibility(ROOT / "accessibility") as accessibility:
+        session_bus = bus
+        portal = fixture.Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Settings"><method name="ReadAll"><arg type="as" direction="in"/><arg type="a{sa{sv}}" direction="out"/></method><signal name="SettingChanged"><arg type="s"/><arg type="s"/><arg type="v"/></signal></interface></node>')
+        bus.connection.register_object('/org/freedesktop/portal/desktop', portal.interfaces[0], desktop_read, None, None)
+        own_portal(True)
         info = fixture.Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.a11y.Bus"><method name="GetAddress"><arg type="s" direction="out"/></method></interface></node>')
         def address(connection, sender, path, interface, method, parameters, invocation):
             invocation.return_value(fixture.GLib.Variant('(s)', (accessibility.address,)))
@@ -181,6 +230,8 @@ try:
                     pass
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
+    preference_directory = ROOT / "config/syncjetty"
+    if preference_directory.is_dir(): preference_directory.chmod(0o700)
     for marker in ROOT.glob("hold-list-*"): marker.unlink()
     if daemon and daemon.poll() is None:
         daemon.send_signal(signal.SIGCONT)

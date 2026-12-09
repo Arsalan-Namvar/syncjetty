@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use sha2::Digest;
 use std::{io::Write, path::{Path, PathBuf}, process::Command as Process, sync::Arc};
 use syncjetty::*;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +46,13 @@ struct DesktopRecord {
     #[serde(default = "permitted")]
     can_download: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct DesktopMetadata {
+    file: RemoteFile,
+    trashed: bool,
+    can_rename: bool,
+    can_download: bool,
+}
 fn permitted() -> bool { true }
 struct DesktopDisk(PathBuf);
 impl DiskSpace for DesktopDisk {
@@ -71,6 +79,22 @@ impl DesktopDrive {
         let partial = path.with_extension("partial");
         std::fs::write(&partial, serde_json::to_vec(records).unwrap()).and_then(|_| std::fs::rename(partial, path))
             .map_err(|error| ProviderError::Configuration(error.to_string()))
+    }
+    fn metadata(&self, credentials: &Credentials) -> Result<std::collections::BTreeMap<String, DesktopMetadata>, ProviderError> {
+        Ok(self.records(credentials)?.into_iter().map(|(id, record)| (id, DesktopMetadata {
+            file: record.file, trashed: record.trashed, can_rename: record.can_rename, can_download: record.can_download,
+        })).collect())
+    }
+    fn metadata_cursor(&self, credentials: &Credentials, metadata: &std::collections::BTreeMap<String, DesktopMetadata>) -> Result<String, ProviderError> {
+        // Retain provider-side baselines across daemon restarts. A replay from
+        // each folder's own token must see additions, updates and removals.
+        let bytes = serde_json::to_vec(metadata).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        let cursor = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let path = self.0.join(format!("changes-{}-{cursor}.json", credentials.access_token));
+        if !path.exists() {
+            std::fs::write(path, bytes).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+        }
+        Ok(cursor)
     }
     fn bumped(mut file: RemoteFile) -> RemoteFile {
         let version = file.entry.version.as_deref().unwrap_or("0").parse::<u64>().unwrap() + 1;
@@ -208,6 +232,10 @@ impl Drive for DesktopDrive {
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> {
         self.record(credentials, "start", "")?;
         self.available(credentials)?;
+        if self.0.join("files-fixture").exists() {
+            let _changes = self.1.lock().unwrap();
+            return self.metadata_cursor(credentials, &self.metadata(credentials)?);
+        }
         Ok("cursor".into())
     }
     async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, _: Option<&str>) -> Result<Page, ProviderError> {
@@ -240,9 +268,19 @@ impl Drive for DesktopDrive {
         }
         if self.0.join("files-fixture").exists() {
             if self.0.join("fail-shared").exists() || self.0.join(format!("fail-list-{}", credentials.access_token)).exists() { return Err(ProviderError::Unavailable); }
-            let changes = self.records(credentials)?.into_values().filter(|record| record.trashed)
-                .map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: true, entry: Some(record.file.entry) }).collect();
-            return Ok(ChangesPage { changes, next_page: None, new_start: Some("cursor".into()) });
+            let _changes = self.1.lock().unwrap();
+            if cursor.len() != 64 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) { return Err(ProviderError::InvalidResponse); }
+            let path = self.0.join(format!("changes-{}-{cursor}.json", credentials.access_token));
+            let previous = std::fs::read(path).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+            let previous: std::collections::BTreeMap<String, DesktopMetadata> = serde_json::from_slice(&previous)
+                .map_err(|error| ProviderError::Configuration(error.to_string()))?;
+            let current = self.metadata(credentials)?;
+            let changes = current.iter().filter(|(id, record)| previous.get(*id) != Some(*record))
+                .map(|(id, record)| MetadataChange { id: id.clone(), removed: record.trashed, entry: Some(record.file.entry.clone()) })
+                .chain(previous.keys().filter(|id| !current.contains_key(*id))
+                    .map(|id| MetadataChange { id: id.clone(), removed: true, entry: None })).collect();
+            let cursor = self.metadata_cursor(credentials, &current)?;
+            return Ok(ChangesPage { changes, next_page: None, new_start: Some(cursor) });
         }
         if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
             return Err(ProviderError::Unavailable);
@@ -309,6 +347,15 @@ impl Drive for DesktopDrive {
             }
             contents
         };
+        // Graphical pin acceptance controls only the external provider. The
+        // engine still owns partial publication, policy, retry and persistence.
+        if self.0.join("pins-hold-download").exists() && entry.id == "pin-slow" {
+            tokio::fs::write(destination, &bytes[..5]).await.map_err(|error| ProviderError::Configuration(error.to_string()))?;
+            while self.0.join("pins-hold-download").exists() {
+                if self.0.join("pins-interrupt-download").exists() { return Err(ProviderError::Unavailable); }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         tokio::fs::write(destination, bytes).await.map_err(|error| ProviderError::Configuration(error.to_string()))
     }
     async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {

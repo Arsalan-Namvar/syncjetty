@@ -82,12 +82,22 @@ export interface PendingPage {
 export type Recovery = 'retry' | 'permissions' | 'refresh_folder' | 'rename' | 'inspect' | 'retry_pin' | 'unpin';
 
 export type FileOperation = 'open' | 'reveal' | 'resolve_shortcut' | 'pin' | 'unpin';
+export interface OfflinePin {
+  state: 'queued' | 'downloading' | 'available' | 'failed';
+  reason: string | null;
+  available_files: number;
+  total_files: number;
+  downloaded_bytes: number;
+  discovery_complete: boolean;
+  exception_count: number;
+}
 export interface FileItem {
   entry: { id: string; name: string; mime_type: string; parents: string[]; size: string | null;
     shortcut: { targetId: string; targetMimeType: string; targetResourceKey: string | null } | null };
   location: string;
   access: string;
   offline: string;
+  pin: OfflinePin | null;
   hold: string | null;
   shortcut_error: string | null;
   membership_available: boolean | null;

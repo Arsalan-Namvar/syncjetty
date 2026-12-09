@@ -200,6 +200,67 @@ def command(value):
         add("shared-file", "shared-file.bin", parent="shared-child", readonly=True)
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         return None
+    if action == "pins-seed":
+        (ROOT / "files-fixture").touch()
+        records = {"root": remote_record("root", "My Drive", folder=True)}
+        def add(key, name, parent="root", kind=None, target=None):
+            record = remote_record(key, name, (identity + ":" + key + ":durable pin bytes\x00").encode(), folder=kind == "folder")
+            entry = record["file"]["entry"]
+            entry["parents"] = [parent] if parent else []
+            if kind and kind != "folder": entry["mime_type"] = "application/vnd.google-apps." + kind
+            if target: entry["shortcut"] = {"targetId": target, "targetMimeType": "application/octet-stream", "targetResourceKey": None}
+            records[key] = record
+            return record
+        add("a-file", "ordinary.bin")
+        add("pin-cold", "cold.bin")
+        readonly = add("pin-readonly", "read-only.bin")
+        readonly["file"]["can_edit"] = False; readonly["file"]["entry"]["access"]["can_edit"] = False
+        add("pin-folder", "Pinned folder", kind="folder")
+        add("pin-child", "child.bin", parent="pin-folder")
+        add("pin-slow", "slow.bin", parent="pin-folder")
+        add("pin-link", "Target shortcut", kind="shortcut", target="pin-target")
+        add("pin-target", "target.bin", parent="")
+        add("pin-broken", "Inaccessible shortcut", kind="shortcut", target="bob-only")
+        if identity == "bob": add("bob-only", "Private Bob target", parent="")
+        add("pin-exceptions", "Exceptional folder", kind="folder")
+        for index in range(45): add(f"native-{index:02}", f"Browser document {index:02}", parent="pin-exceptions", kind="document")
+        cycle = add("pin-cycle", "Cycle shortcut", parent="pin-exceptions", kind="shortcut", target="pin-exceptions")
+        cycle["file"]["entry"]["shortcut"]["targetMimeType"] = "application/vnd.google-apps.folder"
+        add("pin-bad-name", "incompatible/name", parent="pin-exceptions")
+        denied = add("pin-denied", "denied.bin", parent="pin-exceptions")
+        denied["can_download"] = False
+        add("pin-space", "space.bin")
+        (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
+        return None
+    if action == "pins-future":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        record = remote_record("pin-future", "future.bin", b"future descendant durable bytes\x00")
+        record["file"]["entry"]["parents"] = ["pin-folder"]
+        records["pin-future"] = record
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(records)); partial.replace(path)
+        return None
+    if action == "pins-marker":
+        assert value["name"] in {"pins-hold-download", "pins-interrupt-download", "partial-scope-pin-nested"}
+        marker = ROOT / value["name"]
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        if value["name"] == "partial-scope-pin-nested" and value["value"]:
+            # Introduce the folder only after its provider listing becomes
+            # incomplete; refreshing a complete inventory replays changes and
+            # must not pretend files.list was requested again.
+            path = ROOT / f"remote-{identity}.json"
+            records = json.loads(path.read_text())
+            if "pin-nested" not in records:
+                record = remote_record("pin-nested", "Nested folder", folder=True)
+                record["file"]["entry"]["parents"] = ["pin-folder"]
+                records["pin-nested"] = record
+                partial = path.with_suffix(".partial")
+                partial.write_text(json.dumps(records)); partial.replace(path)
+        return None
+    if action == "pins-remote":
+        return json.loads((ROOT / f"remote-{identity}.json").read_text())
     if action == "files-shrink":
         path = ROOT / f"remote-{identity}.json"
         records = json.loads(path.read_text())
@@ -730,7 +791,7 @@ finally:
     preference_directory = ROOT / "config/syncjetty"
     if preference_directory.is_dir(): preference_directory.chmod(0o700)
     for handle in handles.values(): os.close(handle)
-    for pattern in ("hold-list-*", "hold-opener", "fail-unmount"):
+    for pattern in ("hold-list-*", "hold-opener", "fail-unmount", "pins-hold-download"):
         for marker in ROOT.glob(pattern): marker.unlink()
     (ROOT / "hold-credential-save").unlink(missing_ok=True)
     (ROOT / "hold-connect-response").unlink(missing_ok=True)

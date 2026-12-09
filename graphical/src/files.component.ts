@@ -26,6 +26,12 @@ export class FilesComponent {
   readonly message = signal<string | null>(null);
   readonly busy = signal(false);
   readonly actionBusy = signal(false);
+  readonly exceptions = signal<{ entry_id: string; reason: string }[]>([]);
+  readonly exceptionOffset = signal(0);
+  readonly exceptionCount = signal(0);
+  readonly exceptionError = signal<string | null>(null);
+  readonly exceptionsBusy = signal(false);
+  private exceptionGeneration = 0;
   readonly stateLabel = computed(() => {
     const files = this.inventory();
     if (!files) return 'Inventory unknown — discovery has not completed.';
@@ -67,6 +73,8 @@ export class FilesComponent {
       this.inventory.set(files); this.error.set(null);
       // A removed row does not silently select a different item.
       if (this.selectedId() && !files.entries.some(item => item.entry.id === this.selectedId())) this.selectedId.set(null);
+      if (this.selected()?.pin?.exception_count) void this.loadExceptions();
+      else this.resetExceptions();
     } catch (error: unknown) {
       if (!this.disposed && generation === this.generation) this.error.set(String(error instanceof Error ? error.message : error));
     } finally {
@@ -104,10 +112,40 @@ export class FilesComponent {
     }, { injector: this.injector });
   }
   page(delta: number): void { this.offset.update(offset => Math.max(0, offset + delta * 50)); this.selectedId.set(null); void this.load(false); }
-  select(item: FileItem): void { this.selectedId.set(item.entry.id); this.message.set(null); this.actionError.set(null); }
+  select(item: FileItem): void {
+    this.selectedId.set(item.entry.id); this.message.set(null); this.actionError.set(null);
+    this.resetExceptions();
+    if (item.pin?.exception_count) void this.loadExceptions();
+  }
+  private resetExceptions(): void {
+    this.exceptionGeneration++; this.exceptions.set([]); this.exceptionOffset.set(0);
+    this.exceptionCount.set(0); this.exceptionError.set(null); this.exceptionsBusy.set(false);
+  }
+  async loadExceptions(delta = 0): Promise<void> {
+    const item = this.selected();
+    if (!item?.pin?.exception_count) { this.resetExceptions(); return; }
+    const generation = ++this.exceptionGeneration;
+    const accountId = this.account().identity.id;
+    const offset = Math.max(0, this.exceptionOffset() + delta * 40);
+    this.exceptionsBusy.set(true);
+    try {
+      const result = await window.syncjetty.pending(accountId, 0, { kind: 'pin', id: item.entry.id }, offset);
+      if (this.disposed || generation !== this.exceptionGeneration || accountId !== this.account().identity.id || item.entry.id !== this.selectedId()) return;
+      const selected = result.selected;
+      const count = selected?.exception_count ?? 0;
+      if (offset > 0 && offset >= count) { this.exceptionOffset.set(0); void this.loadExceptions(); return; }
+      this.exceptions.set(selected?.exceptions ?? []); this.exceptionCount.set(count);
+      this.exceptionOffset.set(offset); this.exceptionError.set(null);
+    } catch (error: unknown) {
+      if (generation === this.exceptionGeneration) this.exceptionError.set(String(error instanceof Error ? error.message : error));
+    } finally {
+      if (generation === this.exceptionGeneration) this.exceptionsBusy.set(false);
+    }
+  }
   readDetail(): void { this.detailHeading()?.nativeElement.focus(); this.detailHeading()?.nativeElement.scrollIntoView({ block: 'nearest' }); }
   folder(item: FileItem): boolean { return item.entry.mime_type === 'application/vnd.google-apps.folder'; }
   native(item: FileItem): boolean { return ['document', 'spreadsheet', 'presentation'].some(kind => item.entry.mime_type === 'application/vnd.google-apps.' + kind); }
+  pinnable(item: FileItem): boolean { return !item.entry.mime_type.startsWith('application/vnd.google-apps.') || this.folder(item) || !!item.entry.shortcut; }
   async action(operation: FileOperation): Promise<void> {
     const item = this.selected();
     if (!item || this.actionBusy()) return;

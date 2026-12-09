@@ -74,9 +74,51 @@ struct FileItem<'a> {
     location: String,
     access: &'static str,
     offline: String,
+    pin: Option<OfflinePin>,
     hold: Option<String>,
     shortcut_error: Option<&'a str>,
     membership_available: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct OfflinePin {
+    state: &'static str,
+    reason: Option<String>,
+    available_files: usize,
+    total_files: usize,
+    downloaded_bytes: u64,
+    discovery_complete: bool,
+    exception_count: usize,
+}
+
+impl OfflinePin {
+    fn project(pin: &crate::FilePin, entry: &crate::Entry, held: bool) -> Self {
+        let (mut available_files, mut total_files, mut downloaded_bytes) = (0, 0, 0u64);
+        let tree = entry.is_folder() || entry.is_shortcut();
+        let discovery_complete = pin.progress.as_ref().map_or(!tree, |progress| progress.discovery_complete) && !held;
+        let mut count = |state: &PinState| {
+            total_files += 1;
+            match state {
+                PinState::Available { bytes } => { available_files += 1; downloaded_bytes = downloaded_bytes.saturating_add(*bytes); }
+                PinState::Downloading { bytes, .. } => downloaded_bytes = downloaded_bytes.saturating_add(*bytes),
+                _ => {}
+            }
+        };
+        if let Some(progress) = &pin.progress {
+            for entry in &progress.entries { count(&entry.state); }
+        } else if !tree { count(&pin.state); }
+        Self {
+            state: if held { "failed" } else { match &pin.state {
+                PinState::Available { .. } if discovery_complete => "available",
+                PinState::Available { .. } | PinState::Queued => "queued",
+                PinState::Downloading { .. } => "downloading",
+                PinState::Error(_) => "failed",
+            } },
+            reason: match &pin.state { PinState::Error(reason) => Some(reason.clone()), _ => None },
+            available_files, total_files, downloaded_bytes, discovery_complete,
+            exception_count: pin.progress.as_ref().map_or(0, |progress| progress.exceptions.len()),
+        }
+    }
 }
 
 fn folder_location(account: &Account, folder_id: &str) -> String {
@@ -141,13 +183,12 @@ impl<'a> Files<'a> {
                 } } else if entry.is_folder() { "Folder metadata only; contents not guaranteed offline".into() }
                 else if entry.is_shortcut() { "Shortcut target availability is account-scoped; resolve before pinning".into() }
                 else { "Cloud-only; online on-demand access required".into() };
-            let offline = if let Some(progress) = pin.and_then(|pin| pin.progress.as_ref()).filter(|_| entry_hold.is_none()) {
-                format!("{offline}; {} tracked descendants; discovery {}; exceptions: {}", progress.entries.len(), if progress.discovery_complete { "complete" } else { "partial" }, progress.exceptions.iter().map(|exception| format!("{}: {}", exception.entry_id, exception.reason)).take(20).collect::<Vec<_>>().join("; "))
-            } else { offline };
+            // Detail exceptions use the existing bounded Pending projection;
+            // never flatten an entire tree into every inventory row.
             let offline = if pending_upload { format!("{offline}; pending upload") } else { offline };
             FileItem { entry, location: format!("{location} / {}", entry.name),
                 access: if entry_hold.is_some() { "Access held" } else { match &entry.access { Some(access) if access.can_edit => "Writable", Some(_) => "Read-only", None => "Access unknown" } },
-                offline, hold: entry_hold,
+                offline, pin: pin.map(|pin| OfflinePin::project(pin, entry, entry_hold.is_some())), hold: entry_hold,
                 shortcut_error: account.shortcut_errors.get(&entry.id).map(String::as_str),
                 membership_available: crate::engine::shared_drives::containing_drive(account, &entry.id).map(|drive| drive.available && account.shared_drive_error.is_none()),
             }

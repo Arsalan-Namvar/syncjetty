@@ -227,9 +227,10 @@ impl Engine {
         let _storage = self.0.storage.lock().await;
         if let Some(reservation) = self.admit_volume(path, bytes)? { return Ok(reservation); }
         let mut state = self.0.state.lock().await;
-        state.snapshot.notice = Some("Low disk space: inspection download blocked; free space and retry.".into());
+        let reason = "Low disk space: inspection download blocked; free space and retry.";
+        state.snapshot.notice = Some(reason.into());
         state.persist()?;
-        Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason)
     }
 
     pub(super) async fn reserve_space(&self, account: &str, entry: &str, bytes: u64, evictable: bool) -> Result<Reservation> {
@@ -241,8 +242,9 @@ impl Engine {
         if let Some(reservation) = self.admit_volume(&self.0.cache, bytes)? { return Ok(reservation); }
         self.evict_locked(&mut state, account, 0, Some(entry))?;
         if let Some(reservation) = self.admit_volume(&self.0.cache, bytes)? { return Ok(reservation); }
-        state.snapshot.notice = Some("Low disk space: download/write blocked; protected data and acknowledged saves retained. Free disk space and retry.".into());
+        let reason = "Low disk space: download/write blocked; protected data and acknowledged saves retained. Free disk space and retry.";
+        state.snapshot.notice = Some(reason.into());
         state.persist()?;
-        Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason)
     }
 }

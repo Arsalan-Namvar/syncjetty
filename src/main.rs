@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use std::{os::unix::process::CommandExt, sync::Arc};
-use syncjetty::{Command, Dependencies, Engine, google::{Google, SecretService}, ipc::{Client, Daemon}, settings, tray, tui};
+use syncjetty::{Command, Dependencies, Engine, google::{Google, SecretService}, ipc::{Client, Daemon}, settings, tray, tui, workspace};
 
 #[tokio::main]
 async fn main() {
@@ -49,8 +49,10 @@ async fn run() -> Result<()> {
         }
         return settings::run_targeted(Client::new()?, account.map(|account| (account, problem)));
     }
-    if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|tray|daemon|status|quit]"); }
+    if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|workspace|workspace-bridge|tray|daemon|status|quit]"); }
     match mode.as_str() {
+        "workspace" => workspace::launch(),
+        "workspace-bridge" => workspace::bridge(Client::new()?).await,
         "daemon" => {
             let daemon = Daemon::acquire()?;
             let dependencies = Dependencies {
@@ -79,11 +81,12 @@ async fn run() -> Result<()> {
             Ok(())
         }
         "--help" | "-h" => {
+            println!("Staged Material workspace: syncjetty workspace (requires the installed sibling graphical bundle). GTK settings/tray/notification routes remain unchanged until coordinated cutover.");
             println!("Graphical settings: syncjetty settings (native GTK4; Wayland or X11). Closing settings leaves the engine running.");
             println!("Tray: syncjetty tray (StatusNotifierItem/dbusmenu; requires a session bus and desktop tray host). Starts/attaches to the same daemon. Daemon login startup also attaches a tray when the session bus is available.");
-            println!("Usage: syncjetty [tui|settings|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  Graphical controls; closing them leaves drives running\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing either control interface leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
+            println!("Usage: syncjetty [tui|settings|workspace|tray|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  GTK graphical controls; closing them leaves drives running\n  workspace Staged Material account-health workspace (installed bundle)\n  tray      Native desktop status menu\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing control interfaces leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
             Ok(())
         }
-        _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|tray|daemon|status|quit]"),
+        _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|workspace|workspace-bridge|tray|daemon|status|quit]"),
     }
 }

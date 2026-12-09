@@ -100,6 +100,7 @@ fn account_snapshot() -> Snapshot {
             }],
         }],
         authorizing: false, notice: None,
+        authorization_operation: None,
         notifications: syncjetty::notifications::DeliveryState {
             status: "Desktop notifications available".into(),
             problems: vec![

@@ -46,8 +46,8 @@
     }
     @if (actionMessage()) { <p class="action-notice" role="status">{{ actionMessage() }}</p> }
     @if (actionError()) { <p class="failure-banner" role="alert">{{ actionError() }}</p> }
-    @if (health()?.notice; as notice) { <p class="state-note">{{ notice }}</p> }
-    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress. Complete it in the browser and legacy settings; this is not account activation.</p> }
+    @if (health()?.notice; as notice) { <p class="state-note" role="status" aria-live="polite">{{ notice }}</p> }
+    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress in the system browser. Existing accounts remain connected; sign-in does not activate a new drive.</p> }
 
     @if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
@@ -109,9 +109,10 @@ systemctl --user disable syncjetty.service</pre>
             <sj-account-health [account]="account" [details]="true" (openLegacy)="legacy(account.identity.id, $event)" />
             <p class="supporting">A successful metadata check does not mean uploads are cloud-complete.</p>
           </mat-card-content></mat-card>
+          <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
-            <p>Files, recovery, and account changes remain in the existing settings during this staged migration. Each action below opens controls for this account, without changing its state.</p>
+            <p>Files, recovery, cache, and disconnect review remain in the existing settings during this staged migration. Account activity and streamed storage controls above act only on the identified account.</p>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Files</h3><p>Review mount and account controls in legacy settings. It does not open a file browser or a Files view.</p>

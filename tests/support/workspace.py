@@ -21,9 +21,29 @@ ROOT.mkdir(parents=True, exist_ok=True)
 log = (ROOT / "fixture.log").open("wb")
 daemon = None
 windows = []
+handles = {}
+binary = ROOT / "bin"
+binary.mkdir()
+real_unmount = __import__("shutil").which("fusermount3")
+assert real_unmount, "fuse3/fusermount3 is required; missing prerequisite is not a pass"
+opener = binary / "xdg-open"
+opener.write_text("#!" + sys.executable + "\nimport os,pathlib,sys,time\n"
+                  "root=pathlib.Path(os.environ['SYNCJETTY_SETTINGS_ROOT'])\n"
+                  "with (root/'opened-paths').open('a') as log: log.write(sys.argv[1]+'\\n')\n"
+                  "while (root/'hold-opener').exists(): time.sleep(0.02)\n"
+                  "sys.exit(1 if (root/'fail-opener').exists() else 0)\n")
+opener.chmod(0o700)
+unmounter = binary / "fusermount3"
+unmounter.write_text("#!" + sys.executable + "\nimport os,pathlib,sys\n"
+                     "root=pathlib.Path(os.environ['SYNCJETTY_SETTINGS_ROOT'])\n"
+                     "with (root/'unmount-arguments').open('a') as log: log.write(repr(sys.argv[1:])+'\\n')\n"
+                     "if (root/'fail-unmount').exists(): sys.stderr.write('controlled disk unmount refusal'); sys.exit(1)\n"
+                     "os.execv(" + repr(real_unmount) + ", ['fusermount3']+sys.argv[1:])\n")
+unmounter.chmod(0o700)
 env = dict(os.environ, XDG_RUNTIME_DIR=str(ROOT / "runtime"),
            XDG_STATE_HOME=str(ROOT / "state"), XDG_CONFIG_HOME=str(ROOT / "config"),
-           SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"))
+           SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"),
+           PATH=str(binary) + os.pathsep + os.environ["PATH"])
 if os.environ.get("WAYLAND_DISPLAY"):
     display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
     env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
@@ -50,6 +70,7 @@ def command(value):
     action = value["action"]
     identity = value.get("id", "alice")
     if action == "start":
+        if daemon and daemon.poll() is None: return env
         start()
         return env
     if action == "suspend":
@@ -58,7 +79,8 @@ def command(value):
     if action == "connect":
         (ROOT / "next-identity").write_text(identity)
         (ROOT / f"display-name-{identity}").write_text("同じ名前 — Shared account name " + "long identity " * 8)
-        records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin")}
+        records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin"),
+                   "demand": remote_record("demand", "demand.bin", contents=b"paused on-demand bytes\x00\xff")}
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         fixture.request(ROOT, {"Connect": {"reconnect": None}})
         return fixture.until("connected " + identity, lambda: next((a for a in fixture.request(ROOT)["accounts"]
@@ -66,7 +88,12 @@ def command(value):
     if action == "activate":
         fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
                         "cache_bytes": 1024 ** 3, "accept_deletion": True}})
-        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted" and not a["checking"] and a["last_successful_check"] is not None)
+        def mounted():
+            account = fixture.account(ROOT, identity)
+            if isinstance(account["mount"], dict) and "Failed" in account["mount"]:
+                raise AssertionError("Required real FUSE mount failed; mounted acceptance is BLOCKED, not passed: " + account["mount"]["Failed"])
+            return account if account["mount"] == "Mounted" and not account["checking"] and account["last_successful_check"] is not None else None
+        return fixture.until("real mounted account " + identity, mounted)
     if action == "activate-refused":
         fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
                         "cache_bytes": 1024 ** 3, "accept_deletion": True}})
@@ -123,6 +150,8 @@ def command(value):
         review = next(r for r in snapshot["disconnect_reviews"] if r["identity"]["id"] == identity)
         return fixture.request(ROOT, {"Disconnect": {"account_id": identity, "review": review["revision"]}})
     if action == "snapshot":
+        # Snapshot is the public observer; all fixture changes below are external
+        # provider, filesystem, credential and opener inputs/observations only.
         return fixture.request(ROOT)
     if action == "stop":
         fixture.request(ROOT, "Quit")
@@ -130,8 +159,18 @@ def command(value):
         return None
     if action == "a11y":
         def selected_names():
-            names = [node.get_name() for node in fixture.walk(fixture.Atspi.get_desktop(0)) if node.get_name()]
-            return names if any(identity + "@example.test" in name for name in names) else None
+            nodes = [fixture.Atspi.get_desktop(0)]
+            names = []
+            while nodes:
+                node = nodes.pop()
+                if node is None:
+                    continue
+                node.clear_cache()
+                name = node.get_name()
+                if name:
+                    names.append(name)
+                nodes.extend(node.get_child_at_index(index) for index in range(node.get_child_count()))
+            return names if any(identity + "@example.test" in name for name in names) and all(name in names for name in value.get("required", [])) else None
         return fixture.until("native selected account accessibility", selected_names)
     if action == "native-back":
         node = fixture.until("native All accounts action", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0))
@@ -150,6 +189,53 @@ def command(value):
         close = next(n for n in fixture.walk(root) if n.get_name() == "Close settings")
         assert close.get_action_iface().do_action(0)
         return None
+    if action == "authorization-input":
+        (ROOT / "next-identity").write_text(value["identity"])
+        return None
+    if action == "authorization-start":
+        (ROOT / "next-identity").write_text(value.get("identity", "cancel"))
+        return fixture.request(ROOT, {"Connect": {"reconnect": identity}})
+    if action == "authorization-replace":
+        operation = value["operation"]
+        fixture.request(ROOT, {"CancelAuthorization": {"operation_id": operation["id"], "reconnect": operation["reconnect"]}})
+        fixture.until("previous authorization settled", lambda: not fixture.request(ROOT)["authorizing"])
+        (ROOT / "next-identity").write_text("cancel")
+        return fixture.request(ROOT, {"Connect": {"reconnect": identity}})
+    if action == "activity-marker":
+        name = value["name"]
+        assert name in ("fail-opener", "hold-opener", "fail-unmount", "fail-list-alice")
+        marker = ROOT / name
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "mount-obstruction":
+        path = ROOT / f"{identity}-drive" / "unrelated-local-file"
+        assert fixture.account(ROOT, identity)["mount"] != "Mounted"
+        if value["value"]: path.write_bytes(b"never adopt this local file")
+        else:
+            assert path.read_bytes() == b"never adopt this local file"
+            path.unlink()
+        return None
+    if action == "busy-handle":
+        if not value["value"]:
+            os.close(handles.pop(identity))
+        else:
+            path = ROOT / f"{identity}-drive"
+            handles[identity] = os.open(path if value["directory"] else path / "file.bin", os.O_RDONLY | (os.O_DIRECTORY if value["directory"] else 0))
+        return None
+    if action == "read-mounted":
+        return list((ROOT / f"{identity}-drive" / "file.bin").read_bytes())
+    if action == "read-uncached":
+        try: return list((ROOT / f"{identity}-drive" / "demand.bin").read_bytes())
+        except OSError as error: return {"errno": error.errno}
+    if action == "activity-evidence":
+        def lines(name):
+            path = ROOT / name
+            return path.read_text().splitlines() if path.exists() else []
+        return {"network": lines("network"), "authorizations": lines("authorizations"),
+                "credential_saves": lines("credential-saves"), "opened_paths": lines("opened-paths"),
+                "unmount_arguments": lines("unmount-arguments"),
+                "remote": json.loads((ROOT / f"remote-{identity}.json").read_text())}
     raise AssertionError(f"Unknown fixture action: {action}")
 
 
@@ -181,7 +267,9 @@ try:
                     pass
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
-    for marker in ROOT.glob("hold-list-*"): marker.unlink()
+    for handle in handles.values(): os.close(handle)
+    for pattern in ("hold-list-*", "hold-opener", "fail-unmount"):
+        for marker in ROOT.glob(pattern): marker.unlink()
     if daemon and daemon.poll() is None:
         daemon.send_signal(signal.SIGCONT)
         fixture.request(ROOT, "Quit")

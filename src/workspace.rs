@@ -1,5 +1,5 @@
 //! Narrow graphical transport: the daemon remains the only state/lifecycle authority.
-use crate::{Account, CacheUsage, Command, ContentState, Identity, MountState, PinState, Snapshot, UploadState, ipc::Client};
+use crate::{Account, AuthorizationOperation, CacheUsage, Command, ContentState, Identity, MountState, PinState, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{os::unix::process::CommandExt, process::Stdio};
@@ -14,6 +14,14 @@ const MAX_ERROR_BYTES: usize = 1024;
 enum Request {
     Status,
     Legacy { account_id: Option<String>, problem: LegacyProblem },
+    SetPaused { account_id: String, paused: bool },
+    SetOffline { account_id: String, offline: bool },
+    SyncNow { account_id: String },
+    Reconnect { account_id: String },
+    CancelReconnect { account_id: String, operation_id: String },
+    Mount { account_id: String },
+    Unmount { account_id: String },
+    OpenStorage { account_id: String },
     Quit,
 }
 
@@ -36,6 +44,8 @@ impl LegacyProblem {
 struct Health<'a> {
     accounts: Vec<HealthAccount<'a>>,
     authorizing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization_operation: &'a Option<AuthorizationOperation>,
     notice: &'a Option<String>,
 }
 
@@ -64,6 +74,7 @@ impl<'a> Health<'a> {
             accounts: snapshot.accounts.iter().map(|account| HealthAccount::project(account, snapshot)).collect(),
             authorizing: snapshot.authorizing,
             notice: &snapshot.notice,
+            authorization_operation: &snapshot.authorization_operation,
         }
     }
 }
@@ -146,6 +157,28 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             } else {
                 client.request(Command::Snapshot).await?
             };
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        Request::Reconnect { account_id } => {
+            let snapshot = client.request(Command::Connect { reconnect: Some(account_id) }).await?;
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        Request::CancelReconnect { account_id, operation_id } => {
+            let snapshot = client.request(Command::CancelAuthorization { operation_id, reconnect: Some(account_id) }).await?;
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        request @ (Request::SetPaused { .. } | Request::SetOffline { .. } | Request::SyncNow { .. }
+            | Request::Mount { .. } | Request::Unmount { .. } | Request::OpenStorage { .. }) => {
+            let command = match request {
+                Request::SetPaused { account_id, paused } => Command::SetPaused { account_id, paused },
+                Request::SetOffline { account_id, offline } => Command::SetOffline { account_id, offline },
+                Request::SyncNow { account_id } => Command::SyncNow { account_id },
+                Request::Mount { account_id } => Command::Mount { account_id },
+                Request::Unmount { account_id } => Command::Unmount { account_id },
+                Request::OpenStorage { account_id } => Command::OpenStorage { account_id },
+                _ => unreachable!(),
+            };
+            let snapshot = client.request(command).await?;
             Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
         }
         Request::Legacy { account_id, problem } => {

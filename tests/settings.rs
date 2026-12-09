@@ -19,6 +19,12 @@ impl CredentialStore for Vault {
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })
     }
     fn save(&self, account: &str, _: &Credentials) -> anyhow::Result<()> {
+        if self.0.join("hold-credential-save").exists() {
+            std::fs::write(self.0.join("credential-save-entered"), account)?;
+            while self.0.join("hold-credential-save").exists() { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        }
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("credential-saves"))?;
+        writeln!(log, "{account}")?;
         std::fs::write(self.0.join(format!("credential-{account}")), b"controlled credential")?;
         Ok(())
     }
@@ -133,6 +139,8 @@ impl Drive for DesktopDrive {
         drop(log);
         if identity == "cancel" { cancel.cancelled().await; return Err(ProviderError::Cancelled); }
         if identity == "unavailable" { return Err(ProviderError::Unavailable); }
+        if identity == "configuration" { return Err(ProviderError::Configuration("Google sign-in is unavailable in this build. Install a release with Google sign-in enabled, then retry. No account was activated.".into())); }
+        if identity == "invalid" { return Err(ProviderError::InvalidResponse); }
         let _ = std::fs::remove_file(self.0.join(format!("revoked-{identity}")));
         let name = std::fs::read_to_string(self.0.join(format!("display-name-{identity}")))
             .unwrap_or_else(|_| format!("名前-é-{identity}"));
@@ -234,6 +242,9 @@ impl Drive for DesktopDrive {
             let changes = self.records(credentials)?.into_values().filter(|record| record.trashed)
                 .map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: true, entry: Some(record.file.entry) }).collect();
             return Ok(ChangesPage { changes, next_page: None, new_start: Some("cursor".into()) });
+        }
+        if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
+            return Err(ProviderError::Unavailable);
         }
         if self.0.join("conflict-fixture").exists() {
             return Ok(ChangesPage { changes: self.records(credentials)?.into_values().filter(|record| record.file.entry.id != "root").map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: record.trashed, entry: Some(record.file.entry) }).collect(), next_page: None, new_start: Some("cursor".into()) });

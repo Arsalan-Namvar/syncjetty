@@ -1,0 +1,131 @@
+import { afterNextRender, ChangeDetectionStrategy, Component, computed, ElementRef, inject, Injector, input, output, signal } from '@angular/core';
+import { MatButtonModule } from '@angular/material/button';
+import { MatCardModule } from '@angular/material/card';
+import { MAT_DIALOG_DATA, MatDialog, MatDialogModule } from '@angular/material/dialog';
+import { MatProgressBarModule } from '@angular/material/progress-bar';
+import { AuthorizationOperation, Health, HealthAccount, Identity } from './bridge';
+
+@Component({
+  selector: 'sj-reconnect-review',
+  standalone: true,
+  imports: [MatButtonModule, MatDialogModule],
+  template: `
+    <h2 mat-dialog-title>Reconnect this account</h2>
+    <mat-dialog-content>
+      <p>{{ identity.name }} · {{ identity.email }}</p>
+      <p>ID: {{ identity.id }}</p>
+      <p>Choose this same Google account in the system browser. A different identity will be rejected, not connected or substituted. Your mount, offline policy and retained local work are preserved.</p>
+    </mat-dialog-content>
+    <mat-dialog-actions align="end">
+      <button mat-button [mat-dialog-close]="false" cdkFocusInitial>Cancel review</button>
+      <button mat-flat-button [mat-dialog-close]="true">Continue reconnect</button>
+    </mat-dialog-actions>`,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class ReconnectReviewComponent {
+  readonly identity = inject<Identity>(MAT_DIALOG_DATA);
+}
+
+@Component({
+  selector: 'sj-account-activity',
+  standalone: true,
+  imports: [MatButtonModule, MatCardModule, MatDialogModule, MatProgressBarModule],
+  template: `
+    <mat-card appearance="outlined" [attr.data-account-id]="account().identity.id">
+      <mat-card-content>
+        <section aria-labelledby="activity-heading" [attr.aria-busy]="busy() !== null">
+          <h2 id="activity-heading">Account activity and streamed storage</h2>
+          <p>{{ account().identity.email }} · ID: {{ account().identity.id }}</p>
+          <p>Pause stops background work, not explicit on-demand reads. Work offline blocks account networking. Resume never turns off Work offline.</p>
+          <div class="activity-controls">
+            <button mat-stroked-button data-focus-action="pause" [attr.aria-disabled]="busy() !== null" (click)="pause()">{{ account().paused ? 'Resume' : 'Pause' }}</button>
+            <button mat-stroked-button data-focus-action="offline" [attr.aria-pressed]="account().work_offline" [attr.aria-disabled]="busy() !== null" (click)="offline()">Work offline</button>
+            <button mat-stroked-button data-focus-action="sync" [attr.aria-disabled]="busy() !== null" (click)="sync()">Sync now</button>
+            <button mat-stroked-button data-focus-action="reconnect" [attr.aria-disabled]="busy() !== null || authorizing()" (click)="reviewReconnect()">Reconnect</button>
+            @if (reconnectOperation()) {
+              <button mat-button data-focus-action="cancel-reconnect" (click)="cancelReconnect()">Cancel sign-in for {{ account().identity.email }}</button>
+            }
+          </div>
+          <p>Sync now requests a metadata check under the current policy. It does not resume paused uploads or mean all pending work is complete.</p>
+          <p>Streamed storage: {{ account().mount_path }}</p>
+          @if (!account().activated) { <p>Review and activate this account in legacy settings before mounting.</p> }
+          <div class="activity-controls">
+            <button mat-stroked-button data-focus-action="mount" [attr.aria-disabled]="busy() !== null" (click)="mount()">{{ failedMount() ? 'Retry mount' : 'Mount streamed storage' }}</button>
+            <button mat-stroked-button data-focus-action="unmount" [attr.aria-disabled]="busy() !== null" (click)="unmount()">Safe unmount</button>
+            <button mat-flat-button data-focus-action="open" [attr.aria-disabled]="busy() !== null" (click)="open()">Open streamed storage</button>
+          </div>
+          <p>Open uses only the actual mounted drive, never its backing directory. If safe unmount is refused, close this account’s files, working directories and file manager, then retry. No forced or lazy unmount is offered; retained work is preserved.</p>
+        </section>
+        @if (busy()) { <mat-progress-bar mode="indeterminate" aria-label="Account action in progress" /> }
+        <p role="status" aria-live="polite" aria-atomic="true">{{ busy() ?? message() }}</p>
+        @if (error()) { <p class="failure-banner" role="alert">{{ error() }}</p> }
+      </mat-card-content>
+    </mat-card>`,
+  styles: ['.activity-controls { display: flex; flex-wrap: wrap; gap: 8px; } mat-card { margin-block: 16px; } p { overflow-wrap: anywhere; }'],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class AccountActivityComponent {
+  readonly account = input.required<HealthAccount>();
+  readonly authorizing = input.required<boolean>();
+  readonly authorizationOperation = input<AuthorizationOperation | null>(null);
+  readonly healthChange = output<Health>();
+  readonly busy = signal<string | null>(null);
+  readonly message = signal<string | null>(null);
+  readonly error = signal<string | null>(null);
+  readonly reconnectOperation = computed(() => {
+    const operation = this.authorizationOperation();
+    return operation?.reconnect === this.account().identity.id ? operation : null;
+  });
+  private readonly dialog = inject(MatDialog);
+  private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly injector = inject(Injector);
+
+  failedMount(): boolean { return typeof this.account().mount !== 'string'; }
+  pause(): void {
+    const account = this.account();
+    void this.run(account.paused ? 'Resume' : 'Pause', () => window.syncjetty.setPaused(account.identity.id, !account.paused),
+      account.paused ? 'Background activity resumed; Work offline is unchanged.' : 'Background activity paused; explicit on-demand reads remain available online.');
+  }
+  offline(): void {
+    const account = this.account();
+    void this.run('Change network policy', () => window.syncjetty.setOffline(account.identity.id, !account.work_offline),
+      account.work_offline ? 'Work offline turned off; Pause is unchanged.' : 'Work offline enabled. Cached reads and local saves remain available; already-started requests may finish.');
+  }
+  sync(): void { const id = this.account().identity.id; void this.run('Sync now', () => window.syncjetty.syncNow(id), 'Metadata check requested. Pause and Work offline are unchanged; uploads are not confirmed complete.'); }
+  mount(): void { const id = this.account().identity.id; void this.run('Mount', () => window.syncjetty.mount(id), 'Mount requested. Review the mount status for completion or a failure; retry after correcting the reported cause.'); }
+  unmount(): void { const id = this.account().identity.id; void this.run('Safe unmount', () => window.syncjetty.unmount(id), 'Safe unmount requested. Wait for Unmounted; any refusal remains visible in account health. Close open files, directories and file manager before retrying.'); }
+  open(): void { const id = this.account().identity.id; void this.run('Open streamed storage', () => window.syncjetty.openStorage(id), 'Storage opener requested, not confirmed opened. Review engine status for opener failure; configure a default file manager and retry if needed.'); }
+  reviewReconnect(): void {
+    if (this.busy() || this.authorizing()) return;
+    const identity = { ...this.account().identity };
+    this.dialog.open(ReconnectReviewComponent, { data: identity, ariaLabel: 'Review same-account reconnect', maxWidth: '560px', width: 'calc(100% - 32px)' })
+      .afterClosed().subscribe((approved: boolean | undefined) => {
+        if (!approved || this.account().identity.id !== identity.id) return;
+        void this.run('Reconnect', () => window.syncjetty.reconnect(identity.id), 'Sign-in requested in the system browser. Only the reviewed account may reconnect; cancel sign-in to keep existing account state.');
+      });
+  }
+  cancelReconnect(): void {
+    const operation = this.reconnectOperation();
+    if (!operation || operation.reconnect === null) return;
+    const accountId = operation.reconnect;
+    void this.run('Cancel sign-in', () => window.syncjetty.cancelReconnect(accountId, operation.id), 'Sign-in cancellation requested. Existing accounts and retained work are unchanged.').then(cancelled => {
+      if (cancelled) {
+        afterNextRender(() => this.element.nativeElement.querySelector<HTMLElement>('[data-focus-action="reconnect"]')?.focus(), { injector: this.injector });
+      }
+    });
+  }
+  private async run(label: string, operation: () => Promise<Health>, result: string): Promise<boolean> {
+    if (this.busy()) return false;
+    const identity = this.account().identity;
+    this.busy.set(label + ' — ' + identity.email + '…');
+    this.error.set(null); this.message.set(null);
+    try {
+      this.healthChange.emit(await operation());
+      this.message.set(identity.email + ': ' + result);
+      return true;
+    } catch (error: unknown) {
+      this.error.set(label + ' refused or failed for ' + identity.email + ': ' + (error instanceof Error ? error.message : String(error)) + ' Correct the reported cause and retry; no other account was targeted.');
+      return false;
+    } finally { this.busy.set(null); }
+  }
+}

@@ -10,7 +10,9 @@
     "typecheck": "ngc --project tsconfig.app.json --noEmit",
     "start": "electron .",
     "acceptance": "node acceptance.cjs",
-    "acceptance:files": "node files-acceptance.cjs"
+    "acceptance:files": "node files-acceptance.cjs",
+    "acceptance:activation": "node activation.acceptance.cjs",
+    "acceptance:appearance": "node appearance-acceptance.cjs"
   },
   "dependencies": {
     "@angular/cdk": "22.3.2",

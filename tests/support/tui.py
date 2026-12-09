@@ -154,6 +154,7 @@ try:
         expect("Evictable: 28 bytes")
         expect("Protected: 0 bytes")
         key(b"\x1b")
+        expect("Account 1/1:")
         resize(48, 160)
         expect("Mounted - U safely unmounts")
         key(b"o")
@@ -167,6 +168,7 @@ try:
         expect("Evictable: 0 bytes")
         expect("Protected: 0 bytes")
         key(b"\x1b")
+        expect("Account 1/1:")
         try:
             mounted_file.read_bytes()
         except OSError as error:
@@ -197,6 +199,7 @@ try:
         expect("Protected: 29 bytes")
         assert mounted_file.read_bytes() == b"durable TUI save\0exact bytes\n"
         key(b"\x1b")
+        expect("Account 1/1:")
         resize(10, 100)
         expect("Work offline - o reconnects network")
         expect("Pending upload")
@@ -239,6 +242,7 @@ try:
         assert mounted_file.read_bytes() == b"keep this conflicting local save\n"
         assert (root / "remote-bytes").read_bytes() == b"durable TUI save\0exact bytes\n"
         key(b"\x1b")
+        expect("Account 1/1:")
         expect("Mounted - U safely unmounts")
         key(b"U")
         expect("Unmounted - M mounts")

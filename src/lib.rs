@@ -192,7 +192,7 @@ impl Listing {
 
     fn name_problem_reason(&self, entry: &Entry) -> Option<&'static str> {
         let represented = entry.mount_name();
-        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.contains(['/', '\0']) {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.as_bytes().contains(&b'/') || entry.name.as_bytes().contains(&0) {
             Some("Name held: Linux-incompatible name; explicit remote rename required")
         } else if self.duplicate_names.contains(&entry.name) {
             Some("Name held: duplicate sibling name; explicit remote rename required")
@@ -552,10 +552,32 @@ pub struct DisconnectRemoval {
     pub credentials_removed: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct AuthorizationOperation {
+    pub id: String,
+    pub reconnect: Option<String>,
+}
+
+/// A settled attempt's own committed identity; absence means failure or cancellation.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct AuthorizationOutcome {
+    pub operation_id: String,
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub authorizing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_operation: Option<AuthorizationOperation>,
+    /// One-use receipt returned only by ReserveAuthorization; never starts consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_reservation: Option<AuthorizationOperation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_outcomes: Vec<AuthorizationOutcome>,
     pub notice: Option<String>,
     #[serde(default)]
     pub notifications: notifications::DeliveryState,
@@ -603,6 +625,10 @@ pub struct SearchResult {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum Command {
     Connect { reconnect: Option<String> },
+    ReserveAuthorization { reconnect: Option<String> },
+    ConnectAuthorization { operation_id: String, reconnect: Option<String> },
+    CancelAuthorization { operation_id: String, reconnect: Option<String> },
+    CancelAuthorizationAttempt { operation_id: String, reconnect: Option<String> },
     Cancel,
     Activate { account_id: String, mount_path: PathBuf, cache_bytes: u64, accept_deletion: bool },
     Browse { account_id: String, folder_id: String, more: bool },

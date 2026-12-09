@@ -4,23 +4,28 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatDividerModule } from '@angular/material/divider';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
+import { SetupComponent } from './setup.component';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
 import { FilesComponent } from './files.component';
+import { AccountActivityComponent } from './account-activity.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
+import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
 type Route = 'accounts' | 'overview' | 'files' | 'preferences';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, FilesComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, FilesComponent, AppearanceComponent, AccountActivityComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class WorkspaceComponent {
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
+  private readonly dialogs = inject(MatDialog);
   readonly heading = viewChild<ElementRef<HTMLHeadingElement>>('workspaceHeading');
   readonly health = signal<Health | null>(null);
   readonly refreshing = signal(false);
@@ -32,7 +37,7 @@ export class WorkspaceComponent {
   readonly route = signal<Route>('accounts');
   readonly selection = signal<Identity | null>(null);
   readonly page = signal(0);
-  readonly appearance = signal('Light — app fallback; system appearance unavailable');
+  readonly preferences = inject(AppearancePreferences);
   readonly accounts = computed(() => this.health()?.accounts ?? []);
   readonly selected = computed(() => this.accounts().find(account => account.identity.id === this.selection()?.id) ?? null);
   readonly selectedIdentity = computed(() => this.selected()?.identity ?? this.selection());
@@ -46,20 +51,10 @@ export class WorkspaceComponent {
   private disposed = false;
 
   constructor() {
-    const dark = window.matchMedia('(prefers-color-scheme: dark)');
-    const light = window.matchMedia('(prefers-color-scheme: light)');
-    const updateAppearance = (): void => {
-      this.appearance.set(dark.matches ? 'Dark — following system' : light.matches ? 'Light — following system' : 'Light — app fallback; system appearance unavailable');
-    };
-    updateAppearance();
-    dark.addEventListener('change', updateAppearance);
-    light.addEventListener('change', updateAppearance);
     this.destroyRef.onDestroy(() => {
       this.disposed = true;
       clearTimeout(this.refreshTimer);
       if (this.focusFrame !== undefined) cancelAnimationFrame(this.focusFrame);
-      dark.removeEventListener('change', updateAppearance);
-      light.removeEventListener('change', updateAppearance);
     });
     void this.refresh();
   }
@@ -96,13 +91,14 @@ export class WorkspaceComponent {
     } finally {
       if (!this.disposed) {
         this.refreshing.set(false);
-        this.refreshTimer = setTimeout(() => { void this.refresh(); }, 15000);
+        this.refreshTimer = setTimeout(() => { void this.refresh(); }, this.route() === 'overview' ? 1000 : 15000);
       }
     }
   }
 
   navigate(route: Route): void {
     this.route.set(route);
+    if (route === 'overview') void this.refresh();
     this.focusWorkspace();
   }
 
@@ -122,6 +118,13 @@ export class WorkspaceComponent {
   changePage(delta: number): void {
     this.page.update(page => Math.max(0, Math.min(this.pageCount() - 1, page + delta)));
     this.focusWorkspace();
+  }
+
+  setup(account: HealthAccount | null = null): void {
+    const dialog = this.dialogs.open(SetupComponent, { data: account, disableClose: true, width: '680px', maxWidth: 'calc(100vw - 24px)', autoFocus: 'first-heading', restoreFocus: true });
+    dialog.afterClosed().subscribe(() => {
+      void this.refresh().then(() => { if (document.activeElement === document.body) this.focusWorkspace(); });
+    });
   }
 
   async legacy(accountId: string | null, problem: LegacyProblem): Promise<void> {

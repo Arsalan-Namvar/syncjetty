@@ -231,7 +231,7 @@ impl Google {
     fn client_id(&self) -> Result<&'static str, ProviderError> {
         self.client_id.ok_or_else(|| {
             ProviderError::Configuration(
-                "This Syncjetty build is not provisioned for Google sign-in. Obtain a publisher-provisioned release; the publisher must enable Drive, configure consent and embed a Desktop OAuth client. No user configuration file is required.".into(),
+                "Google sign-in is unavailable in this Syncjetty build. Install a release with Google sign-in enabled, then retry. No user OAuth configuration is required.".into(),
             )
         })
     }

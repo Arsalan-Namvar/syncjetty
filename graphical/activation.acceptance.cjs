@@ -233,7 +233,7 @@ let app;
     page = await launch();
     await click(page, 'Review activation for bob@example.test'); dialog = page.getByRole('dialog');
     await text(dialog, 'Google account ID: bob'); await text(dialog, 'bob@example.test');
-    const native = await external('a11y', { id: 'bob' });
+    const native = await external('a11y', { id: 'bob', required: ['Use this identity'] });
     assert(native.some(name => name === 'Use this identity'), 'Native accessibility lost guided identity controls');
     fs.writeFileSync(path.join(root, backend + '-setup-atspi.json'), JSON.stringify(native, null, 2));
     await click(dialog, 'Use this identity');

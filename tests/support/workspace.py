@@ -606,6 +606,9 @@ def command(value):
         fixture.request(ROOT, "Quit")
         assert daemon.wait(timeout=8) == 0
         return None
+    if action == "wait-stopped":
+        assert daemon.wait(timeout=8) == 0
+        return None
     if action == "a11y":
         def selected_names():
             names = []

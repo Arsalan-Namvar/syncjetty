@@ -227,6 +227,9 @@ app.whenReady().then(async () => {
   ipcMain.handle('workspace:quit', async event => {
     trusted(event);
     await request({ action: 'quit' });
+    // Safe shutdown has settled authorization/publication too. Do not send
+    // setup cancellation to the stopped daemon from the native close hooks.
+    closing = true;
     app.quit();
   });
   window = new BrowserWindow({

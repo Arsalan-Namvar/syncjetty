@@ -139,6 +139,7 @@ struct State {
     database: Connection,
     snapshot: Snapshot,
     authorization: CancellationToken,
+    authorization_settled: CancellationToken,
     generation: u64,
 }
 impl State {
@@ -146,6 +147,7 @@ impl State {
         crate::notifications::reconcile(&mut self.snapshot);
         let json = serde_json::to_string(&self.snapshot)?;
         if let Err(error) = self.database.execute("INSERT INTO state(id, snapshot) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot", params![json]) {
+            let authorization_operation = self.snapshot.authorization_operation.take();
             // Never expose approval or completed discovery that was not committed.
             let durable: Option<String> = self.database.query_row("SELECT snapshot FROM state WHERE id=1", [], |row| row.get(0)).ok();
             if let Some(durable) = durable {
@@ -155,7 +157,8 @@ impl State {
             }
             self.authorization.cancel();
             self.generation += 1;
-            self.snapshot.authorizing = false;
+            self.snapshot.authorization_operation = authorization_operation;
+            self.snapshot.authorizing = self.snapshot.authorization_operation.is_some();
             for listing in self.snapshot.accounts.iter_mut().flat_map(|a| &mut a.listings) {
                 if listing.state == Discovery::Loading {
                     listing.state = Discovery::Failed("Local storage commit failed; last durable entries retained. Retry after fixing storage.".into());
@@ -267,6 +270,7 @@ impl Engine {
             }
         };
         snapshot.authorizing = false;
+        snapshot.authorization_operation = None;
         snapshot.drive_presentation_error = None;
         snapshot.drive_unmount_errors.clear();
         for account in &mut snapshot.accounts {
@@ -295,7 +299,7 @@ impl Engine {
                 listing.state = Discovery::Failed("Discovery interrupted; retry. Last-known entries are retained.".into());
             }
         }
-        let mut state = State { database, snapshot, authorization: CancellationToken::new(), generation: 0 };
+        let mut state = State { database, snapshot, authorization: CancellationToken::new(), authorization_settled: CancellationToken::new(), generation: 0 };
         state.persist()?;
         let cache = path.with_extension("cache");
         fs::create_dir_all(&cache)?;
@@ -315,6 +319,14 @@ impl Engine {
             let engine = self.clone();
             tokio::spawn(async move { engine.shutdown_checked().await }).await??;
             return Ok(self.0.state.lock().await.snapshot.clone());
+        }
+        if let Command::CancelAuthorization { operation_id, reconnect } = command {
+            let work = self.admit_work()?;
+            let engine = self.clone();
+            return tokio::spawn(async move {
+                let _work = work;
+                engine.cancel_authorization(&operation_id, reconnect.as_deref()).await
+            }).await?;
         }
         if matches!(command, Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. }) {
             let work = self.admit_work()?;
@@ -342,6 +354,7 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         match command {
             Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. } => unreachable!("handled by owned disconnect operation"),
+            Command::CancelAuthorization { .. } => unreachable!("handled by owned authorization cancellation"),
             Command::OpenNativePath { path } => {
                 let work = _work.as_ref().unwrap().clone();
                 drop(state);
@@ -537,6 +550,7 @@ impl Engine {
                 state.authorization.cancel();
                 state.generation += 1;
                 state.snapshot.authorizing = false;
+                state.snapshot.authorization_operation = None;
                 state.snapshot.notice = Some("Authorization cancelled; existing accounts are unchanged".into());
                 state.persist()?;
             },
@@ -548,17 +562,43 @@ impl Engine {
                 } else {
                     anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
                 }
+                use rand::RngCore;
+                let mut operation_bytes = [0u8; 32];
+                rand::rngs::OsRng.try_fill_bytes(&mut operation_bytes).context("Cannot generate authorization operation identity")?;
+                let operation_id = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, operation_bytes);
                 state.authorization = CancellationToken::new();
+                state.authorization_settled = CancellationToken::new();
+                let settled = state.authorization_settled.clone();
                 state.generation += 1;
                 let generation = state.generation;
                 let cancel = state.authorization.clone();
                 state.snapshot.authorizing = true;
+                state.snapshot.authorization_operation = Some(AuthorizationOperation { id: operation_id.clone(), reconnect: reconnect.clone() });
                 state.snapshot.notice = Some("Complete authorization in the system browser; Esc cancels".into());
-                state.persist()?;
+                if let Err(error) = state.persist() {
+                    state.snapshot.authorizing = false;
+                    state.snapshot.authorization_operation = None;
+                    settled.cancel();
+                    return Err(error);
+                }
                 let work = _work.as_ref().unwrap().clone();
                 let removed = self.0.work.lock().unwrap().removed.clone();
                 let engine = self.clone();
-                tokio::spawn(async move { engine.authorize(generation, cancel, reconnect, work, removed).await; });
+                tokio::spawn(async move {
+                    engine.authorize(generation, cancel, reconnect, work, removed).await;
+                    let mut state = engine.0.state.lock().await;
+                    if state.snapshot.authorization_operation.as_ref().is_some_and(|operation| operation.id == operation_id) {
+                        state.snapshot.authorizing = false;
+                        state.snapshot.authorization_operation = None;
+                        if state.authorization.is_cancelled() {
+                            state.snapshot.notice = Some("Authorization cancelled; any completed account connection is retained".into());
+                        }
+                        if state.persist().is_err() {
+                            state.snapshot.notice = Some("Cannot persist authorization outcome; check local storage before continuing".into());
+                        }
+                    }
+                    settled.cancel();
+                });
             },
             Command::Activate { account_id, mount_path, cache_bytes, accept_deletion } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -756,13 +796,41 @@ impl Engine {
         Ok(())
     }
 
+    async fn cancel_authorization(&self, operation_id: &str, reconnect: Option<&str>) -> Result<Snapshot> {
+        let settled = {
+            let state = self.0.state.lock().await;
+            anyhow::ensure!(state.snapshot.authorization_operation.as_ref().is_some_and(|operation|
+                operation.id == operation_id && operation.reconnect.as_deref() == reconnect),
+                "Authorization operation changed or already settled; no authorization was cancelled");
+            state.authorization_settled.clone()
+        };
+        {
+            // A keyring write already publishing must settle its account first.
+            // Revalidate after waiting: this lock may now belong to a later flow.
+            let _publication = self.0.publication.lock().await;
+            let state = self.0.state.lock().await;
+            if state.snapshot.authorization_operation.as_ref().is_some_and(|operation|
+                operation.id == operation_id && operation.reconnect.as_deref() == reconnect) {
+                state.authorization.cancel();
+            }
+        }
+        settled.cancelled().await;
+        Ok(self.0.state.lock().await.snapshot.clone())
+    }
+
     async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>, _work: WorkGuard, removed: HashMap<String, u64>) {
         let authorization = self.0.dependencies.drive.authorize(cancel.clone());
-        let authorized = match &reconnect {
-            // Authorization must bypass the auth pause it is repairing, but
-            // switching offline during browser consent blocks the next HTTP call.
-            Some(account_id) => PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id.as_str()), true), authorization).await,
-            None => authorization.await,
+        let authorized = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+            result = async {
+                match &reconnect {
+                    // Authorization bypasses the auth pause it is repairing, but
+                    // switching offline during consent blocks the next HTTP call.
+                    Some(account_id) => PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id.as_str()), true), authorization).await,
+                    None => authorization.await,
+                }
+            } => result,
         };
         let _publication = self.0.publication.lock().await;
         {
@@ -795,6 +863,7 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         if state.generation != generation || cancel.is_cancelled() { return; }
         state.snapshot.authorizing = false;
+        state.snapshot.authorization_operation = None;
         let result: Result<()> = (|| {
             let identity = result?;
             if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == identity.id) {

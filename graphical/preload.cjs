@@ -14,6 +14,14 @@ contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
     ipcRenderer.on('workspace:preferences-error', failed);
     return () => ipcRenderer.removeListener('workspace:preferences-error', failed);
   },
+  setPaused: (accountId, paused) => ipcRenderer.invoke('workspace:set-paused', accountId, paused),
+  setOffline: (accountId, offline) => ipcRenderer.invoke('workspace:set-offline', accountId, offline),
+  syncNow: accountId => ipcRenderer.invoke('workspace:sync-now', accountId),
+  reconnect: accountId => ipcRenderer.invoke('workspace:reconnect', accountId),
+  cancelReconnect: (accountId, operationId) => ipcRenderer.invoke('workspace:cancel-reconnect', accountId, operationId),
+  mount: accountId => ipcRenderer.invoke('workspace:mount', accountId),
+  unmount: accountId => ipcRenderer.invoke('workspace:unmount', accountId),
+  openStorage: accountId => ipcRenderer.invoke('workspace:open-storage', accountId),
   legacy: (accountId, problem) => ipcRenderer.invoke('workspace:legacy', accountId, problem),
   quit: () => ipcRenderer.invoke('workspace:quit'),
 }));

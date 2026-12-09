@@ -6,6 +6,7 @@ import { MatDividerModule } from '@angular/material/divider';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
+import { AccountActivityComponent } from './account-activity.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
@@ -14,7 +15,7 @@ type Route = 'accounts' | 'overview' | 'preferences';
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, AppearanceComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, AppearanceComponent, AccountActivityComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -86,13 +87,14 @@ export class WorkspaceComponent {
     } finally {
       if (!this.disposed) {
         this.refreshing.set(false);
-        this.refreshTimer = setTimeout(() => { void this.refresh(); }, 15000);
+        this.refreshTimer = setTimeout(() => { void this.refresh(); }, this.route() === 'overview' ? 1000 : 15000);
       }
     }
   }
 
   navigate(route: Route): void {
     this.route.set(route);
+    if (route === 'overview') void this.refresh();
     this.focusWorkspace();
   }
 

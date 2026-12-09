@@ -55,6 +55,11 @@ let app;
       page.on('pageerror', error => { throw error; });
       return page;
     }
+    if (process.argv.includes('--activity')) {
+      const page = await launch();
+      await require('./activity-acceptance.cjs')({ page, external, until, button, visible, root, backend });
+      return;
+    }
     await external('suspend', { value: true });
     let page = await launch();
     await visible(page, 'Loading account health');

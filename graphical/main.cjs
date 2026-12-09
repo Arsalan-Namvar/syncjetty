@@ -106,6 +106,25 @@ app.whenReady().then(async () => {
       !['indigo', 'blue', 'teal', 'green', 'rose', 'amber'].includes(choices.last_manual_accent)) throw new Error('Invalid appearance preferences');
     return request({ action: 'save_preferences', choices }).then(publishPreferences);
   });
+  const accountActions = {
+    'set-paused': ['set_paused', 'paused'], 'set-offline': ['set_offline', 'offline'],
+    'sync-now': ['sync_now'], reconnect: ['reconnect'],
+    mount: ['mount'], unmount: ['unmount'], 'open-storage': ['open_storage'],
+  };
+  for (const [channel, [action, flag]] of Object.entries(accountActions)) {
+    ipcMain.handle('workspace:' + channel, (event, account_id, value) => {
+      trusted(event);
+      if (typeof account_id !== 'string' || !account_id || account_id.length > 4096) throw new Error('Invalid account identity');
+      if (flag && typeof value !== 'boolean') throw new Error('Invalid account policy');
+      return request(flag ? { action, account_id, [flag]: value } : { action, account_id });
+    });
+  }
+  ipcMain.handle('workspace:cancel-reconnect', (event, account_id, operation_id) => {
+    trusted(event);
+    if (typeof account_id !== 'string' || !account_id || account_id.length > 4096) throw new Error('Invalid account identity');
+    if (typeof operation_id !== 'string' || !operation_id || operation_id.length > 4096) throw new Error('Invalid authorization operation');
+    return request({ action: 'cancel_reconnect', account_id, operation_id });
+  });
   ipcMain.handle('workspace:legacy', (event, account_id, problem) => {
     trusted(event);
     if (account_id !== null && (typeof account_id !== 'string' || account_id.length > 4096)) throw new Error('Invalid account identity');

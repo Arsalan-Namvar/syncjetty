@@ -19,6 +19,8 @@ impl CredentialStore for Vault {
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })
     }
     fn save(&self, account: &str, _: &Credentials) -> anyhow::Result<()> {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("credential-saves"))?;
+        writeln!(log, "{account}")?;
         std::fs::write(self.0.join(format!("credential-{account}")), b"controlled credential")?;
         Ok(())
     }
@@ -198,6 +200,9 @@ impl Drive for DesktopDrive {
         self.record(credentials, "changes", cursor)?;
         while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
+            return Err(ProviderError::Unavailable);
         }
         if self.0.join("conflict-fixture").exists() {
             return Ok(ChangesPage { changes: self.records(credentials)?.into_values().filter(|record| record.file.entry.id != "root").map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: record.trashed, entry: Some(record.file.entry) }).collect(), next_page: None, new_start: Some("cursor".into()) });

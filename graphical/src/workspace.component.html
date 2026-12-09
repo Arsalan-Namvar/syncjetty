@@ -26,7 +26,7 @@
     <div class="workspace-topline">
       <div>
         <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : 'App preferences' }}</h1>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
@@ -49,7 +49,9 @@
     @if (health()?.notice; as notice) { <p class="state-note">{{ notice }}</p> }
     @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress. Complete it in the browser and legacy settings; this is not account activation.</p> }
 
-    @if (route() === 'preferences') {
+    @if (route() === 'disconnect') {
+      @if (selectedIdentity(); as identity) { <sj-disconnect [accountId]="identity.id" (closed)="disconnectClosed($event)" /> }
+    } @else if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
         <mat-card-content>
           <h2>Appearance</h2>
@@ -124,6 +126,7 @@ systemctl --user disable syncjetty.service</pre>
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Account settings</h3><p>Review this account’s mount, cache, reconnect, and disconnect controls.</p>
                 <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Account settings — open legacy controls</button>
+                <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
               </mat-card-content></mat-card>
             </div>
           </section>

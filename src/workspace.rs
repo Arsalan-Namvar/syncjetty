@@ -14,6 +14,9 @@ const MAX_ERROR_BYTES: usize = 1024;
 enum Request {
     Status,
     Legacy { account_id: Option<String>, problem: LegacyProblem },
+    ReviewDisconnect { account_id: String },
+    ExportDisconnect { account_id: String, review: String, destination: std::path::PathBuf },
+    Disconnect { account_id: String, review: String },
     Quit,
 }
 
@@ -161,6 +164,20 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
                 .process_group(0).spawn().context("Launch legacy graphical settings")?;
             // Settings is a separate lifetime owner, never a bridge-owned child.
             std::thread::spawn(move || { let _ = child.wait(); });
+            Ok(serde_json::to_vec(&Success { ok: () })?)
+        }
+        Request::ReviewDisconnect { account_id } => {
+            let snapshot = client.request(Command::ReviewDisconnect { account_id: account_id.clone() }).await?;
+            let review = snapshot.disconnect_reviews.iter().find(|review| review.identity.id == account_id).context("Disconnect review unavailable; no account was removed")?;
+            Ok(serde_json::to_vec(&Success { ok: review })?)
+        }
+        Request::ExportDisconnect { account_id, review, destination } => {
+            let snapshot = client.request(Command::ExportDisconnect { account_id: account_id.clone(), review, destination }).await?;
+            let review = snapshot.disconnect_reviews.iter().find(|review| review.identity.id == account_id).context("Disconnect review unavailable; no account was removed")?;
+            Ok(serde_json::to_vec(&Success { ok: review })?)
+        }
+        Request::Disconnect { account_id, review } => {
+            client.request(Command::Disconnect { account_id, review }).await?;
             Ok(serde_json::to_vec(&Success { ok: () })?)
         }
         Request::Quit => {

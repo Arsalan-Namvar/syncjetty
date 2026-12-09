@@ -71,6 +71,15 @@ app.whenReady().then(async () => {
     if (typeof problem !== 'string' || problem.length > 64) throw new Error('Invalid destination');
     return request({ action: 'legacy', account_id, problem });
   });
+  for (const [channel, action] of [['reviewDisconnect', 'review_disconnect'], ['exportDisconnect', 'export_disconnect'], ['disconnect', 'disconnect']]) {
+    ipcMain.handle('workspace:' + channel, (event, account_id, review, destination) => {
+      trusted(event);
+      if (typeof account_id !== 'string' || !account_id || account_id.length > 4096) throw new Error('Invalid account identity');
+      if (action !== 'review_disconnect' && (typeof review !== 'string' || !review || review.length > 4096)) throw new Error('A current disconnect review is required');
+      if (action === 'export_disconnect' && (typeof destination !== 'string' || destination.length > 4096)) throw new Error('Invalid export destination');
+      return request({ action, account_id, ...(action !== 'review_disconnect' ? { review } : {}), ...(action === 'export_disconnect' ? { destination } : {}) });
+    });
+  }
   ipcMain.handle('workspace:quit', async event => {
     trusted(event);
     await request({ action: 'quit' });

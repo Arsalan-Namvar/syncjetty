@@ -6,14 +6,15 @@ import { MatDividerModule } from '@angular/material/divider';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
+import { DisconnectComponent } from './disconnect.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
 
-type Route = 'accounts' | 'overview' | 'preferences';
+type Route = 'accounts' | 'overview' | 'preferences' | 'disconnect';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, DisconnectComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -21,6 +22,7 @@ export class WorkspaceComponent {
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
   readonly heading = viewChild<ElementRef<HTMLHeadingElement>>('workspaceHeading');
+  readonly disconnectAction = viewChild<ElementRef<HTMLButtonElement>>('disconnectAction');
   readonly health = signal<Health | null>(null);
   readonly refreshing = signal(false);
   readonly statusError = signal<string | null>(null);
@@ -121,6 +123,22 @@ export class WorkspaceComponent {
   changePage(delta: number): void {
     this.page.update(page => Math.max(0, Math.min(this.pageCount() - 1, page + delta)));
     this.focusWorkspace();
+  }
+
+  disconnectClosed(removed: boolean): void {
+    this.actionMessage.set(removed ? 'Selected account disconnected safely. Drive contents and unrelated accounts were not removed. Recovery export remains at its chosen destination.' : 'Disconnect cancelled. No account removal was requested.');
+    if (removed) {
+      this.navigate('accounts');
+    } else {
+      const accountId = this.selectedIdentity()?.id;
+      if (this.focusFrame !== undefined) cancelAnimationFrame(this.focusFrame);
+      this.route.set('overview');
+      afterNextRender(() => {
+        if (this.disposed || this.route() !== 'overview' || this.selectedIdentity()?.id !== accountId) return;
+        this.disconnectAction()?.nativeElement.focus();
+      }, { injector: this.injector });
+    }
+    void this.refresh();
   }
 
   async legacy(accountId: string | null, problem: LegacyProblem): Promise<void> {

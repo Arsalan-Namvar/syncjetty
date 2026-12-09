@@ -21,6 +21,7 @@ ROOT.mkdir(parents=True, exist_ok=True)
 log = (ROOT / "fixture.log").open("wb")
 daemon = None
 windows = []
+busy_handles = {}
 env = dict(os.environ, XDG_RUNTIME_DIR=str(ROOT / "runtime"),
            XDG_STATE_HOME=str(ROOT / "state"), XDG_CONFIG_HOME=str(ROOT / "config"),
            SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"))
@@ -59,6 +60,7 @@ def command(value):
         (ROOT / "next-identity").write_text(identity)
         (ROOT / f"display-name-{identity}").write_text("同じ名前 — Shared account name " + "long identity " * 8)
         records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin")}
+        if value.get("namespace"): records["intent"] = remote_record("intent", "intent.bin", b"namespace retained bytes")
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         fixture.request(ROOT, {"Connect": {"reconnect": None}})
         return fixture.until("connected " + identity, lambda: next((a for a in fixture.request(ROOT)["accounts"]
@@ -74,6 +76,9 @@ def command(value):
     if action == "unmount":
         fixture.request(ROOT, {"Unmount": {"account_id": identity}})
         return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Unmounted")
+    if action == "mount":
+        fixture.request(ROOT, {"Mount": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted")
     if action in ("offline", "paused"):
         field, operation = ("offline", "SetOffline") if action == "offline" else ("paused", "SetPaused")
         snapshot = fixture.request(ROOT, {operation: {"account_id": identity, field: value["value"]}})
@@ -96,15 +101,42 @@ def command(value):
         return fixture.wait_account(ROOT, identity, lambda a: a["needs_reconnect"])
     if action == "hydrate":
         assert (ROOT / f"{identity}-drive/file.bin").read_bytes() == b"baseline"
+        if value.get("namespace"):
+            assert (ROOT / f"{identity}-drive/intent.bin").read_bytes() == b"namespace retained bytes"
         return None
     if action == "save":
         destination = ROOT / f"{identity}-drive/file.bin"
         with destination.open("wb") as saved:
-            saved.write(b"durable workspace local save\x00\xff")
+            saved.write(value.get("contents", "durable workspace local save\u0000\u00ff").encode("latin1"))
             saved.flush()
             os.fsync(saved.fileno())
         fixture.wait_account(ROOT, identity, lambda a: bool(a["uploads"]))
-        assert destination.read_bytes() == b"durable workspace local save\x00\xff"
+        assert destination.read_bytes() == value.get("contents", "durable workspace local save\u0000\u00ff").encode("latin1")
+        return None
+    if action == "new-work":
+        with (ROOT / f"{identity}-drive/new-retained.bin").open("wb") as saved:
+            saved.write(b"new retained edit after review\x00\xfe")
+            saved.flush()
+            os.fsync(saved.fileno())
+        return fixture.wait_account(ROOT, identity, lambda a: len(a["uploads"]) > 1)
+    if action == "namespace":
+        (ROOT / f"{identity}-drive/intent.bin").rename(ROOT / f"{identity}-drive/renamed-intent.bin")
+        return fixture.wait_account(ROOT, identity, lambda a: bool(a["namespace_changes"]))
+    if action == "busy":
+        if value["value"]: busy_handles[identity] = (ROOT / f"{identity}-drive/file.bin").open("rb")
+        else: busy_handles.pop(identity).close()
+        return None
+    if action == "disk":
+        for marker in ("low-space", "disk-space-unavailable"):
+            (ROOT / marker).unlink(missing_ok=True)
+        if value["value"]: (ROOT / value["value"]).touch()
+        return None
+    if action == "credentials":
+        return {id: (ROOT / f"credential-{id}").read_text() if (ROOT / f"credential-{id}").exists() else None for id in value["ids"]}
+    if action == "credential-failure":
+        marker = ROOT / "fail-credential-removal"
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
         return None
     if action == "conflict":
         path = ROOT / f"remote-{identity}.json"
@@ -182,6 +214,7 @@ try:
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
     for marker in ROOT.glob("hold-list-*"): marker.unlink()
+    for handle in busy_handles.values(): handle.close()
     if daemon and daemon.poll() is None:
         daemon.send_signal(signal.SIGCONT)
         fixture.request(ROOT, "Quit")

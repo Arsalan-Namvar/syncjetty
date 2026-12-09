@@ -55,6 +55,11 @@ let app;
       page.on('pageerror', error => { throw error; });
       return page;
     }
+    if (process.argv.includes('--disconnect')) {
+      await require('./disconnect-acceptance.cjs')({ external, launch,
+        close: async () => { await app.close(); app = undefined; }, root, backend });
+      return;
+    }
     await external('suspend', { value: true });
     let page = await launch();
     await visible(page, 'Loading account health');

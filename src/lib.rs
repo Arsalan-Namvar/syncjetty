@@ -7,6 +7,7 @@ pub mod drives;
 pub mod settings;
 pub mod tray;
 pub mod tui;
+pub mod workspace;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

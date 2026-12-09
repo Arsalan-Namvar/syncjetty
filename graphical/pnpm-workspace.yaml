@@ -1,0 +1,8 @@
+minimumReleaseAgeExclude:
+  - electron@45.6.2
+allowBuilds:
+  '@parcel/watcher': true
+  electron: true
+  esbuild: true
+  lmdb: true
+  msgpackr-extract: true

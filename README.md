@@ -13,6 +13,40 @@ Before **Activate account**, review the selected identity, exposed storage, dedi
 
 Graphical acceptance is opt-in: `SYNCJETTY_TEST_DESKTOP=1 cargo test --locked --test settings -- --nocapture` requires a desktop session, AT-SPI accessibility, and FUSE; both `GDK_BACKEND=wayland` and `GDK_BACKEND=x11` are exercised when available. Controlled-provider/opener checks do not prove live Google consent or the user's default file manager; record those separately.
 
+## Staged Material workspace
+
+`syncjetty workspace` opens the locally bundled Electron + Angular Material M3 account-health workspace. The installed layout is a `syncjetty-workspace/syncjetty-workspace` executable beside the Rust `syncjetty` binary; the launcher passes that binary's absolute path with `--engine`. A missing bundle is a launch error, not a fallback to a different interface. This is an explicit staged entry point: `syncjetty settings`, desktop/tray Settings and notification navigation still use the working GTK window until the coordinated replacement cutover in #99.
+
+For source development, build the Rust binary, install locked graphical dependencies and build local frontend assets, then launch the Electron host explicitly:
+
+```sh
+cargo build --locked
+pnpm --dir graphical install --frozen-lockfile
+pnpm --dir graphical build
+pnpm --dir graphical start --engine "$PWD/target/debug/syncjetty"
+```
+
+The workspace starts or attaches to the same-user daemon, displays account health and hands off unfinished account flows to working legacy settings. Closing it only closes controls. Explicit Quit requests the existing safe daemon stop; a refusal leaves the workspace open for correction and retry. A lost daemon connection remains an error with stale last-known state, not a successful empty account list.
+
+The Rust `workspace-bridge` helper accepts only newline-delimited `status`, `legacy` and `quit` JSON requests. It sends a health projection, never file inventories, pending-work records or credentials. Pending uploads exclude confirmed `Uploaded` records; conflicts count retained conflict records. Held operations count pending namespace intents, discovery-held scopes and unsafe cloud-name entries; these are records, not unique files or proof of cloud completion. Bounded error summaries retain actual daemon reasons; full recovery details stay in legacy settings. Legacy handoffs support `account`, `authentication`, `conflict`, `scope` and `name`: the account summary, Reconnect, or blocked-work recovery respectively. A null account with `account` opens normal settings, where Connect Google remains available; it does not automatically connect. App preferences shows the explicit user-service commands for login startup; legacy settings has no startup editor.
+
+Run the Material workspace acceptance against the built application and existing controlled-provider daemon fixture:
+
+```sh
+cargo test --locked --test settings --no-run
+# Set this to the executable path printed above (not a .d file):
+export SYNCJETTY_SETTINGS_FIXTURE="$PWD/target/debug/deps/settings-<hash>"
+export SYNCJETTY_ENGINE="$PWD/target/debug/syncjetty"
+# If the optional GIO module was built locally, expose it to this private runtime:
+export GIO_EXTRA_MODULES="$PWD/target/gio${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+SYNCJETTY_WORKSPACE_BACKEND=wayland pnpm --dir graphical acceptance
+SYNCJETTY_WORKSPACE_BACKEND=x11 pnpm --dir graphical acceptance
+```
+
+This explicitly requires the requested real desktop backend, native AT-SPI and FUSE; missing prerequisites fail rather than count as a pass. Each run uses private state, controlled Google/credential adapters and owned D-Bus services, real daemon IPC and mounted local saves. Captures and public-state evidence remain in the printed private temporary directory. X11 through XWayland is not standalone Xorg evidence. Appearance capture controls the runtime light/dark input; desktop-provider integration and persistent preferences belong to the separate appearance slice. This is source-built application acceptance, not package installation or live Google acceptance.
+
+When FUSE mounting is refused, `pnpm --dir graphical acceptance --unmounted-diagnostics` explicitly exercises the remaining real-window and daemon behavior, including the mount error. It is labelled diagnostic-only and never establishes mounted-save, pending-upload, or conflict acceptance. The default command still fails when a required prerequisite is unavailable.
+
 ## GTK file-manager devices
 
 The optional GIO module exposes each currently mounted account as **Google Drive — email** in Strata's Devices section and GNOME Files' mounted-device sidebar. Opening the row uses the existing FUSE root, not a bookmark or a second filesystem. Its Unmount action asks the background engine to perform its normal safe unmount first; busy files/openers and kernel refusals remain errors and leave the drive mounted. Unmounted accounts have no device row; mount them again from Settings or the TUI.

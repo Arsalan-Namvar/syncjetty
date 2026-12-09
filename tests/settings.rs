@@ -134,7 +134,9 @@ impl Drive for DesktopDrive {
         if identity == "cancel" { cancel.cancelled().await; return Err(ProviderError::Cancelled); }
         if identity == "unavailable" { return Err(ProviderError::Unavailable); }
         let _ = std::fs::remove_file(self.0.join(format!("revoked-{identity}")));
-        Ok((Identity { id: identity.clone(), email: format!("{identity}@example.test"), name: format!("名前-é-{identity}"), root_id: "root".into() },
+        let name = std::fs::read_to_string(self.0.join(format!("display-name-{identity}")))
+            .unwrap_or_else(|_| format!("名前-é-{identity}"));
+        Ok((Identity { id: identity.clone(), email: format!("{identity}@example.test"), name, root_id: "root".into() },
             Credentials { access_token: identity.clone(), refresh_token: format!("secret-{identity}") }))
     }
     async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> {
@@ -149,6 +151,12 @@ impl Drive for DesktopDrive {
     async fn list(&self, credentials: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "list", folder)?;
+        while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
+            return Err(ProviderError::Unavailable);
+        }
         if self.0.join("conflict-fixture").exists() {
             return Ok(Page { entries: self.records(credentials)?.into_values().filter(|record| !record.trashed && record.file.entry.parents.iter().any(|parent| parent == folder)).map(|record| record.file.entry).collect(), next_page: None, incomplete: false });
         }
@@ -188,6 +196,9 @@ impl Drive for DesktopDrive {
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "changes", cursor)?;
+        while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         if self.0.join("conflict-fixture").exists() {
             return Ok(ChangesPage { changes: self.records(credentials)?.into_values().filter(|record| record.file.entry.id != "root").map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: record.trashed, entry: Some(record.file.entry) }).collect(), next_page: None, new_start: Some("cursor".into()) });
         }

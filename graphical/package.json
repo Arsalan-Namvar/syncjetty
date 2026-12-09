@@ -1,0 +1,33 @@
+{
+  "name": "syncjetty-graphical",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Locally bundled Syncjetty account-health workspace",
+  "main": "main.cjs",
+  "packageManager": "pnpm@12.27.0",
+  "scripts": {
+    "build": "ng build --configuration production",
+    "typecheck": "ngc --project tsconfig.app.json --noEmit",
+    "start": "electron .",
+    "acceptance": "node acceptance.cjs"
+  },
+  "dependencies": {
+    "@angular/cdk": "22.3.2",
+    "@angular/common": "22.3.2",
+    "@angular/compiler": "22.3.2",
+    "@angular/core": "22.3.2",
+    "@angular/forms": "22.3.2",
+    "@angular/material": "22.3.2",
+    "@angular/platform-browser": "22.3.2",
+    "electron": "45.6.2",
+    "rxjs": "7.8.2",
+    "tslib": "2.9.1"
+  },
+  "devDependencies": {
+    "@angular/build": "22.3.0",
+    "@angular/cli": "22.3.0",
+    "@angular/compiler-cli": "22.3.2",
+    "playwright-core": "1.61.0",
+    "typescript": "6.0.2"
+  }
+}

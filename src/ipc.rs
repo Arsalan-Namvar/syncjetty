@@ -145,7 +145,7 @@ impl Client {
     pub fn at(socket: PathBuf) -> Self { Self { socket } }
 
     pub async fn request(&self, command: Command) -> Result<Snapshot> {
-        let lifecycle = matches!(command, Command::Quit | Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. });
+        let lifecycle = matches!(command, Command::Quit | Command::Cancel | Command::CancelAuthorization { .. } | Command::CancelAuthorizationAttempt { .. } | Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. });
         let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(&self.socket)).await
             .context("Timed out connecting to Syncjetty daemon")?
             .with_context(|| format!("Connect to daemon at {}", self.socket.display()))?;
@@ -261,7 +261,7 @@ impl Daemon {
                                 let mut service = notifications.lock().await;
                                 if let Some(service) = service.take() { service.stop().await; }
                                 Ok(snapshot)
-                            } else if matches!(command, Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. }) {
+                            } else if matches!(command, Command::Cancel | Command::CancelAuthorization { .. } | Command::CancelAuthorizationAttempt { .. } | Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. }) {
                                 engine.command(command).await
                             }
                             else { timeout(IO_TIMEOUT, engine.command(command)).await.context("Daemon command timed out")? }

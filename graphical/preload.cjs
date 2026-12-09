@@ -2,6 +2,35 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   status: () => ipcRenderer.invoke('workspace:status'),
+  setCacheBudget: (accountId, cacheBytes) => ipcRenderer.invoke('workspace:cache-budget', accountId, cacheBytes),
+  cleanCache: accountId => ipcRenderer.invoke('workspace:clean-cache', accountId),
+  pending: (accountId, offset, selected, exceptionOffset) => ipcRenderer.invoke('workspace:pending', accountId, offset, selected, exceptionOffset),
+  recover: (accountId, target, operation, reviewed, value) => ipcRenderer.invoke('workspace:recover', accountId, target, operation, reviewed, value),
+  files: (accountId, folderId, offset, browse, more) => ipcRenderer.invoke('workspace:files', accountId, folderId, offset, browse, more),
+  fileAction: (accountId, entryId, operation) => ipcRenderer.invoke('workspace:file-action', accountId, entryId, operation),
+  connect: () => ipcRenderer.invoke('workspace:connect'),
+  cancelSetup: () => ipcRenderer.invoke('workspace:cancel-setup'),
+  activate: (accountId, mountPath, cacheValue, cacheUnit, acceptDeletion) => ipcRenderer.invoke('workspace:activate', accountId, mountPath, cacheValue, cacheUnit, acceptDeletion),
+  preferences: () => ipcRenderer.invoke('workspace:preferences'),
+  savePreferences: choices => ipcRenderer.invoke('workspace:save-preferences', choices),
+  onPreferences: callback => {
+    const changed = (_event, value) => callback(value);
+    ipcRenderer.on('workspace:preferences-changed', changed);
+    return () => ipcRenderer.removeListener('workspace:preferences-changed', changed);
+  },
+  onPreferenceError: callback => {
+    const failed = (_event, message) => callback(message);
+    ipcRenderer.on('workspace:preferences-error', failed);
+    return () => ipcRenderer.removeListener('workspace:preferences-error', failed);
+  },
+  setPaused: (accountId, paused) => ipcRenderer.invoke('workspace:set-paused', accountId, paused),
+  setOffline: (accountId, offline) => ipcRenderer.invoke('workspace:set-offline', accountId, offline),
+  syncNow: accountId => ipcRenderer.invoke('workspace:sync-now', accountId),
+  reconnect: accountId => ipcRenderer.invoke('workspace:reconnect', accountId),
+  cancelReconnect: (accountId, operationId) => ipcRenderer.invoke('workspace:cancel-reconnect', accountId, operationId),
+  mount: accountId => ipcRenderer.invoke('workspace:mount', accountId),
+  unmount: accountId => ipcRenderer.invoke('workspace:unmount', accountId),
+  openStorage: accountId => ipcRenderer.invoke('workspace:open-storage', accountId),
   legacy: (accountId, problem) => ipcRenderer.invoke('workspace:legacy', accountId, problem),
   reviewDisconnect: accountId => ipcRenderer.invoke('workspace:reviewDisconnect', accountId),
   exportDisconnect: (accountId, review, destination) => ipcRenderer.invoke('workspace:exportDisconnect', accountId, review, destination),

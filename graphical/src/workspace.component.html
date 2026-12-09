@@ -15,6 +15,9 @@
           <span>{{ identity.email }}</span>
           <span class="account-id">ID: {{ identity.id }}</span>
           <button mat-button class="nav-button" (click)="navigate('overview')" [attr.aria-current]="route() === 'overview' ? 'page' : null">Overview</button>
+          <button mat-button class="nav-button" (click)="navigate('account-settings')" [attr.aria-current]="route() === 'account-settings' ? 'page' : null">Account settings</button>
+          <button mat-button class="nav-button" (click)="navigate('pending')" [attr.aria-current]="route() === 'pending' ? 'page' : null">Pending work</button>
+          <button mat-button class="nav-button" (click)="navigate('files')" [attr.aria-current]="route() === 'files' ? 'page' : null">Files</button>
         </section>
       }
       <mat-divider />
@@ -26,7 +29,7 @@
     <div class="workspace-topline">
       <div>
         <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : 'App preferences' }}</h1>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : route() === 'account-settings' ? 'Account settings' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
@@ -46,18 +49,15 @@
     }
     @if (actionMessage()) { <p class="action-notice" role="status">{{ actionMessage() }}</p> }
     @if (actionError()) { <p class="failure-banner" role="alert">{{ actionError() }}</p> }
-    @if (health()?.notice; as notice) { <p class="state-note">{{ notice }}</p> }
-    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress. Complete it in the browser and legacy settings; this is not account activation.</p> }
+    @if (health()?.notice; as notice) { <p class="state-note" role="status" aria-live="polite">{{ notice }}</p> }
+    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress in the system browser. Existing accounts remain connected; sign-in does not activate a new drive.</p> }
 
     @if (route() === 'disconnect') {
       @if (selectedIdentity(); as identity) { <sj-disconnect [accountId]="identity.id" (closed)="disconnectClosed($event)" /> }
     } @else if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
         <mat-card-content>
-          <h2>Appearance</h2>
-          <p>Appearance: <strong data-appearance>{{ appearance() }}</strong></p>
-          <p>System accent unavailable; using Indigo — app default.</p>
-          <p class="supporting">This workspace follows the operating system light/dark input live. Manual appearance, accent selection, and saved appearance preferences are not available in this staged workspace.</p>
+          <sj-appearance />
           <mat-divider />
           <h2>Login startup</h2>
           <p>Login startup is managed by the existing user service, not by an account. No startup setting is changed when this workspace opens.</p>
@@ -66,17 +66,26 @@
           <p>Check the service, or disable future login startup without discarding account data:</p>
           <pre>systemctl --user status syncjetty.service
 systemctl --user disable syncjetty.service</pre>
-          <p class="supporting">Disabling startup does not stop the running engine. Use Quit Syncjetty for safe shutdown; busy drives can refuse. Graphical startup editing and saved appearance preferences are part of the subsequent preferences slice.</p>
+          <p class="supporting">Disabling startup does not stop the running engine. Use Quit Syncjetty for safe shutdown; busy drives can refuse.</p>
         </mat-card-content>
       </mat-card>
+    } @else if (route() === 'pending' && selectedIdentity()) {
+      <sj-pending-work [identity]="selectedIdentity()!" (openConflict)="legacy(selectedIdentity()!.id, 'conflict')" />
     } @else if (health() !== null) {
       @if (route() === 'accounts') {
+        @if (accounts().length > 0) {
+          <button mat-flat-button (click)="setup()" [disabled]="accounts().length >= 4 || health()?.authorizing">Connect Google</button>
+          @if (accounts().length >= 4) { <p role="status">Four-account limit reached. Up to four Google accounts can be connected.</p> }
+          @for (account of accounts(); track account.identity.id) {
+            @if (!account.activated) { <button mat-stroked-button (click)="setup(account)">Review activation for {{ account.identity.email }}</button> }
+          }
+        }
         @if (accounts().length === 0) {
           <mat-card appearance="outlined" class="empty-state"><mat-card-content>
             <span class="empty-mark" aria-hidden="true">＋</span>
             <h2>No accounts connected.</h2>
-            <p>Connect Google in legacy settings to review your identity and activate a drive safely.</p>
-            <button mat-flat-button (click)="legacy(null, 'account')" [attr.aria-busy]="actionBusy()">Connect Google in legacy settings</button>
+            <p>Connect Google to review your exact identity, dedicated empty mount location, cache budget and permanent-deletion policy before activation.</p>
+            <button mat-flat-button (click)="setup()" [disabled]="health()?.authorizing">Connect Google</button>
           </mat-card-content></mat-card>
         } @else {
           <p class="supporting health-qualification">Health is reported by the background engine. A successful metadata check does not mean uploads are cloud-complete.</p>
@@ -101,35 +110,52 @@ systemctl --user disable syncjetty.service</pre>
             </nav>
           }
         }
+      } @else if (route() === 'files') {
+        @if (selected(); as account) {
+          <sj-files [account]="account" (openLegacy)="legacy(account.identity.id, $event)" />
+        } @else {
+          <p role="alert">Selected account is no longer connected. No other account was selected in its place.</p>
+        }
       } @else {
         @if (selected(); as account) {
           <div class="overview-identity" [attr.data-account-id]="account.identity.id">
             <h2>{{ account.identity.name || account.identity.email }}</h2>
             <p>{{ account.identity.email }}</p><p class="account-id">ID: {{ account.identity.id }}</p>
           </div>
+          @if (route() === 'account-settings') {
+            <sj-account-health [account]="account" [details]="false" (openLegacy)="legacy(account.identity.id, $event)" />
+            @for (cacheAccount of [account]; track cacheAccount.identity.id) {
+              <sj-account-cache [account]="cacheAccount" [stale]="statusError() !== null" (refresh)="refresh()" />
+            }
+            <p class="supporting">Mount, authentication, and reviewed disconnect are available on Overview. Legacy settings remain available for other account controls.</p>
+            <button mat-stroked-button (click)="legacy(account.identity.id, 'account')">Open legacy account controls</button>
+          } @else {
           <mat-card appearance="outlined"><mat-card-content>
             <sj-account-health [account]="account" [details]="true" (openLegacy)="legacy(account.identity.id, $event)" />
             <p class="supporting">A successful metadata check does not mean uploads are cloud-complete.</p>
           </mat-card-content></mat-card>
+          <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
-            <p>Files, recovery, and account changes remain in the existing settings during this staged migration. Each action below opens controls for this account, without changing its state.</p>
+            <p>Browse Files, inspect pending work, manage cache and protected storage, and review disconnect here. Account activity and streamed storage controls above act only on the identified account.</p>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Files</h3><p>Review mount and account controls in legacy settings. It does not open a file browser or a Files view.</p>
-                <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Files — open legacy account controls</button>
+                <h3>Files</h3><p>Browse supported storage and open items through your system applications.</p>
+                <button mat-stroked-button (click)="navigate('files')">Browse files</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Pending work</h3><p>Review uploads, conflicts, and held operations in legacy recovery controls.</p>
-                <button mat-stroked-button (click)="legacy(account.identity.id, 'conflict')" [attr.aria-busy]="actionBusy()">Pending work — review in legacy settings</button>
+                <h3>Pending work</h3><p>Inspect uploads, conflicts, held operations and retained offline pins.</p>
+                <button mat-stroked-button (click)="navigate('pending')">Inspect pending work</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Account settings</h3><p>Review this account’s mount, cache, reconnect, and disconnect controls.</p>
+                <h3>Account settings</h3><p>Manage this account’s cache budget and protected storage, or review disconnect.</p>
+                <button mat-stroked-button (click)="navigate('account-settings')">Manage cache and storage</button>
                 <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Account settings — open legacy controls</button>
                 <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
               </mat-card-content></mat-card>
             </div>
           </section>
+          }
         } @else {
           <section class="failure-banner" aria-labelledby="removed-heading">
             <h2 id="removed-heading">Selected account is no longer connected</h2>

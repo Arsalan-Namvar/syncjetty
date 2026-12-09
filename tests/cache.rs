@@ -496,7 +496,7 @@ async fn interrupted_downloads_retry_and_low_space_preserves_acknowledged_pendin
     let error = read(mount.join("gamma.bin")).await.unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
     let snapshot = engine.command(Command::Snapshot).await.unwrap();
-    assert!(account(&snapshot, "alice").downloads.iter().any(|download| download.entry_id == "gamma" && matches!(&download.state, ContentState::Failed(reason) if !reason.is_empty())), "low-space download needs a visible public error");
+    assert!(account(&snapshot, "alice").downloads.iter().any(|download| download.entry_id == "gamma" && matches!(&download.state, ContentState::Failed(reason) if reason.contains("Low disk space") && reason.contains("protected data and acknowledged saves retained") && reason.contains("retry"))), "low-space download needs an actionable, account-local public error");
     offline(&engine, "alice", true).await;
     assert!(engine.shutdown().await);
     drop(engine);

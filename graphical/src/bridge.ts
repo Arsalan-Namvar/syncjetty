@@ -23,6 +23,13 @@ export interface HealthAccount {
   pending_conflicts: number;
   held_operations: number;
   errors: string[];
+  cache_storage: {
+    budget_bytes: string;
+    evictable_bytes: string;
+    protected_bytes: string;
+    reclaimable_bytes: string;
+    retained_in_use_bytes: string;
+  };
   cache_usage?: {
     evictable_bytes: number;
     protected_bytes: number;
@@ -30,9 +37,22 @@ export interface HealthAccount {
   } | null;
 }
 
+export interface AuthorizationOperation {
+  id: string;
+  reconnect: string | null;
+}
+
+export interface AuthorizationOutcome {
+  operation_id: string;
+  account_id: string | null;
+  notice: string | null;
+}
+
 export interface Health {
   accounts: HealthAccount[];
   authorizing: boolean;
+  authorization_operation: AuthorizationOperation | null;
+  authorization_outcomes: AuthorizationOutcome[];
   notice: string | null;
 }
 
@@ -48,8 +68,88 @@ export interface DisconnectReview {
   removing: boolean;
 }
 
+export interface PendingTarget { kind: string; id: string }
+export interface PendingItem {
+  target: PendingTarget; title: string; path: string; requested: string;
+  state: string; retained: string; explanation: string; actions: string[];
+  entry: Record<string, unknown> | null;
+  exceptions: { entry_id: string; reason: string }[]; exception_count: number;
+}
+export interface PendingPage {
+  identity: Identity; offline: boolean; paused: boolean; needs_reconnect: boolean;
+  total: number; offset: number; rows: PendingItem[]; selected: PendingItem | null; notice: string | null;
+}
+export type Recovery = 'retry' | 'permissions' | 'refresh_folder' | 'rename' | 'inspect' | 'retry_pin' | 'unpin';
+
+export type FileOperation = 'open' | 'reveal' | 'resolve_shortcut' | 'pin' | 'unpin';
+export interface FileItem {
+  entry: { id: string; name: string; mime_type: string; parents: string[]; size: string | null;
+    shortcut: { targetId: string; targetMimeType: string; targetResourceKey: string | null } | null };
+  location: string;
+  access: string;
+  offline: string;
+  hold: string | null;
+  shortcut_error: string | null;
+  membership_available: boolean | null;
+}
+export interface Files {
+  identity: Identity;
+  folder_id: string;
+  location: string;
+  state: 'NotStarted' | 'Loading' | 'Partial' | 'Complete' | { Failed: string };
+  incomplete: boolean;
+  has_provider_page: boolean;
+  replay_pending: boolean;
+  last_success: number | null;
+  offset: number;
+  total_discovered: number;
+  entries: FileItem[];
+  work_offline: boolean;
+  needs_reconnect: boolean;
+  mounted: boolean;
+  hold: string | null;
+  notice: string | null;
+}
+
+export type Appearance = 'system' | 'light' | 'dark';
+export type Accent = 'indigo' | 'blue' | 'teal' | 'green' | 'rose' | 'amber';
+export interface PreferenceChoices {
+  appearance: Appearance;
+  accent: 'system' | 'manual';
+  last_manual_accent: Accent;
+}
+export interface Preferences {
+  choices: PreferenceChoices;
+  dark: boolean;
+  effective_accent: Accent;
+  appearance_label: string;
+  accent_label: string;
+  load_error: string | null;
+}
+
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  setCacheBudget(accountId: string, cacheBytes: string): Promise<void>;
+  cleanCache(accountId: string): Promise<string>;
+  pending(accountId: string, offset: number, selected: PendingTarget | null, exceptionOffset: number): Promise<PendingPage>;
+  recover(accountId: string, target: PendingTarget, operation: Recovery, reviewed: Record<string, unknown> | null, value: string | null): Promise<string | null>;
+  files(accountId: string, folderId: string, offset: number, browse: boolean, more: boolean): Promise<Files>;
+  fileAction(accountId: string, entryId: string, operation: FileOperation): Promise<string | null>;
+  connect(): Promise<{ operation_id: string; health: Health }>;
+  cancelSetup(): Promise<Health>;
+  activate(accountId: string, mountPath: string, cacheValue: string, cacheUnit: string, acceptDeletion: boolean): Promise<Health>;
+  preferences(): Promise<Preferences>;
+  savePreferences(choices: PreferenceChoices): Promise<Preferences>;
+  onPreferences(callback: (value: Preferences) => void): () => void;
+  onPreferenceError(callback: (message: string) => void): () => void;
+  setPaused(accountId: string, paused: boolean): Promise<Health>;
+  setOffline(accountId: string, offline: boolean): Promise<Health>;
+  syncNow(accountId: string): Promise<Health>;
+  reconnect(accountId: string): Promise<Health>;
+  cancelReconnect(accountId: string, operationId: string): Promise<Health>;
+  mount(accountId: string): Promise<Health>;
+  unmount(accountId: string): Promise<Health>;
+  openStorage(accountId: string): Promise<Health>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
   reviewDisconnect(accountId: string): Promise<DisconnectReview>;

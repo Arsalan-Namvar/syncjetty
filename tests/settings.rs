@@ -19,6 +19,12 @@ impl CredentialStore for Vault {
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })
     }
     fn save(&self, account: &str, _: &Credentials) -> anyhow::Result<()> {
+        if self.0.join("hold-credential-save").exists() {
+            std::fs::write(self.0.join("credential-save-entered"), account)?;
+            while self.0.join("hold-credential-save").exists() { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        }
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("credential-saves"))?;
+        writeln!(log, "{account}")?;
         std::fs::write(self.0.join(format!("credential-{account}")), b"controlled credential")?;
         Ok(())
     }
@@ -134,6 +140,8 @@ impl Drive for DesktopDrive {
         drop(log);
         if identity == "cancel" { cancel.cancelled().await; return Err(ProviderError::Cancelled); }
         if identity == "unavailable" { return Err(ProviderError::Unavailable); }
+        if identity == "configuration" { return Err(ProviderError::Configuration("Google sign-in is unavailable in this build. Install a release with Google sign-in enabled, then retry. No account was activated.".into())); }
+        if identity == "invalid" { return Err(ProviderError::InvalidResponse); }
         let _ = std::fs::remove_file(self.0.join(format!("revoked-{identity}")));
         let name = std::fs::read_to_string(self.0.join(format!("display-name-{identity}")))
             .unwrap_or_else(|_| format!("名前-é-{identity}"));
@@ -147,9 +155,10 @@ impl Drive for DesktopDrive {
     }
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
         self.record(credentials, "verify", folder)?;
+        if self.0.join(format!("denied-scope-{folder}")).exists() { return Err(ProviderError::PermissionDenied("Scope permission lost; last-known data retained".into())); }
         self.file(credentials, folder).map(|_| ())
     }
-    async fn list(&self, credentials: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+    async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "list", folder)?;
         while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
@@ -157,6 +166,13 @@ impl Drive for DesktopDrive {
         }
         if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
             return Err(ProviderError::Unavailable);
+        }
+        if self.0.join("files-fixture").exists() {
+            if self.0.join(format!("denied-scope-{folder}")).exists() { return Err(ProviderError::PermissionDenied("Scope permission lost; last-known data retained".into())); }
+            let entries: Vec<_> = self.records(credentials)?.into_values().filter(|record| !record.trashed && record.file.entry.parents.iter().any(|parent| parent == folder)).map(|record| record.file.entry).collect();
+            let offset = page.unwrap_or("0").parse::<usize>().map_err(|_| ProviderError::InvalidResponse)?;
+            return Ok(Page { next_page: (offset + 55 < entries.len()).then(|| (offset + 55).to_string()),
+                entries: entries.into_iter().skip(offset).take(55).collect(), incomplete: self.0.join(format!("partial-scope-{folder}")).exists() });
         }
         if self.0.join("conflict-fixture").exists() {
             return Ok(Page { entries: self.records(credentials)?.into_values().filter(|record| !record.trashed && record.file.entry.parents.iter().any(|parent| parent == folder)).map(|record| record.file.entry).collect(), next_page: None, incomplete: false });
@@ -182,6 +198,11 @@ impl Drive for DesktopDrive {
     async fn list_shared(&self, credentials: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
         self.record(credentials, "shared", "")?;
         self.available(credentials)?;
+        if self.0.join("files-fixture").exists() {
+            while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            if self.0.join("fail-shared").exists() { return Err(ProviderError::Unavailable); }
+            return Ok(Page { entries: self.records(credentials)?.into_values().filter(|record| record.file.entry.access.as_ref().is_some_and(|access| access.shared_with_me)).map(|record| record.file.entry).collect(), next_page: None, incomplete: self.0.join("partial-shared").exists() });
+        }
         Ok(Page { entries: vec![], next_page: None, incomplete: false })
     }
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> {
@@ -189,9 +210,26 @@ impl Drive for DesktopDrive {
         self.available(credentials)?;
         Ok("cursor".into())
     }
-    async fn shared_drives(&self, credentials: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
+    async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, _: Option<&str>) -> Result<Page, ProviderError> {
+        self.list(credentials, folder, page).await
+    }
+    async fn start_drive_changes(&self, credentials: &Credentials, _: Option<&str>) -> Result<String, ProviderError> {
+        self.start_changes(credentials).await
+    }
+    async fn drive_changes(&self, credentials: &Credentials, cursor: &str, _: Option<&str>) -> Result<ChangesPage, ProviderError> {
+        self.changes(credentials, cursor).await
+    }
+    async fn shared_drives(&self, credentials: &Credentials, page: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
         self.record(credentials, "shared-drives", "")?;
         self.available(credentials)?;
+        if self.0.join("files-fixture").exists() {
+            if self.0.join("fail-drives").exists() { return Err(ProviderError::Unavailable); }
+            let id = if page.is_some() { "team-two" } else { "team" };
+            let drives = if self.0.join("lost-membership").exists() && id == "team" { vec![] } else {
+                vec![SharedDrive { id: id.into(), name: format!("Workspace {id}"), available: true, last_success: None, error: None }]
+            };
+            return Ok(SharedDrivesPage { drives, next_page: page.is_none().then(|| "second".into()) });
+        }
         Ok(SharedDrivesPage { drives: vec![], next_page: None })
     }
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
@@ -199,6 +237,15 @@ impl Drive for DesktopDrive {
         self.record(credentials, "changes", cursor)?;
         while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.0.join("files-fixture").exists() {
+            if self.0.join("fail-shared").exists() || self.0.join(format!("fail-list-{}", credentials.access_token)).exists() { return Err(ProviderError::Unavailable); }
+            let changes = self.records(credentials)?.into_values().filter(|record| record.trashed)
+                .map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: true, entry: Some(record.file.entry) }).collect();
+            return Ok(ChangesPage { changes, next_page: None, new_start: Some("cursor".into()) });
+        }
+        if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
+            return Err(ProviderError::Unavailable);
         }
         if self.0.join("conflict-fixture").exists() {
             return Ok(ChangesPage { changes: self.records(credentials)?.into_values().filter(|record| record.file.entry.id != "root").map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: record.trashed, entry: Some(record.file.entry) }).collect(), next_page: None, new_start: Some("cursor".into()) });
@@ -231,6 +278,12 @@ impl Drive for DesktopDrive {
         }
         self.file(credentials, id)
     }
+    async fn native_document(&self, credentials: &Credentials, id: &str) -> Result<Entry, ProviderError> {
+        self.record(credentials, "native", id)?;
+        let entry = self.file(credentials, id)?.entry;
+        if self.0.join("native-mismatch").exists() { let mut changed = entry; changed.name.push_str(" changed"); return Ok(changed); }
+        Ok(entry)
+    }
     async fn shortcut_target(&self, credentials: &Credentials, shortcut: &Entry) -> Result<Entry, ProviderError> {
         self.record(credentials, "shortcut", &shortcut.id)?;
         self.file(credentials, &shortcut.shortcut.as_ref().unwrap().target_id).map(|file| file.entry)
@@ -261,27 +314,31 @@ impl Drive for DesktopDrive {
     async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "upload", &request.entry.id)?;
-        if !self.0.join("conflict-fixture").exists() { return Err(ProviderError::Unavailable); }
-        if self.0.join("deny-upload").exists() { return Err(ProviderError::PermissionDenied("Owner denied content writes; ask the owner to restore permission".into())); }
-        if self.0.join("fail-original-upload").exists() && request.expected_revision.is_some() { return Err(ProviderError::Unavailable); }
-        let _mutation = self.1.lock().unwrap();
-        let mut records = self.records(credentials)?;
-        match (records.get(&request.entry.id), request.expected_revision.as_deref()) {
-            (Some(record), Some(revision)) if record.file.revision == revision => {},
-            (None, None) => {},
-            _ => return Err(ProviderError::Conflict),
-        }
-        let bytes = std::fs::read(source).map_err(|error| ProviderError::Configuration(error.to_string()))?;
-        let mut file = Self::bumped(RemoteFile { entry: request.entry.clone(), revision: String::new(), can_edit: true, can_add_children: false });
-        if let Some(current) = records.get(&request.entry.id) {
-            file.entry.version = current.file.entry.version.clone();
-            file = Self::bumped(file);
-        }
-        file.entry.size = Some(bytes.len().to_string());
-        file.entry.content_revision = Some(format!("content-{}", file.entry.version.as_deref().unwrap()));
-        records.insert(file.entry.id.clone(), DesktopRecord { file: file.clone(), bytes, trashed: false, can_rename: true, can_download: true });
-        self.save_records(credentials, &records)?;
-        Ok(file)
+        let result = (|| {
+            if !self.0.join("conflict-fixture").exists() { return Err(ProviderError::Unavailable); }
+            if self.0.join("deny-upload").exists() { return Err(ProviderError::PermissionDenied("Owner denied content writes; ask the owner to restore permission".into())); }
+            if self.0.join("fail-original-upload").exists() && request.expected_revision.is_some() { return Err(ProviderError::Unavailable); }
+            let _mutation = self.1.lock().unwrap();
+            let mut records = self.records(credentials)?;
+            match (records.get(&request.entry.id), request.expected_revision.as_deref()) {
+                (Some(record), Some(revision)) if record.file.revision == revision => {},
+                (None, None) => {},
+                _ => return Err(ProviderError::Conflict),
+            }
+            let bytes = std::fs::read(source).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+            let mut file = Self::bumped(RemoteFile { entry: request.entry.clone(), revision: String::new(), can_edit: true, can_add_children: false });
+            if let Some(current) = records.get(&request.entry.id) {
+                file.entry.version = current.file.entry.version.clone();
+                file = Self::bumped(file);
+            }
+            file.entry.size = Some(bytes.len().to_string());
+            file.entry.content_revision = Some(format!("content-{}", file.entry.version.as_deref().unwrap()));
+            records.insert(file.entry.id.clone(), DesktopRecord { file: file.clone(), bytes, trashed: false, can_rename: true, can_download: true });
+            self.save_records(credentials, &records)?;
+            Ok(file)
+        })();
+        self.record(credentials, if result.is_ok() { "upload-complete" } else { "upload-failed" }, &request.entry.id)?;
+        result
     }
     async fn inspect_deletion(&self, credentials: &Credentials, id: &str) -> Result<DeletionRemote, ProviderError> {
         let record = self.records(credentials)?.remove(id).ok_or(ProviderError::NotFound)?;

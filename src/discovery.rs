@@ -98,7 +98,7 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
     affected
 }
 
-pub(super) fn scope_held(account: &Account, id: &str) -> bool {
+pub(crate) fn scope_held(account: &Account, id: &str) -> bool {
     if shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available || account.shared_drive_error.is_some()) { return true; }
     if account.listings.iter().any(|listing| listing.incomplete && affected_entries(account, &listing.folder_id).contains(id)) { return true; }
     account.discovery_holds.keys().any(|held| {

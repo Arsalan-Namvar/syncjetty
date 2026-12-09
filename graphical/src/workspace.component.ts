@@ -7,13 +7,14 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
+import { PendingWorkComponent } from './pending-work.component';
 
-type Route = 'accounts' | 'overview' | 'preferences';
+type Route = 'accounts' | 'overview' | 'pending' | 'preferences';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, PendingWorkComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })

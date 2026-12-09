@@ -61,6 +61,10 @@ let app;
     await external('suspend', { value: false });
     await visible(page, 'No accounts connected');
     await page.getByRole('button', { name: /Connect Google/ }).waitFor();
+    if (process.argv.includes('--pending-work')) {
+      await require('./pending-acceptance.cjs')({ page, app, external, until, root, backend });
+      return;
+    }
     await external('connect', { id: 'alice' });
     await button(page, 'Refresh health');
     await visible(page, 'alice@example.test');

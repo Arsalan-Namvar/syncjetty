@@ -260,27 +260,31 @@ impl Drive for DesktopDrive {
     async fn upload(&self, credentials: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "upload", &request.entry.id)?;
-        if !self.0.join("conflict-fixture").exists() { return Err(ProviderError::Unavailable); }
-        if self.0.join("deny-upload").exists() { return Err(ProviderError::PermissionDenied("Owner denied content writes; ask the owner to restore permission".into())); }
-        if self.0.join("fail-original-upload").exists() && request.expected_revision.is_some() { return Err(ProviderError::Unavailable); }
-        let _mutation = self.1.lock().unwrap();
-        let mut records = self.records(credentials)?;
-        match (records.get(&request.entry.id), request.expected_revision.as_deref()) {
-            (Some(record), Some(revision)) if record.file.revision == revision => {},
-            (None, None) => {},
-            _ => return Err(ProviderError::Conflict),
-        }
-        let bytes = std::fs::read(source).map_err(|error| ProviderError::Configuration(error.to_string()))?;
-        let mut file = Self::bumped(RemoteFile { entry: request.entry.clone(), revision: String::new(), can_edit: true, can_add_children: false });
-        if let Some(current) = records.get(&request.entry.id) {
-            file.entry.version = current.file.entry.version.clone();
-            file = Self::bumped(file);
-        }
-        file.entry.size = Some(bytes.len().to_string());
-        file.entry.content_revision = Some(format!("content-{}", file.entry.version.as_deref().unwrap()));
-        records.insert(file.entry.id.clone(), DesktopRecord { file: file.clone(), bytes, trashed: false, can_rename: true, can_download: true });
-        self.save_records(credentials, &records)?;
-        Ok(file)
+        let result = (|| {
+            if !self.0.join("conflict-fixture").exists() { return Err(ProviderError::Unavailable); }
+            if self.0.join("deny-upload").exists() { return Err(ProviderError::PermissionDenied("Owner denied content writes; ask the owner to restore permission".into())); }
+            if self.0.join("fail-original-upload").exists() && request.expected_revision.is_some() { return Err(ProviderError::Unavailable); }
+            let _mutation = self.1.lock().unwrap();
+            let mut records = self.records(credentials)?;
+            match (records.get(&request.entry.id), request.expected_revision.as_deref()) {
+                (Some(record), Some(revision)) if record.file.revision == revision => {},
+                (None, None) => {},
+                _ => return Err(ProviderError::Conflict),
+            }
+            let bytes = std::fs::read(source).map_err(|error| ProviderError::Configuration(error.to_string()))?;
+            let mut file = Self::bumped(RemoteFile { entry: request.entry.clone(), revision: String::new(), can_edit: true, can_add_children: false });
+            if let Some(current) = records.get(&request.entry.id) {
+                file.entry.version = current.file.entry.version.clone();
+                file = Self::bumped(file);
+            }
+            file.entry.size = Some(bytes.len().to_string());
+            file.entry.content_revision = Some(format!("content-{}", file.entry.version.as_deref().unwrap()));
+            records.insert(file.entry.id.clone(), DesktopRecord { file: file.clone(), bytes, trashed: false, can_rename: true, can_download: true });
+            self.save_records(credentials, &records)?;
+            Ok(file)
+        })();
+        self.record(credentials, if result.is_ok() { "upload-complete" } else { "upload-failed" }, &request.entry.id)?;
+        result
     }
     async fn inspect_deletion(&self, credentials: &Credentials, id: &str) -> Result<DeletionRemote, ProviderError> {
         let record = self.records(credentials)?.remove(id).ok_or(ProviderError::NotFound)?;

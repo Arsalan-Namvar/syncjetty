@@ -45,6 +45,15 @@ def remote_record(identity, name, contents=b"baseline", folder=False):
             "bytes": list(contents), "trashed": False, "can_rename": True, "can_download": True}
 
 
+def upload_attempts(identity, entry):
+    path = ROOT / "network"
+    operations = [line.split()[1] for line in path.read_text().splitlines()
+                  if line.split() in ([identity, "upload", entry], [identity, "upload-failed", entry],
+                                      [identity, "upload-complete", entry])] if path.exists() else []
+    return {"attempted": operations.count("upload"), "failed": operations.count("upload-failed"),
+            "completed": operations.count("upload-complete"), "last": operations[-1] if operations else None}
+
+
 def command(value):
     global daemon
     action = value["action"]
@@ -63,6 +72,111 @@ def command(value):
         fixture.request(ROOT, {"Connect": {"reconnect": None}})
         return fixture.until("connected " + identity, lambda: next((a for a in fixture.request(ROOT)["accounts"]
                              if a["identity"]["id"] == identity), None))
+    if action == "upload-attempts":
+        return upload_attempts(identity, value.get("entry", "file"))["attempted"]
+    if action == "wait-pending":
+        kind = value.get("kind")
+        if kind in ("failed-upload", "uploaded"):
+            before, entry = value["after_attempt"], value.get("entry", "file")
+            def settled_upload():
+                attempts = upload_attempts(identity, entry)
+                if attempts["attempted"] <= before or attempts["failed"] + attempts["completed"] != attempts["attempted"]:
+                    return None
+                if attempts["last"] != ("upload-failed" if kind == "failed-upload" else "upload-complete"):
+                    return None
+                account = next(account for account in fixture.request(ROOT)["accounts"] if account["identity"]["id"] == identity)
+                settled = not account["checking"] and any(upload["entry_id"] == entry and
+                    ((isinstance(upload["state"], dict) and "Failed" in upload["state"]) if kind == "failed-upload"
+                     else upload["state"] == "Uploaded") for upload in account["uploads"])
+                return account if settled else None
+            return fixture.until("new provider upload settles as " + kind, settled_upload)
+        return fixture.wait_account(ROOT, identity, lambda account: not account["checking"])
+    if action == "legacy-conflict":
+        root = fixture.until("targeted GTK conflict window", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0)) if n.get_name() == "Syncjetty Settings" and n.get_role() != fixture.Atspi.Role.APPLICATION), None))
+        review = fixture.until("functional targeted conflict review", lambda: next((n for n in fixture.walk(root) if n.get_name() == "Review versions — file" and n.get_action_iface()), None))
+        assert review.get_action_iface().do_action(0)
+        fixture.until("engine-reviewed local and Drive metadata", lambda: next((n for n in fixture.walk(root) if n.get_description() == "Reviewed versions — file" and "LOCAL" in fixture.text(n) and "DRIVE" in fixture.text(n)), None))
+        close = next(n for n in fixture.walk(root) if n.get_name() == "Close settings")
+        assert close.get_action_iface().do_action(0)
+        return None
+    if action == "pending-records":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        for key, name, contents, folder in [("bad", "invalid/name", b"inspection bytes\x00\xff", False),
+                ("archive", "Archive", b"", True), ("pin", "retained.bin", b"retained pin bytes", False),
+                ("delete", "delete.bin", b"protected namespace bytes", False)]:
+            records[key] = remote_record(key, name, contents, folder)
+            records[key]["file"]["entry"]["parents"] = ["root"]
+        for index in range(45):
+            key = f"bad-{index:02}"
+            records[key] = remote_record(key, "invalid/" + key)
+        path.write_text(json.dumps(records))
+        return None
+    if action == "marker":
+        assert value["name"] in ("deny-upload", "fail-original-upload", "deny-delete", "fail-list-alice")
+        marker = ROOT / value["name"]
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "remote":
+        return json.loads((ROOT / f"remote-{identity}.json").read_text())
+    if action == "owner-permission":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        records[value["entry"]]["can_rename"] = value["allowed"]
+        path.write_text(json.dumps(records))
+        return None
+    if action == "pending-paths":
+        return {"inspection": str(ROOT / "inspection.bin"), "existing": str(ROOT / "existing.bin"),
+                "uploaded_inspection": str(ROOT / "uploaded-inspection.bin")}
+    if action == "inspection-bytes":
+        assert (ROOT / "inspection.bin").read_bytes() == b"inspection bytes\x00\xff"
+        return None
+    if action == "uploaded-inspection-bytes":
+        assert (ROOT / "uploaded-inspection.bin").read_bytes() == b"durable workspace local save\x00\xff"
+        return None
+    if action == "remote-placement":
+        fixture.wait_account(ROOT, identity, lambda account: any(upload["entry_id"] == "file" and
+                             upload["state"] == "Uploaded" for upload in account["uploads"]))
+        # Discover the destination through the mounted filesystem before the remote move.
+        if value["parent"] == "archive":
+            with os.scandir(ROOT / f"{identity}-drive/Archive") as entries:
+                next(entries, None)
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        record = records["file"]
+        version = int(record["file"]["entry"]["version"]) + 1
+        record["file"]["entry"].update(name=value["name"], parents=[value["parent"]], version=str(version))
+        record["file"]["revision"] = f"etag-{version}"
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(records)); partial.replace(path)
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda account: not account["checking"] and any(
+            entry["id"] == "file" and entry["name"] == value["name"] and entry["parents"] == [value["parent"]]
+            for listing in account["listings"] for entry in listing["entries"]))
+    if action == "existing-copy":
+        (ROOT / "existing.bin").write_bytes(b"do not overwrite")
+        return None
+    if action == "existing-bytes":
+        assert (ROOT / "existing.bin").read_bytes() == b"do not overwrite"
+        return None
+    if action == "delete-local":
+        target = ROOT / f"{identity}-drive" / value["name"]
+        if target.is_dir(): target.rmdir()
+        else: target.unlink()
+        return fixture.wait_account(ROOT, identity, lambda a: any(c["entry_id"] == value["entry"] for c in a["namespace_changes"]))
+    if action == "pin-retain":
+        fixture.request(ROOT, {"PinFile": {"account_id": identity, "entry_id": "pin", "pinned": True}})
+        fixture.wait_account(ROOT, identity, lambda a: any(p["entry_id"] == "pin" and isinstance(p["state"], dict) and "Available" in p["state"] for p in a["pins"]))
+        assert (ROOT / f"{identity}-drive/retained.bin").read_bytes() == b"retained pin bytes"
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text()); records["pin"]["trashed"] = True
+        path.write_text(json.dumps(records))
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda a: not a["checking"] and any(p["entry_id"] == "pin" for p in a["pins"]) and not any(e["id"] == "pin" for l in a["listings"] for e in l["entries"]))
+    if action == "local-bytes":
+        assert (ROOT / f"{identity}-drive/file.bin").read_bytes() == b"durable workspace local save\x00\xff"
+        return None
     if action == "activate":
         fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
                         "cache_bytes": 1024 ** 3, "accept_deletion": True}})
@@ -111,8 +225,9 @@ def command(value):
         records = json.loads(path.read_text())
         record = records["file"]
         record["bytes"] = list(b"concurrent cloud edit")
-        record["file"]["entry"].update(version="2", content_revision="content-2", size="21")
-        record["file"]["revision"] = "etag-2"
+        version = int(record["file"]["entry"]["version"]) + 1
+        record["file"]["entry"].update(version=str(version), content_revision=f"content-{version}", size=str(len(record["bytes"])))
+        record["file"]["revision"] = f"etag-{version}"
         partial = path.with_suffix(".partial")
         partial.write_text(json.dumps(records)); partial.replace(path)
         fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})

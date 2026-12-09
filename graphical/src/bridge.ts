@@ -36,8 +36,23 @@ export interface Health {
   notice: string | null;
 }
 
+export interface PendingTarget { kind: string; id: string }
+export interface PendingItem {
+  target: PendingTarget; title: string; path: string; requested: string;
+  state: string; retained: string; explanation: string; actions: string[];
+  entry: Record<string, unknown> | null;
+  exceptions: { entry_id: string; reason: string }[]; exception_count: number;
+}
+export interface PendingPage {
+  identity: Identity; offline: boolean; paused: boolean; needs_reconnect: boolean;
+  total: number; offset: number; rows: PendingItem[]; selected: PendingItem | null; notice: string | null;
+}
+export type Recovery = 'retry' | 'permissions' | 'refresh_folder' | 'rename' | 'inspect' | 'retry_pin' | 'unpin';
+
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  pending(accountId: string, offset: number, selected: PendingTarget | null, exceptionOffset: number): Promise<PendingPage>;
+  recover(accountId: string, target: PendingTarget, operation: Recovery, reviewed: Record<string, unknown> | null, value: string | null): Promise<string | null>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
 }

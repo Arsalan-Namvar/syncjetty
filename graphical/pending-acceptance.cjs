@@ -1,0 +1,224 @@
+'use strict';
+const assert = require('node:assert/strict');
+const path = require('node:path');
+module.exports = async ({ page, app, external, until, root, backend }) => {
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const detail = page.getByRole('region', { name: 'Selected pending work detail', exact: true });
+  const focused = locator => locator.evaluate(element => element === document.activeElement);
+  const completionFocused = async () => {
+    await until('completion restores queue focus', async () => await page.locator('[data-pending-row]:focus, #pending-empty-heading:focus').count() === 1);
+    const rows = page.locator('[data-pending-row]');
+    if (await rows.count()) assert(await page.locator('[data-pending-row]:focus').count() === 1, 'Completion skipped surviving queue rows');
+    else assert(await focused(page.getByRole('heading', { name: 'No pending work', exact: true })), 'Empty completion lost its heading');
+  };
+  const refresh = async () => {
+    await click('Refresh pending work');
+    await until('pending refresh settles', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy') === 'false');
+  };
+  const row = key => page.locator(`[data-pending-key="${key}"]`);
+  async function select(key) {
+    for (let attempt = 0; attempt < 4 && !(await row(key).count()); attempt++) {
+      const next = page.getByRole('button', { name: 'Next pending work', exact: true });
+      if (await next.isEnabled()) await next.click();
+      else await click('Previous pending work');
+      await until('queue page loaded', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy') === 'false');
+    }
+    await row(key).click();
+    await until('stable selected identity ' + key, async () => await row(key).getAttribute('aria-pressed') === 'true');
+  }
+  async function account(id) { return (await external('snapshot')).accounts.find(a => a.identity.id === id); }
+  async function waitUpload(state, afterAttempt) { await external('wait-pending', { kind: state, after_attempt: afterAttempt }); await refresh(); }
+  async function retryUpload(state) {
+    const before = await external('upload-attempts');
+    await click('Revalidate permissions and retry');
+    await waitUpload(state, before);
+    assert((await external('upload-attempts')) > before, 'Retry did not execute a new provider upload');
+  }
+  await external('connect', { id: 'alice' });
+  await external('connect', { id: 'bob' });
+  await external('pending-records');
+  await external('activate');
+  await external('hydrate');
+  await external('offline', { value: true });
+  await external('save');
+  const bob = await account('bob');
+  await click('Refresh health');
+  await page.getByRole('button', { name: /bob@example.test/ }).first().click();
+  await click('Pending work');
+  await page.getByText('No pending work or retained pins reported.', { exact: false }).waitFor();
+  await click('All accounts');
+  await page.getByRole('button', { name: /alice@example.test/ }).first().click();
+  await click('Pending work');
+  await row('upload:file').waitFor();
+  assert(await page.locator('[data-pending-row]').count() <= 40, 'Queue exceeded bound');
+  await row('upload:file').focus(); await page.keyboard.press('Enter');
+  await detail.getByText('Upload local contents', { exact: true }).waitFor();
+  assert(await focused(row('upload:file')), 'Ordinary selection moved focus off its row');
+  await detail.getByText(/durable locally, not cloud completion/).waitFor();
+  await page.keyboard.press('ArrowDown');
+  assert.notEqual(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), 'upload:file', 'Arrow key did not select another item');
+  await select('upload:file'); await refresh();
+  assert.equal(await row('upload:file').getAttribute('aria-pressed'), 'true', 'Refresh lost selection');
+  await click('Refresh health');
+  assert.equal(await row('upload:file').getAttribute('aria-pressed'), 'true', 'Health snapshot replaced pending selection');
+  await row('upload:file').focus();
+  await page.keyboard.press('End');
+  assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), await page.locator('[data-pending-row]').last().getAttribute('data-pending-key'));
+  await page.keyboard.press('Home');
+  assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), await page.locator('[data-pending-row]').first().getAttribute('data-pending-key'));
+  await select('upload:file');
+  await external('suspend', { value: true });
+  await click('Refresh pending work');
+  await page.getByText('Refreshing pending work — previous results remain visible.', { exact: true }).waitFor();
+  await external('suspend', { value: false });
+  await until('pending connection resumed', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy') === 'false');
+  await external('local-bytes');
+  await external('marker', { name: 'deny-upload', value: true });
+  const initialAttempt = await external('upload-attempts');
+  await external('offline', { value: false });
+  await external('sync'); await waitUpload('failed-upload', initialAttempt);
+  await select('upload:file');
+  await detail.getByText(/Owner denied content writes/).waitFor();
+  await retryUpload('failed-upload');
+  await external('local-bytes');
+  assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('baseline')], 'Denied retry changed provider bytes');
+  await external('marker', { name: 'deny-upload', value: false });
+  await external('marker', { name: 'fail-original-upload', value: true });
+  await retryUpload('failed-upload');
+  await external('local-bytes');
+  assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('baseline')], 'Unavailable retry changed provider bytes');
+  await external('marker', { name: 'fail-original-upload', value: false });
+  await retryUpload('uploaded');
+  await detail.getByText('Completed', { exact: true }).waitFor();
+  assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('durable workspace local save\0\xff', 'latin1')]);
+
+  const paths = await external('pending-paths');
+  await external('remote-placement', { name: 'invalid/uploaded-file', parent: 'archive' });
+  await refresh(); await select('name:file');
+  await detail.getByRole('heading', { name: 'invalid/uploaded-file', exact: true }).waitFor();
+  assert.match(await detail.locator('dd').filter({ hasText: /Archive \/ invalid\/uploaded-file/ }).innerText(), /Archive \/ invalid\/uploaded-file/, 'Naming detail retained completed-upload placement');
+  assert.equal((await account('alice')).uploads.find(upload => upload.entry_id === 'file').state, 'Uploaded');
+  await page.getByRole('textbox', { name: 'Absolute inspection-copy path', exact: true }).fill(paths.uploaded_inspection);
+  await click('Review inspection copy'); await click('Apply reviewed recovery');
+  await page.getByRole('status').filter({ hasText: /Inspection copy saved durably/ }).waitFor();
+  await completionFocused(); await external('uploaded-inspection-bytes');
+  await page.getByRole('textbox', { name: 'New Linux-compatible remote name', exact: true }).fill('file.bin');
+  await click('Review remote rename'); await click('Apply reviewed recovery');
+  await until('completed-upload naming repair uses current identity and parent', async () => {
+    const entry = (await external('remote')).file.file.entry;
+    return entry.name === 'file.bin' && entry.parents.length === 1 && entry.parents[0] === 'archive';
+  });
+  await completionFocused();
+  assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('durable workspace local save\0\xff', 'latin1')], 'Naming recovery changed uploaded bytes');
+  await external('remote-placement', { name: 'file.bin', parent: 'root' });
+  await external('local-bytes'); await refresh();
+
+  await select('name:bad');
+  await click('Review owner permissions');
+  await page.getByText(/Name permissions.*remote ID: bad/).first().waitFor();
+  await external('owner-permission', { entry: 'bad', allowed: false });
+  await page.getByRole('textbox', { name: 'New Linux-compatible remote name', exact: true }).fill('repaired.bin');
+  await click('Review remote rename');
+  await until('confirmation initially focuses Cancel', async () => await focused(page.getByRole('button', { name: 'Cancel recovery', exact: true })));
+  await click('Cancel recovery');
+  await until('cancel restores rename initiator', async () => await focused(page.getByRole('button', { name: 'Review remote rename', exact: true })));
+  assert.equal((await external('remote')).bad.file.entry.name, 'invalid/name', 'Cancelling rename mutated provider');
+  await click('Review remote rename'); await click('Apply reviewed recovery');
+  await page.getByRole('alert').filter({ hasText: /does not permit renaming/ }).waitFor();
+  assert.equal((await external('remote')).bad.file.entry.name, 'invalid/name');
+  await external('existing-copy');
+  await page.getByRole('textbox', { name: 'Absolute inspection-copy path', exact: true }).fill(paths.existing);
+  await click('Review inspection copy'); await click('Apply reviewed recovery');
+  await page.getByRole('alert').filter({ hasText: /File exists/ }).waitFor();
+  await external('existing-bytes');
+  await page.getByRole('textbox', { name: 'Absolute inspection-copy path', exact: true }).fill(paths.inspection);
+  await click('Review inspection copy'); await click('Apply reviewed recovery');
+  await page.getByRole('status').filter({ hasText: /Inspection copy saved durably/ }).waitFor();
+  await completionFocused();
+  await external('inspection-bytes');
+  await external('owner-permission', { entry: 'bad', allowed: true });
+  await click('Review remote rename'); await click('Apply reviewed recovery');
+  await until('identity-preserving remote name repaired', async () => (await external('remote')).bad.file.entry.name === 'repaired.bin');
+  await completionFocused();
+  await refresh();
+  await detail.getByText(/no longer in current pending state/).waitFor();
+  await click('Next pending work');
+  assert(await page.locator('[data-pending-row]').count() <= 40);
+  await detail.getByRole('heading', { name: 'invalid/name', exact: true }).waitFor();
+  await click('Previous pending work');
+  await external('marker', { name: 'deny-delete', value: true });
+  await external('offline', { value: true });
+  await external('delete-local', { entry: 'delete', name: 'delete.bin' });
+  await external('delete-local', { entry: 'archive', name: 'Archive' });
+  await external('offline', { value: false }); await external('sync');
+  await external('wait-pending'); await refresh();
+  await select('namespace:delete'); await click('Revalidate permissions and retry');
+  assert((await external('remote')).delete, 'Denied deletion removed provider item');
+  assert((await account('alice')).namespace_changes.some(c => c.entry_id === 'delete'), 'Failed namespace retry lost intent');
+  await select('namespace:archive');
+  await detail.getByText(/Remote folder deletion is unsupported and remains held/).waitFor();
+  assert.equal(await detail.getByRole('button', { name: 'Revalidate permissions and retry' }).count(), 0, 'Folder hold offered bypass');
+  assert((await external('remote')).archive, 'Folder hold removed provider folder');
+
+  await external('pin-retain'); await refresh();
+  await select('pin:pin');
+  await detail.getByText(/Retained pin identity remains manageable/).waitFor();
+  assert.equal(await detail.getByRole('button', { name: 'Retry retained offline pin', exact: true }).count(), 0, 'Inaccessible retained pin offered unsupported retry');
+  assert(await detail.getByRole('button', { name: 'Review removal of offline intent', exact: true }).isEnabled(), 'Inaccessible retained pin lost supported unpin');
+  await click('Review removal of offline intent'); await click('Cancel recovery');
+  await until('cancel restores unpin initiator', async () => await focused(page.getByRole('button', { name: 'Review removal of offline intent', exact: true })));
+  assert((await account('alice')).pins.some(p => p.entry_id === 'pin'), 'Cancelled unpin lost retained identity');
+  await click('Review removal of offline intent'); await click('Apply reviewed recovery');
+  await completionFocused();
+  assert(!(await account('alice')).pins.some(p => p.entry_id === 'pin'), 'Retained identity could not be unpinned');
+  assert((await external('remote')).pin, 'Unpin deleted provider content');
+
+  await external('offline', { value: true }); await external('save');
+  await external('conflict'); await refresh(); await select('conflict:file');
+  const before = await account('alice');
+  await click('Review conflict in existing settings');
+  await external('legacy-conflict');
+  assert((await account('alice')).conflicts.length > 0, 'Navigation applied resolution');
+  await external('local-bytes');
+  assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('concurrent cloud edit')]);
+  assert.equal(before.identity.id, 'alice');
+  assert.deepEqual(await account('bob'), bob, 'Pending recovery affected unrelated account');
+  const explanation = await detail.locator('[data-pending-explanation]').innerText();
+  assert.equal(explanation, (await account('alice')).conflicts.find(c => c.entry_id === 'file').reason, 'Explanation truncated');
+  const native = await external('a11y');
+  assert(native.includes('Refresh pending work'), 'Native accessibility lost pending refresh control');
+  assert(native.includes('Review conflict in existing settings'), 'Native accessibility lost conflict destination');
+  for (const [width, height] of [[360, 640], [640, 480], [1280, 800]]) {
+    await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(...size), [width, height]);
+    await until('constrained pending layout', async () => await page.evaluate(() => innerWidth) === width);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Pending detail overflow');
+    if (width < 850) {
+      await row('conflict:file').focus(); await page.keyboard.press('Enter');
+      assert(await focused(row('conflict:file')), 'Constrained selection moved row focus');
+      await click('Read selected details');
+      const heading = detail.getByRole('heading', { level: 2 });
+      assert(await focused(heading), 'Details jump did not focus the labelled heading');
+      assert(await heading.evaluate(element => {
+        const bounds = element.getBoundingClientRect();
+        return bounds.top >= 0 && bounds.bottom <= innerHeight;
+      }), 'Details jump did not reveal its heading');
+    }
+    await page.screenshot({ path: path.join(root, `pending-${backend}-${width}.png`), fullPage: true });
+  }
+  await external('stop'); await refresh();
+  await page.getByRole('heading', { name: /saved view is stale/ }).waitFor();
+  await detail.getByText(explanation, { exact: true }).waitFor();
+  assert(await detail.getByRole('button', { name: 'Review conflict in existing settings' }).isDisabled());
+  await external('start'); await refresh();
+  assert.equal(await row('conflict:file').getAttribute('aria-pressed'), 'true');
+  assert((await account('alice')).namespace_changes.some(c => c.entry_id === 'archive'), 'Restart lost folder hold');
+  await external('local-bytes');
+  await click('All accounts');
+  await page.getByRole('button', { name: /bob@example.test/ }).first().click();
+  await click('Pending work');
+  await page.getByText('No pending work or retained pins reported.', { exact: false }).waitFor();
+  await external('remove', { id: 'bob' }); await refresh();
+  await page.getByRole('heading', { name: /saved view is stale/ }).waitFor();
+  assert((await account('alice')).conflicts.length > 0, 'Disconnected pending view changed another account');
+  console.log(`PASS ${backend}: real mounted pending upload, failed retry retention, naming permission/repair, inspection bytes/no overwrite, namespace/folder hold, retained-pin recovery, functional GTK conflict navigation, bounded keyboard selection, persistent detail and stale/restart safety.`);
+};

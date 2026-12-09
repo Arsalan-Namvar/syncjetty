@@ -65,6 +65,16 @@ function trusted(event) {
 }
 app.whenReady().then(async () => {
   ipcMain.handle('workspace:status', event => { trusted(event); return request({ action: 'status' }); });
+  ipcMain.handle('workspace:pending', (event, account_id, offset, selected, exception_offset) => {
+    trusted(event);
+    if (typeof account_id !== 'string' || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(exception_offset) || exception_offset < 0) throw new Error('Invalid pending-work request');
+    return request({ action: 'pending', account_id, offset, selected, exception_offset });
+  });
+  ipcMain.handle('workspace:recover', (event, account_id, target, operation, reviewed, value) => {
+    trusted(event);
+    if (typeof account_id !== 'string' || typeof operation !== 'string' || (value !== null && typeof value !== 'string')) throw new Error('Invalid recovery request');
+    return request({ action: 'recover', account_id, target, operation, reviewed, value });
+  });
   ipcMain.handle('workspace:legacy', (event, account_id, problem) => {
     trusted(event);
     if (account_id !== null && (typeof account_id !== 'string' || account_id.length > 4096)) throw new Error('Invalid account identity');

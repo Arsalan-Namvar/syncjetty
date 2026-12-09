@@ -46,11 +46,11 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   await external('save');
   const bob = await account('bob');
   await click('Refresh health');
-  await page.getByRole('button', { name: /bob@example.test/ }).first().click();
+  await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).click();
   await click('Pending work');
   await page.getByText('No pending work or retained pins reported.', { exact: false }).waitFor();
   await click('All accounts');
-  await page.getByRole('button', { name: /alice@example.test/ }).first().click();
+  await page.getByRole('button', { name: /Open Overview.*alice@example.test/ }).click();
   await click('Pending work');
   await row('upload:file').waitFor();
   assert(await page.locator('[data-pending-row]').count() <= 40, 'Queue exceeded bound');
@@ -236,7 +236,7 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   assert((await account('alice')).namespace_changes.some(c => c.entry_id === 'archive'), 'Restart lost folder hold');
   await external('local-bytes');
   await click('All accounts');
-  await page.getByRole('button', { name: /bob@example.test/ }).first().click();
+  await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).click();
   await click('Pending work');
   await page.getByText('No pending work or retained pins reported.', { exact: false }).waitFor();
   await external('remove', { id: 'bob' }); await refresh();

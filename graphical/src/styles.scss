@@ -1,4 +1,5 @@
 @use '@angular/material' as mat;
+@use 'sass:list';
 
 html {
   color-scheme: light;
@@ -35,8 +36,16 @@ html {
   --sj-warning-surface: #fff4d8;
 }
 
-@media (prefers-color-scheme: dark) {
-  html {
+sj-setup {
+  display: block;
+  overflow-wrap: anywhere;
+  mat-form-field { display: block; width: 100%; }
+  mat-dialog-content { max-height: 65vh; }
+  mat-checkbox { display: block; margin-block: 16px; }
+  p { line-height: 1.55; }
+}
+
+html[data-appearance='dark'] {
     color-scheme: dark;
     @include mat.theme-overrides((
       primary: #c6bfff,
@@ -65,7 +74,40 @@ html {
     --sj-error-text: #ffb4ab;
     --sj-warning-surface: #30291a;
   }
+
+// Accent changes only control/focus/selection tokens; surfaces and semantic
+// warning/error/status colors remain neutral and independently readable.
+$accents: (
+  'indigo': (#4f46a5, #c6bfff), 'blue': (#185b9d, #a0caff),
+  'teal': (#006b60, #82d5c6), 'green': (#38683d, #a0d4a0),
+  'rose': (#984167, #ffb0d1), 'amber': (#7c5700, #f4c459)
+);
+@each $name, $tones in $accents {
+  html[data-accent='#{$name}'] {
+    @include mat.theme-overrides((primary: list.nth($tones, 1), on-primary: #ffffff));
+    --sj-focus: #{list.nth($tones, 1)};
+  }
+  html[data-appearance='dark'][data-accent='#{$name}'] {
+    @include mat.theme-overrides((primary: list.nth($tones, 2), on-primary: #171719));
+    --sj-focus: #{list.nth($tones, 2)};
+  }
+  [data-swatch='#{$name}'] { background: list.nth($tones, 1); }
+  html[data-appearance='dark'] [data-swatch='#{$name}'] { background: list.nth($tones, 2); }
 }
+html[data-accent] {
+  @include mat.theme-overrides((primary-container: #eeedef, on-primary-container: #202023));
+}
+html[data-appearance='dark'][data-accent] {
+  @include mat.theme-overrides((primary-container: #2c2c2f, on-primary-container: #e6e3e7));
+}
+.nav-button[aria-current='page'] { box-shadow: inset 3px 0 var(--sj-focus); }
+sj-appearance { display: block; }
+sj-appearance h3 { margin-top: 20px; }
+sj-appearance mat-radio-group { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 16px; }
+.accent-swatch { display: inline-block; width: 16px; height: 16px; border-radius: 50%; margin-right: 8px; vertical-align: middle; }
+.appearance-status { margin: 16px 0; }
+// Theme changes must never animate, including Material state transitions.
+*, *::before, *::after { transition: none !important; }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; }

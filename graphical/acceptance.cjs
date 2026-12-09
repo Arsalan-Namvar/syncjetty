@@ -47,13 +47,18 @@ let app;
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
     async function launch(dark = false) {
+      await external('desktop', { appearance: dark ? 1 : 2, accent: null });
       app = await electron.launch({ args: [__dirname, '--engine', engine, '--ozone-platform=' + backend,
-        '--force-renderer-accessibility', ...(dark ? ['--force-dark-mode'] : [])], env,
-        executablePath: require('electron'), colorScheme: null, timeout: 15000 });
-      await app.evaluate(({ nativeTheme }, source) => { nativeTheme.themeSource = source; }, dark ? 'dark' : 'light');
+        '--force-renderer-accessibility'], env,
+        executablePath: require('electron'), timeout: 15000 });
       const page = await app.firstWindow(); page.setDefaultTimeout(12000);
       page.on('pageerror', error => { throw error; });
       return page;
+    }
+    if (process.argv.includes('--activity')) {
+      const page = await launch();
+      await require('./activity-acceptance.cjs')({ page, external, until, button, visible, root, backend });
+      return;
     }
     await external('suspend', { value: true });
     let page = await launch();
@@ -75,7 +80,7 @@ let app;
     await external(unmounted ? 'activate-refused' : 'activate', { id: 'carol' });
     await external('unmount', { id: 'carol' });
     await button(page, 'Refresh health');
-    await page.getByRole('heading', { name: 'Connected accounts', exact: true }).waitFor();
+    await page.getByRole('button', { name: /Open Overview.*carol@example.test/ }).waitFor();
     const changingCard = page.locator('mat-card[data-account-id="carol"]');
     await changingCard.getByRole('button', { name: /Open Overview/ }).focus();
     await external('revoke', { id: 'carol' });
@@ -91,7 +96,7 @@ let app;
     if (!unmounted) await external('save', { id: 'bob' });
     await button(page, 'Refresh health');
     await visible(page, 'Needs attention');
-    await page.getByRole('button', { name: /bob@example.test/ }).first().focus();
+    await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).focus();
     await page.keyboard.press('Enter');
     await until('route focuses workspace heading', () => page.locator('#workspace-heading').evaluate(node => document.activeElement === node));
     await visible(page, 'bob@example.test');
@@ -108,7 +113,7 @@ let app;
     assert.deepEqual(after.accounts, before.accounts, 'Opening targeted controls changed engine state');
     await external('offline', { id: 'alice', value: false });
     await page.getByRole('button', { name: 'All accounts', exact: true }).click();
-    await page.getByRole('button', { name: /carol@example.test/ }).first().click();
+    await page.getByRole('button', { name: /Open Overview.*carol@example.test/ }).click();
     await external('remove', { id: 'carol' });
     await button(page, 'Refresh health');
     await visible(page, 'no longer connected');
@@ -130,7 +135,7 @@ let app;
     await visible(page, 'Reconnect');
     await page.screenshot({ path: path.join(root, backend + '-four-light.png'), fullPage: true });
     const light = await page.locator('body').evaluate(node => getComputedStyle(node).backgroundColor);
-    await page.getByRole('button', { name: /bob@example.test/ }).first().click();
+    await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).click();
     const native = await external('a11y', { id: 'bob' });
     assert(native.some(name => name === 'All accounts'), 'Native AT-SPI did not expose All accounts');
     assert(native.some(name => name.includes('bob@example.test')), 'Native AT-SPI lost selected identity');
@@ -142,7 +147,7 @@ let app;
     await page.getByRole('heading', { name: 'App preferences', exact: true }).waitFor();
     await visible(page, 'systemctl --user enable --now syncjetty.service');
     await page.getByRole('button', { name: 'All accounts', exact: true }).click();
-    await page.getByRole('button', { name: /bob@example.test/ }).first().click();
+    await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).click();
     // Responsive reflow through the actual native BrowserWindow, not a browser mock.
     for (const [width, height] of [[360, 640], [640, 480], [1280, 800]]) {
       await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(...size), [width, height]);
@@ -157,7 +162,7 @@ let app;
     assert((await external('snapshot')).accounts.length === 4, 'Window close stopped daemon');
     page = await launch(true);
     await visible(page, 'bob@example.test');
-    await until('dark appearance applied', () => page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches));
+    await until('dark appearance applied', () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme === 'dark'));
     const dark = await page.locator('body').evaluate(node => getComputedStyle(node).backgroundColor);
     assert.notEqual(dark, light, 'Actual light/dark surfaces did not differ');
     await page.screenshot({ path: path.join(root, backend + '-four-dark.png'), fullPage: true });

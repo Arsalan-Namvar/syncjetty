@@ -47,10 +47,10 @@ let app;
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
     async function launch(dark = false) {
+      await external('desktop', { appearance: dark ? 1 : 2, accent: null });
       app = await electron.launch({ args: [__dirname, '--engine', engine, '--ozone-platform=' + backend,
-        '--force-renderer-accessibility', ...(dark ? ['--force-dark-mode'] : [])], env,
-        executablePath: require('electron'), colorScheme: null, timeout: 15000 });
-      await app.evaluate(({ nativeTheme }, source) => { nativeTheme.themeSource = source; }, dark ? 'dark' : 'light');
+        '--force-renderer-accessibility'], env,
+        executablePath: require('electron'), timeout: 15000 });
       const page = await app.firstWindow(); page.setDefaultTimeout(12000);
       page.on('pageerror', error => { throw error; });
       return page;
@@ -158,7 +158,7 @@ let app;
     assert((await external('snapshot')).accounts.length === 4, 'Window close stopped daemon');
     page = await launch(true);
     await visible(page, 'bob@example.test');
-    await until('dark appearance applied', () => page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches));
+    await until('dark appearance applied', () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme === 'dark'));
     const dark = await page.locator('body').evaluate(node => getComputedStyle(node).backgroundColor);
     assert.notEqual(dark, light, 'Actual light/dark surfaces did not differ');
     await page.screenshot({ path: path.join(root, backend + '-four-dark.png'), fullPage: true });

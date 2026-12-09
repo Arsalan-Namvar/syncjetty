@@ -552,10 +552,18 @@ pub struct DisconnectRemoval {
     pub credentials_removed: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct AuthorizationOperation {
+    pub id: String,
+    pub reconnect: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub authorizing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_operation: Option<AuthorizationOperation>,
     pub notice: Option<String>,
     #[serde(default)]
     pub notifications: notifications::DeliveryState,
@@ -604,6 +612,7 @@ pub struct SearchResult {
 pub enum Command {
     Connect { reconnect: Option<String> },
     Cancel,
+    CancelAuthorization { operation_id: String, reconnect: Option<String> },
     Activate { account_id: String, mount_path: PathBuf, cache_bytes: u64, accept_deletion: bool },
     Browse { account_id: String, folder_id: String, more: bool },
     Mount { account_id: String },

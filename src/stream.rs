@@ -304,6 +304,7 @@ impl Engine {
                 state.authorization.cancel();
                 state.generation += 1;
                 state.snapshot.authorizing = false;
+                state.snapshot.authorization_operation = None;
                 self.0.discovery_cancellation.lock().unwrap().cancel();
                 for account in &mut state.snapshot.accounts {
                     if account.checking {

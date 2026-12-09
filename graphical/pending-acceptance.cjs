@@ -2,7 +2,10 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 module.exports = async ({ page, app, external, until, root, backend }) => {
-  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const click = async name => {
+    await page.getByRole('button', { name, exact: true }).click();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
   const detail = page.getByRole('region', { name: 'Selected pending work detail', exact: true });
   const focused = locator => locator.evaluate(element => element === document.activeElement);
   const completionFocused = async () => {
@@ -19,7 +22,7 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   async function select(key) {
     for (let attempt = 0; attempt < 4 && !(await row(key).count()); attempt++) {
       const next = page.getByRole('button', { name: 'Next pending work', exact: true });
-      if (await next.isEnabled()) await next.click();
+      if (await next.isEnabled()) await click('Next pending work');
       else await click('Previous pending work');
       await until('queue page loaded', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy') === 'false');
     }
@@ -56,16 +59,16 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   assert(await focused(row('upload:file')), 'Ordinary selection moved focus off its row');
   await detail.getByText(/durable locally, not cloud completion/).waitFor();
   await page.keyboard.press('ArrowDown');
-  assert.notEqual(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), 'upload:file', 'Arrow key did not select another item');
+  await until('Arrow key selects another item', async () => await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key') !== 'upload:file');
   await select('upload:file'); await refresh();
   assert.equal(await row('upload:file').getAttribute('aria-pressed'), 'true', 'Refresh lost selection');
   await click('Refresh health');
   assert.equal(await row('upload:file').getAttribute('aria-pressed'), 'true', 'Health snapshot replaced pending selection');
   await row('upload:file').focus();
   await page.keyboard.press('End');
-  assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), await page.locator('[data-pending-row]').last().getAttribute('data-pending-key'));
+  await until('End selects the last visible queue row', async () => await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key') === await page.locator('[data-pending-row]').last().getAttribute('data-pending-key'));
   await page.keyboard.press('Home');
-  assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), await page.locator('[data-pending-row]').first().getAttribute('data-pending-key'));
+  await until('Home selects the first visible queue row', async () => await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key') === await page.locator('[data-pending-row]').first().getAttribute('data-pending-key'));
   await select('upload:file');
   await external('suspend', { value: true });
   await click('Refresh pending work');
@@ -128,16 +131,23 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   assert.equal((await external('remote')).bad.file.entry.name, 'invalid/name');
   await external('existing-copy');
   await page.getByRole('textbox', { name: 'Absolute inspection-copy path', exact: true }).fill(paths.existing);
-  await click('Review inspection copy'); await click('Apply reviewed recovery');
+  await click('Review inspection copy');
+  await page.getByText('Save a separate inspection copy to: ' + paths.existing + '.', { exact: false }).waitFor();
+  await click('Apply reviewed recovery');
   await page.getByRole('alert').filter({ hasText: /File exists/ }).waitFor();
   await external('existing-bytes');
   await page.getByRole('textbox', { name: 'Absolute inspection-copy path', exact: true }).fill(paths.inspection);
-  await click('Review inspection copy'); await click('Apply reviewed recovery');
+  await click('Review inspection copy');
+  await page.getByText('Save a separate inspection copy to: ' + paths.inspection + '.', { exact: false }).waitFor();
+  await click('Apply reviewed recovery');
   await page.getByRole('status').filter({ hasText: /Inspection copy saved durably/ }).waitFor();
   await completionFocused();
   await external('inspection-bytes');
   await external('owner-permission', { entry: 'bad', allowed: true });
-  await click('Review remote rename'); await click('Apply reviewed recovery');
+  await page.getByRole('textbox', { name: 'New Linux-compatible remote name', exact: true }).fill('repaired.bin');
+  await click('Review remote rename');
+  await page.getByText('Rename on Drive to: repaired.bin.', { exact: false }).waitFor();
+  await click('Apply reviewed recovery');
   await until('identity-preserving remote name repaired', async () => (await external('remote')).bad.file.entry.name === 'repaired.bin');
   await completionFocused();
   await refresh();
@@ -183,14 +193,24 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('concurrent cloud edit')]);
   assert.equal(before.identity.id, 'alice');
   assert.deepEqual(await account('bob'), bob, 'Pending recovery affected unrelated account');
+  await refresh();
   const explanation = await detail.locator('[data-pending-explanation]').innerText();
   assert.equal(explanation, (await account('alice')).conflicts.find(c => c.entry_id === 'file').reason, 'Explanation truncated');
-  const native = await external('a11y');
+  const native = await external('a11y', { required: ['Refresh pending work', 'Review conflict in existing settings'] });
   assert(native.includes('Refresh pending work'), 'Native accessibility lost pending refresh control');
   assert(native.includes('Review conflict in existing settings'), 'Native accessibility lost conflict destination');
   for (const [width, height] of [[360, 640], [640, 480], [1280, 800]]) {
-    await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setContentSize(...size), [width, height]);
-    await until('constrained pending layout', async () => await page.evaluate(() => innerWidth) === width);
+    await app.evaluate(({ BrowserWindow }, size) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setMinimumSize(0, 0); window.setMaximumSize(...size); window.setContentSize(...size); window.setResizable(false);
+      window.hide();
+    }, [width, height]);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await app.evaluate(({ BrowserWindow }, size) => { const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(...size); window.show(); }, [width, height]);
+    await until('constrained pending layout', async () => await page.evaluate(([w, h]) => innerWidth === w && innerHeight === h, [width, height]));
+    await until('pending responsive layout matches native width', () => page.evaluate(expected => matchMedia('(max-width: 849px)').matches === (expected < 850), width));
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert(await page.evaluate(([w, h]) => innerWidth === w && innerHeight === h, [width, height]), 'Compositor overrode pending size');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Pending detail overflow');
     if (width < 850) {
       await row('conflict:file').focus(); await page.keyboard.press('Enter');
@@ -198,12 +218,14 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
       await click('Read selected details');
       const heading = detail.getByRole('heading', { level: 2 });
       assert(await focused(heading), 'Details jump did not focus the labelled heading');
-      assert(await heading.evaluate(element => {
+      await page.screenshot({ path: path.join(root, `pending-${backend}-${width}-jump.png`) });
+      require('node:fs').writeFileSync(path.join(root, `pending-${backend}-${width}-layout.json`), JSON.stringify(await heading.evaluate(element => ({ width: innerWidth, height: innerHeight, scrollY, top: element.getBoundingClientRect().top, bottom: element.getBoundingClientRect().bottom, compact: matchMedia('(max-width: 849px)').matches })), null, 2));
+      await until('details jump reveals its heading', () => heading.evaluate(element => {
         const bounds = element.getBoundingClientRect();
         return bounds.top >= 0 && bounds.bottom <= innerHeight;
-      }), 'Details jump did not reveal its heading');
+      }));
     }
-    await page.screenshot({ path: path.join(root, `pending-${backend}-${width}.png`), fullPage: true });
+    await page.screenshot({ path: path.join(root, `pending-${backend}-${width}.png`) });
   }
   await external('stop'); await refresh();
   await page.getByRole('heading', { name: /saved view is stale/ }).waitFor();

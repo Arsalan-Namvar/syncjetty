@@ -256,6 +256,7 @@ dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 .pending-rows button[aria-pressed='true'] { background: var(--mat-sys-primary-container); color: var(--mat-sys-on-primary-container); }
 .pending-row-content { display: grid; overflow-wrap: anywhere; gap: 2px; }
 .pending-detail { position: sticky; top: 12px; overflow-wrap: anywhere; }
+#pending-detail-heading { scroll-margin-top: 16px; }
 .pending-detail dl { margin: 0; }
 .pending-detail dt { font-weight: 650; margin-top: 12px; }
 .pending-detail dd { margin: 4px 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

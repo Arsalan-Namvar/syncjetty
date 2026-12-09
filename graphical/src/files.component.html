@@ -1,0 +1,74 @@
+<section aria-label="Account Files" [attr.data-files-account-id]="account().identity.id">
+  <p><strong>{{ account().identity.email }}</strong> · Account ID: {{ account().identity.id }}</p>
+  <p class="state-note">{{ account().mount === 'Mounted' ? 'Mounted' : 'Not mounted' }} · {{ account().paused ? 'Background paused' : 'Background running' }} · {{ account().work_offline ? 'Work offline' : 'Online policy' }} · {{ account().pending_uploads }} uploads waiting · {{ account().pending_conflicts }} conflicts · {{ account().held_operations }} held operations</p>
+  <nav aria-label="Storage scopes" class="file-actions">
+    <button mat-stroked-button (click)="scope(account().identity.root_id)">My Drive</button>
+    <button mat-stroked-button (click)="scope('syncjetty-shared-drives')">Shared Drives</button>
+    <button mat-stroked-button (click)="scope('syncjetty:shared-with-you')">Shared with you</button>
+  </nav>
+  <div class="file-actions">
+    @if (stack().length > 1) { <button mat-button (click)="back()">Back to parent folder</button> }
+    <button mat-button (click)="load(true)" [attr.aria-busy]="busy()">Refresh folder</button>
+    <button mat-button (click)="openLegacy.emit('scope')">Storage recovery in legacy settings</button>
+    <button mat-button (click)="openLegacy.emit('name')">Naming recovery in legacy settings</button>
+  </div>
+  <p role="status" aria-live="polite">{{ stateLabel() }}</p>
+  @if (busy()) { <mat-progress-bar mode="indeterminate" aria-label="Loading Files inventory" /> }
+  @if (error()) { <p role="alert" class="failure-banner">{{ error() }} Previous inventory, if any, is stale. Retry Refresh folder; no deletion was inferred.</p> }
+  @if (message()) { <p role="status">{{ message() }}</p> }
+  <h2 #folderHeading tabindex="-1" [attr.aria-busy]="busy()">{{ inventory()?.location ?? 'Loading folder inventory' }}</h2>
+  @if (inventory(); as files) {
+  @if (actionError()) { <p role="alert" class="failure-banner">{{ actionError() }}</p> }
+    <p class="account-id">Folder ID: {{ files.folder_id }}</p>
+    @if (files.work_offline) { <p>Work offline — last-known metadata. Uncached contents and browser documents cannot be opened offline.</p> }
+    @if (!files.mounted) { <p>Unmounted — Open and Show in folder will refuse. No backing directory will be opened.</p> }
+    @if (files.needs_reconnect) { <p>Reconnect required; metadata may be stale.</p><button mat-button (click)="openLegacy.emit('authentication')">Reconnect in legacy settings</button> }
+    @if (files.hold) { <p class="failure-banner">{{ files.hold }} Last-known items are retained.</p> }
+    @if (files.last_success) { <p>Last successful folder discovery: {{ files.last_success * 1000 | date:'medium' }}. Not an upload-complete signal.</p> }
+    @if (files.notice) { <p role="status">{{ files.notice }}</p> }
+    @if (selected(); as item) {
+      <p role="status" aria-live="polite">Selected {{ item.entry.name }} · {{ files.identity.email }}. {{ item.offline }}</p>
+      <button mat-stroked-button (click)="readDetail()">Read selected details</button>
+    }
+    <div class="files-split">
+      <section aria-label="Discovered items" class="file-list">
+        @for (item of files.entries; track item.entry.id) {
+          <button mat-button class="file-row" [attr.aria-pressed]="selectedId() === item.entry.id" (click)="select(item)" [attr.data-item-id]="item.entry.id">
+            <span class="file-row-text"><strong>{{ item.entry.name }}</strong><span>{{ item.entry.mime_type }} · {{ item.access }}</span><span>{{ item.location }}</span><span>{{ item.offline }}</span>
+              @if (item.hold) { <span>{{ item.hold }}</span> }
+              @if (item.membership_available === false) { <span>Membership unavailable — last-known data retained</span> }
+              @if (item.shortcut_error) { <span>Shortcut unavailable: {{ item.shortcut_error }}</span> }
+            </span>
+          </button>
+        }
+        <nav class="file-actions" aria-label="Inventory pages">
+          <button mat-button (click)="page(-1)" [disabled]="files.offset === 0">Previous items</button>
+          <span>{{ files.total_discovered === 0 ? 0 : files.offset + 1 }}–{{ files.offset + files.entries.length }} of {{ files.total_discovered }} discovered</span>
+          <button mat-button (click)="page(1)" [disabled]="files.offset + 50 >= files.total_discovered">Next items</button>
+          @if (files.has_provider_page || files.replay_pending) { <button mat-stroked-button (click)="load(true, true)" [attr.aria-busy]="busy()">Load more from Drive</button> }
+        </nav>
+      </section>
+      <mat-card appearance="outlined" class="file-detail" aria-label="Selected item detail"><mat-card-content>
+        @if (selected(); as item) {
+          <h3 #detailHeading tabindex="-1">{{ item.entry.name }}</h3>
+          <dl><dt>Account</dt><dd>{{ files.identity.email }} · {{ files.identity.id }}</dd><dt>Item ID</dt><dd>{{ item.entry.id }}</dd><dt>Location</dt><dd>{{ item.location }}</dd><dt>Parent IDs</dt><dd>{{ item.entry.parents.join(', ') }}</dd><dt>Type</dt><dd>{{ item.entry.mime_type }}</dd><dt>Access</dt><dd>{{ item.access }} — rename, move and delete remain external.</dd><dt>Offline availability</dt><dd>{{ item.offline }}</dd></dl>
+          @if (item.entry.shortcut; as shortcut) {
+            <p>Shortcut target ID: {{ shortcut.targetId }} · {{ shortcut.targetMimeType }}. Uses only {{ files.identity.email }} credentials, never another connected account.</p>
+            <button mat-button (click)="action('resolve_shortcut')" [attr.aria-busy]="actionBusy()">Resolve shortcut target</button>
+          }
+          @if (native(item)) { <p>Browser-only Google document. Syncjetty validates its identity before opening; browser sign-in may differ. No offline editing or exported contents.</p> }
+          @if (folder(item)) { <button mat-flat-button (click)="enter(item)">Browse selected folder</button> }
+          <div class="file-actions">
+            <button mat-flat-button (click)="action('open')" [attr.aria-busy]="actionBusy()">{{ native(item) ? 'Open in browser' : 'Open in default application' }}</button>
+            <button mat-stroked-button (click)="action('reveal')" [attr.aria-busy]="actionBusy()">Show in folder</button>
+            @if (!native(item)) {
+              <button mat-button (click)="action('pin')" [attr.aria-busy]="actionBusy()">Make available offline</button>
+              <button mat-button (click)="action('unpin')" [attr.aria-busy]="actionBusy()">Remove offline pin</button>
+            }
+          </div>
+          <p>Open requests the system application, not proof it displayed the file. Online ordinary files fetch on demand, even while paused. Work offline never fetches missing contents. Unpinning permits cache eviction, never cloud deletion.</p>
+        } @else { <h3>Item detail</h3><p>Select an item to inspect it. Selection does not open or modify anything.</p> }
+      </mat-card-content></mat-card>
+    </div>
+  }
+</section>

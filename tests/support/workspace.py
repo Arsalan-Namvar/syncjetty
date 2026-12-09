@@ -22,13 +22,112 @@ log = (ROOT / "fixture.log").open("wb")
 daemon = None
 windows = []
 held_cache_file = None
+portal = None
+session_bus = None
+portal_owner = None
+desktop_input = {"appearance": None, "accent": None}
+
+
+def desktop_values():
+    values = {}
+    appearance = desktop_input["appearance"]
+    accent = desktop_input["accent"]
+    if appearance is not None:
+        values["color-scheme"] = fixture.GLib.Variant("u", appearance) if isinstance(appearance, int) else fixture.GLib.Variant("s", str(appearance))
+    if accent is not None:
+        values["accent-color"] = fixture.GLib.Variant("(ddd)", tuple(accent)) if isinstance(accent, list) else fixture.GLib.Variant("s", str(accent))
+    return values
+
+
+def desktop_read(connection, sender, path, interface, method, parameters, invocation):
+    assert method == "ReadAll", "Only the read-only Settings method is allowed"
+    invocation.return_value(fixture.GLib.Variant("(a{sa{sv}})", ({"org.freedesktop.appearance": desktop_values()},)))
+
+
+def own_portal(value):
+    global portal_owner
+    operation = "RequestName" if value else "ReleaseName"
+    parameters = fixture.GLib.Variant("(su)", ("org.freedesktop.portal.Desktop", 4)) if value else fixture.GLib.Variant("(s)", ("org.freedesktop.portal.Desktop",))
+    reply = session_bus.connection.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", operation,
+                                           parameters, None, fixture.Gio.DBusCallFlags.NONE, 1000, None)
+    assert reply.unpack()[0] in (1, 4), "Could not control owned fixture portal"
+    portal_owner = value
+handles = {}
+binary = ROOT / "bin"
+binary.mkdir()
+real_unmount = __import__("shutil").which("fusermount3")
+assert real_unmount, "fuse3/fusermount3 is required; missing prerequisite is not a pass"
+opener = binary / "xdg-open"
+opener.write_text("#!" + sys.executable + "\nimport json,os,pathlib,sys,time\n"
+                  "root=pathlib.Path(os.environ['SYNCJETTY_SETTINGS_ROOT'])\n"
+                  "with (root/'opened-paths').open('a') as log: log.write(sys.argv[1]+'\\n')\n"
+                  "while (root/'hold-opener').exists(): time.sleep(0.02)\n"
+                  "if (root/'fail-opener').exists(): sys.exit(1)\n"
+                  "path=sys.argv[1]\nrecord={'path':path}\n"
+                  "if not path.startswith('https://'):\n"
+                  "    target=pathlib.Path(path)\n"
+                  "    if target.is_file(): record['bytes']=list(target.read_bytes())\n"
+                  "    elif target.is_dir(): record['directory']=True\n"
+                  "    else: sys.exit(2)\n"
+                  "with (root/'opened.jsonl').open('a') as log: log.write(json.dumps(record)+'\\n')\n")
+opener.chmod(0o700)
+unmounter = binary / "fusermount3"
+unmounter.write_text("#!" + sys.executable + "\nimport os,pathlib,sys\n"
+                     "root=pathlib.Path(os.environ['SYNCJETTY_SETTINGS_ROOT'])\n"
+                     "with (root/'unmount-arguments').open('a') as log: log.write(repr(sys.argv[1:])+'\\n')\n"
+                     "if (root/'fail-unmount').exists(): sys.stderr.write('controlled disk unmount refusal'); sys.exit(1)\n"
+                     "os.execv(" + repr(real_unmount) + ", ['fusermount3']+sys.argv[1:])\n")
+unmounter.chmod(0o700)
 env = dict(os.environ, XDG_RUNTIME_DIR=str(ROOT / "runtime"),
            XDG_STATE_HOME=str(ROOT / "state"), XDG_CONFIG_HOME=str(ROOT / "config"),
-           SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"))
+           SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"),
+           PATH=str(binary) + os.pathsep + os.environ["PATH"])
 if os.environ.get("WAYLAND_DISPLAY"):
     display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
     env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
 
+
+
+def bridge_transport(engine):
+    # A real pipe peer may disappear after forwarding an accepted request. This
+    # proxy only delays/drops transport bytes; it never synthesizes engine state.
+    proxy = ROOT / "workspace-transport"
+    proxy.write_text('''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+root = pathlib.Path(os.environ["SYNCJETTY_SETTINGS_ROOT"])
+child = subprocess.Popen([os.environ["SYNCJETTY_REAL_ENGINE"], *sys.argv[1:]],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+try:
+    for line in sys.stdin:
+        child.stdin.write(line)
+        child.stdin.flush()
+        if json.loads(line).get("action") == "cancel_setup":
+            (root / "cancel-request-forwarded").touch()
+        response = child.stdout.readline()
+        if json.loads(line).get("action") == "cancel_setup":
+            (root / "cancel-response-observed").touch()
+        if not response:
+            raise RuntimeError("Real workspace bridge disconnected")
+        if json.loads(line).get("action") == "connect" and (root / "hold-connect-response").exists():
+            (root / "connect-response-held").touch()
+            while (root / "hold-connect-response").exists():
+                if (root / "drop-connect-response").exists():
+                    sys.exit(0)
+                time.sleep(0.02)
+        sys.stdout.write(response)
+        sys.stdout.flush()
+finally:
+    child.stdin.close()
+    child.wait(timeout=3)
+''')
+    proxy.chmod(0o700)
+    env.update(SYNCJETTY_REAL_ENGINE=engine, SYNCJETTY_WORKSPACE_ENGINE=str(proxy))
 
 def start():
     global daemon
@@ -46,28 +145,326 @@ def remote_record(identity, name, contents=b"baseline", folder=False):
             "bytes": list(contents), "trashed": False, "can_rename": True, "can_download": True}
 
 
+def upload_attempts(identity, entry):
+    path = ROOT / "network"
+    operations = [line.split()[1] for line in path.read_text().splitlines()
+                  if line.split() in ([identity, "upload", entry], [identity, "upload-failed", entry],
+                                      [identity, "upload-complete", entry])] if path.exists() else []
+    return {"attempted": operations.count("upload"), "failed": operations.count("upload-failed"),
+            "completed": operations.count("upload-complete"), "last": operations[-1] if operations else None}
+
+
 def command(value):
     global daemon, held_cache_file
     action = value["action"]
     identity = value.get("id", "alice")
     if action == "start":
+        if "engine" in value:
+            bridge_transport(value["engine"])
+        if daemon and daemon.poll() is None: return env
         start()
         return env
+    if action == "files-seed":
+        (ROOT / "files-fixture").touch()
+        records = {"root": remote_record("root", "My Drive", folder=True)}
+        def add(key, name, parent="root", kind=None, readonly=False, target=None):
+            record = remote_record(key, name, (identity + ":" + key + ":real FUSE bytes\x00").encode(), folder=kind == "folder")
+            entry = record["file"]["entry"]
+            entry["parents"] = [parent] if parent else []
+            if kind and kind != "folder": entry["mime_type"] = "application/vnd.google-apps." + kind
+            if target: entry["shortcut"] = {"targetId": target, "targetMimeType": "application/octet-stream", "targetResourceKey": None}
+            entry["access"]["can_edit"] = not readonly
+            record["file"]["can_edit"] = not readonly
+            records[key] = record
+            return entry
+        add("a-file", "ordinary.bin")
+        add("b-cold", "uncached.bin")
+        add("c-readonly", "read-only.bin", readonly=True)
+        for key, kind in [("d-doc", "document"), ("e-sheet", "spreadsheet"), ("f-slide", "presentation"), ("g-form", "form")]: add(key, key, kind=kind)
+        add("h-link", "Target shortcut", kind="shortcut", target="target")
+        add("i-broken", "Inaccessible shortcut", kind="shortcut", target="bob-only")
+        add("j-empty", "Empty folder", kind="folder")
+        add("k-page", "Page boundary", kind="folder")
+        for index in range(51): add(f"page-{index:03}", f"boundary-{index:03}.bin", parent="k-page")
+        add("target", "target.bin", parent="", readonly=True)
+        if identity == "bob": add("bob-only", "Private Bob target", parent="")
+        for index in range(65): add(f"z-{index:03}", f"paged-{index:03}.bin")
+        add("team", "Workspace team", parent="", kind="folder")
+        add("team-two", "Workspace team-two", parent="", kind="folder")
+        add("team-child", "Team nested folder", parent="team", kind="folder", readonly=True)
+        add("team-file", "team-file.bin", parent="team-child", readonly=True)
+        shared = add("shared-folder", "Shared project", parent="", kind="folder", readonly=True)
+        shared["access"]["shared_with_me"] = True
+        add("shared-child", "Shared nested folder", parent="shared-folder", kind="folder", readonly=True)
+        add("shared-file", "shared-file.bin", parent="shared-child", readonly=True)
+        (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
+        return None
+    if action == "files-shrink":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        records["page-050"]["trashed"] = True
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(records)); partial.replace(path)
+        return None
+    if action == "marker":
+        assert value["name"] in {"partial-shared", "fail-shared", "fail-drives", "lost-membership", "native-mismatch", "denied-scope-shared-folder", "fail-list-alice", "deny-upload", "fail-original-upload", "deny-delete"}
+        marker = ROOT / value["name"]
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "opened":
+        path = ROOT / "opened.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    if action == "network":
+        path = ROOT / "network"
+        return path.read_text().splitlines() if path.exists() else []
+    if action == "mount":
+        fixture.request(ROOT, {"Mount": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted")
+    if action == "readonly-write":
+        path = ROOT / f"{identity}-drive/read-only.bin"
+        before = path.read_bytes()
+        try:
+            with path.open("wb") as destination: destination.write(b"must be refused")
+        except OSError as error:
+            assert path.read_bytes() == before
+            return {"errno": error.errno}
+        raise AssertionError("Read-only file accepted a write")
+    if action == "read-file":
+        path = ROOT / f"{identity}-drive" / value["path"]
+        try: return {"bytes": list(path.read_bytes())}
+        except OSError as error: return {"errno": error.errno}
+    if action == "edit-pinned-offline":
+        entry_id = "a-file"
+        account = fixture.wait_account(ROOT, identity, lambda a: a["work_offline"] and not a["checking"])
+        assert any(pin["entry_id"] == entry_id and isinstance(pin["state"], dict) and "Available" in pin["state"] for pin in account["pins"])
+        destination = ROOT / f"{identity}-drive/ordinary.bin"
+        contents = b"pinned offline edit awaiting upload\x00\xff"
+        with destination.open("wb") as saved:
+            saved.write(contents)
+            saved.flush()
+            os.fsync(saved.fileno())
+        account = fixture.wait_account(ROOT, identity, lambda a: any(upload["entry_id"] == entry_id and upload["state"] != "Uploaded" for upload in a["uploads"]))
+        assert any(pin["entry_id"] == entry_id and isinstance(pin["state"], dict) and "Available" in pin["state"] for pin in account["pins"])
+        assert destination.read_bytes() == contents
+        return account
+    if action == "desktop":
+        desktop_input.update(appearance=value.get("appearance"), accent=value.get("accent"))
+        for key, setting in desktop_values().items():
+            session_bus.connection.emit_signal(None, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged",
+                fixture.GLib.Variant("(ssv)", ("org.freedesktop.appearance", key, setting)))
+        return None
+    if action == "desktop-owner":
+        own_portal(value["value"])
+        return None
+    if action == "preference-disk":
+        directory = ROOT / "config/syncjetty"
+        # A real unwritable directory is an external disk fixture, never an
+        # injected renderer save result. Preserve the existing saved file.
+        directory.chmod(0o700 if value["writable"] else 0o500)
+        return None
     if action == "suspend":
         daemon.send_signal(signal.SIGSTOP if value["value"] else signal.SIGCONT)
+        return None
+    if action == "prepare-connection":
+        (ROOT / "next-identity").write_text(identity)
+        records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin")}
+        (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
+        return None
+    if action == "credential-hold":
+        marker = ROOT / "hold-credential-save"
+        if value["value"]:
+            (ROOT / "credential-save-entered").unlink(missing_ok=True)
+            marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "credential-entered":
+        return fixture.until("credential publication entered", lambda: (ROOT / "credential-save-entered").exists())
+    if action == "helper-response-hold":
+        marker = ROOT / "hold-connect-response"
+        if value["value"]:
+            (ROOT / "connect-response-held").unlink(missing_ok=True)
+            (ROOT / "drop-connect-response").unlink(missing_ok=True)
+            marker.touch()
+            (ROOT / "cancel-request-forwarded").unlink(missing_ok=True)
+            (ROOT / "cancel-response-observed").unlink(missing_ok=True)
+        else:
+            marker.unlink(missing_ok=True)
+        return None
+    if action == "helper-response-entered":
+        return fixture.until("accepted Connect response held outside helper", lambda: (ROOT / "connect-response-held").exists())
+    if action == "helper-drop":
+        assert (ROOT / "connect-response-held").exists(), "Connect was not accepted before helper loss"
+        (ROOT / "drop-connect-response").touch()
+        return None
+    if action == "cancel-request-entered":
+        fixture.until("exact setup cancellation forwarded to real engine", lambda: (ROOT / "cancel-request-forwarded").exists())
+        # Give an incorrectly immediate acknowledgement time to cross the real
+        # helper pipe while the controlled keyring remains deterministically held.
+        fixture.time.sleep(0.2)
+        assert not (ROOT / "cancel-response-observed").exists(), "Engine acknowledged setup cancellation before credential publication settled"
+        return None
+    if action == "native-connect":
+        process = fixture.launch(env, "window", log)
+        native = fixture.Window(process, ROOT / "captures")
+        windows.append(native)
+        native.click("Connect Google")
+        snapshot = fixture.request(ROOT)
+        assert snapshot["authorization_operation"], "Native Connect did not start sign-in"
+        return snapshot["authorization_operation"]
+    if action == "native-cancel":
+        native = windows.pop()
+        native.click("Cancel sign-in")
+        native.close()
+        return fixture.request(ROOT)
+    if action == "setup-paths":
+        populated = ROOT / "populated"
+        populated.mkdir(exist_ok=True)
+        (populated / "keep.txt").write_bytes(b"never adopt or delete")
+        (ROOT / "ordinary-file").write_bytes(b"not a directory")
+        (ROOT / "link-mount").symlink_to(populated, target_is_directory=True)
+        (ROOT / "alice-alias").symlink_to(ROOT / "alice-drive", target_is_directory=True)
+        return {"populated": str(populated), "symlink": str(ROOT / "link-mount"),
+                "traversal": str(ROOT / "child/../unsafe"), "file": str(ROOT / "ordinary-file"), "alias": str(ROOT / "alice-alias/nested"),
+                "overlap": str(ROOT / "alice-drive/nested"), "valid": str(ROOT / "bob 流-é-drive")}
+    if action == "setup-evidence":
+        assert (ROOT / "populated/keep.txt").read_bytes() == b"never adopt or delete"
+        assert (ROOT / "ordinary-file").read_bytes() == b"not a directory"
+        assert not (ROOT / "alice-drive/nested").exists(), "refused overlap created a directory in Alice's streamed drive"
+        return {"network": (ROOT / "network").read_text() if (ROOT / "network").exists() else "",
+                "authorizations": (ROOT / "authorizations").read_text().splitlines() if (ROOT / "authorizations").exists() else [],
+                "credentials": sorted(path.name for path in ROOT.glob("credential-*") if path.is_file())}
+    if action == "setup-mounted":
+        account = fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted" and not a["checking"] and a["last_successful_check"] is not None)
+        mount = pathlib.Path(account["mount_path"])
+        assert (mount / "file.bin").exists(), "discovered file not exposed through real FUSE"
+        return account
+    if action == "setup-read":
+        account = next(a for a in fixture.request(ROOT)["accounts"] if a["identity"]["id"] == identity)
+        assert (pathlib.Path(account["mount_path"]) / "file.bin").read_bytes() == b"baseline"
         return None
     if action == "connect":
         (ROOT / "next-identity").write_text(identity)
         (ROOT / f"display-name-{identity}").write_text("同じ名前 — Shared account name " + "long identity " * 8)
-        records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin")}
+        records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin"),
+                   "demand": remote_record("demand", "demand.bin", contents=b"paused on-demand bytes\x00\xff")}
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         fixture.request(ROOT, {"Connect": {"reconnect": None}})
         return fixture.until("connected " + identity, lambda: next((a for a in fixture.request(ROOT)["accounts"]
                              if a["identity"]["id"] == identity), None))
+    if action == "upload-attempts":
+        return upload_attempts(identity, value.get("entry", "file"))["attempted"]
+    if action == "wait-pending":
+        kind = value.get("kind")
+        if kind in ("failed-upload", "uploaded"):
+            before, entry = value["after_attempt"], value.get("entry", "file")
+            def settled_upload():
+                attempts = upload_attempts(identity, entry)
+                if attempts["attempted"] <= before or attempts["failed"] + attempts["completed"] != attempts["attempted"]:
+                    return None
+                if attempts["last"] != ("upload-failed" if kind == "failed-upload" else "upload-complete"):
+                    return None
+                account = next(account for account in fixture.request(ROOT)["accounts"] if account["identity"]["id"] == identity)
+                settled = not account["checking"] and any(upload["entry_id"] == entry and
+                    ((isinstance(upload["state"], dict) and "Failed" in upload["state"]) if kind == "failed-upload"
+                     else upload["state"] == "Uploaded") for upload in account["uploads"])
+                return account if settled else None
+            return fixture.until("new provider upload settles as " + kind, settled_upload)
+        return fixture.wait_account(ROOT, identity, lambda account: not account["checking"])
+    if action == "legacy-conflict":
+        root = fixture.until("targeted GTK conflict window", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0)) if n.get_name() == "Syncjetty Settings" and n.get_role() != fixture.Atspi.Role.APPLICATION), None))
+        review = fixture.until("functional targeted conflict review", lambda: next((n for n in fixture.walk(root) if n.get_name() == "Review versions — file" and n.get_action_iface()), None))
+        assert review.get_action_iface().do_action(0)
+        fixture.until("engine-reviewed local and Drive metadata", lambda: next((n for n in fixture.walk(root) if n.get_description() == "Reviewed versions — file" and "LOCAL" in fixture.text(n) and "DRIVE" in fixture.text(n)), None))
+        close = next(n for n in fixture.walk(root) if n.get_name() == "Close settings")
+        assert close.get_action_iface().do_action(0)
+        return None
+    if action == "pending-records":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        for key, name, contents, folder in [("bad", "invalid/name", b"inspection bytes\x00\xff", False),
+                ("archive", "Archive", b"", True), ("pin", "retained.bin", b"retained pin bytes", False),
+                ("delete", "delete.bin", b"protected namespace bytes", False)]:
+            records[key] = remote_record(key, name, contents, folder)
+            records[key]["file"]["entry"]["parents"] = ["root"]
+        for index in range(45):
+            key = f"bad-{index:02}"
+            records[key] = remote_record(key, "invalid/" + key)
+        path.write_text(json.dumps(records))
+        return None
+    if action == "remote":
+        return json.loads((ROOT / f"remote-{identity}.json").read_text())
+    if action == "owner-permission":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        records[value["entry"]]["can_rename"] = value["allowed"]
+        path.write_text(json.dumps(records))
+        return None
+    if action == "pending-paths":
+        return {"inspection": str(ROOT / "inspection.bin"), "existing": str(ROOT / "existing.bin"),
+                "uploaded_inspection": str(ROOT / "uploaded-inspection.bin")}
+    if action == "inspection-bytes":
+        assert (ROOT / "inspection.bin").read_bytes() == b"inspection bytes\x00\xff"
+        return None
+    if action == "uploaded-inspection-bytes":
+        assert (ROOT / "uploaded-inspection.bin").read_bytes() == b"durable workspace local save\x00\xff"
+        return None
+    if action == "remote-placement":
+        fixture.wait_account(ROOT, identity, lambda account: any(upload["entry_id"] == "file" and
+                             upload["state"] == "Uploaded" for upload in account["uploads"]))
+        # Discover the destination through the mounted filesystem before the remote move.
+        if value["parent"] == "archive":
+            with os.scandir(ROOT / f"{identity}-drive/Archive") as entries:
+                next(entries, None)
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        record = records["file"]
+        version = int(record["file"]["entry"]["version"]) + 1
+        record["file"]["entry"].update(name=value["name"], parents=[value["parent"]], version=str(version))
+        record["file"]["revision"] = f"etag-{version}"
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(records)); partial.replace(path)
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda account: not account["checking"] and any(
+            entry["id"] == "file" and entry["name"] == value["name"] and entry["parents"] == [value["parent"]]
+            for listing in account["listings"] for entry in listing["entries"]))
+    if action == "existing-copy":
+        (ROOT / "existing.bin").write_bytes(b"do not overwrite")
+        return None
+    if action == "existing-bytes":
+        assert (ROOT / "existing.bin").read_bytes() == b"do not overwrite"
+        return None
+    if action == "delete-local":
+        target = ROOT / f"{identity}-drive" / value["name"]
+        if target.is_dir(): target.rmdir()
+        else: target.unlink()
+        return fixture.wait_account(ROOT, identity, lambda a: any(c["entry_id"] == value["entry"] for c in a["namespace_changes"]))
+    if action == "pin-retain":
+        fixture.request(ROOT, {"PinFile": {"account_id": identity, "entry_id": "pin", "pinned": True}})
+        fixture.wait_account(ROOT, identity, lambda a: any(p["entry_id"] == "pin" and isinstance(p["state"], dict) and "Available" in p["state"] for p in a["pins"]))
+        assert (ROOT / f"{identity}-drive/retained.bin").read_bytes() == b"retained pin bytes"
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text()); records["pin"]["trashed"] = True
+        path.write_text(json.dumps(records))
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda a: not a["checking"] and any(p["entry_id"] == "pin" for p in a["pins"]) and not any(e["id"] == "pin" for l in a["listings"] for e in l["entries"]))
+    if action == "local-bytes":
+        assert (ROOT / f"{identity}-drive/file.bin").read_bytes() == b"durable workspace local save\x00\xff"
+        return None
+    if action == "activate-files":
+        fixture.request(ROOT, {"SetPaused": {"account_id": identity, "paused": True}})
+        fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
+                        "cache_bytes": 1024 ** 3, "accept_deletion": True}})
+        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted" and not a["checking"])
     if action == "activate":
         fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
                         "cache_bytes": 1024 ** 3, "accept_deletion": True}})
-        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted" and not a["checking"] and a["last_successful_check"] is not None)
+        def mounted():
+            account = fixture.account(ROOT, identity)
+            if isinstance(account["mount"], dict) and "Failed" in account["mount"]:
+                raise AssertionError("Required real FUSE mount failed; mounted acceptance is BLOCKED, not passed: " + account["mount"]["Failed"])
+            return account if account["mount"] == "Mounted" and not account["checking"] and account["last_successful_check"] is not None else None
+        return fixture.until("real mounted account " + identity, mounted)
     if action == "activate-refused":
         fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
                         "cache_bytes": 1024 ** 3, "accept_deletion": True}})
@@ -160,8 +557,9 @@ def command(value):
         records = json.loads(path.read_text())
         record = records["file"]
         record["bytes"] = list(b"concurrent cloud edit")
-        record["file"]["entry"].update(version="2", content_revision="content-2", size="21")
-        record["file"]["revision"] = "etag-2"
+        version = int(record["file"]["entry"]["version"]) + 1
+        record["file"]["entry"].update(version=str(version), content_revision=f"content-{version}", size=str(len(record["bytes"])))
+        record["file"]["revision"] = f"etag-{version}"
         partial = path.with_suffix(".partial")
         partial.write_text(json.dumps(records)); partial.replace(path)
         fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})
@@ -172,6 +570,8 @@ def command(value):
         review = next(r for r in snapshot["disconnect_reviews"] if r["identity"]["id"] == identity)
         return fixture.request(ROOT, {"Disconnect": {"account_id": identity, "review": review["revision"]}})
     if action == "snapshot":
+        # Snapshot is the public observer; all fixture changes below are external
+        # provider, filesystem, credential and opener inputs/observations only.
         return fixture.request(ROOT)
     if action == "stop":
         fixture.request(ROOT, "Quit")
@@ -179,8 +579,20 @@ def command(value):
         return None
     if action == "a11y":
         def selected_names():
-            names = [node.get_name() for node in fixture.walk(fixture.Atspi.get_desktop(0)) if node.get_name()]
-            return names if any(identity + "@example.test" in name for name in names) else None
+            names = []
+            nodes = [fixture.Atspi.get_desktop(0)]
+            while nodes:
+                node = nodes.pop()
+                if node is None:
+                    continue
+                node.clear_cache()
+                name = node.get_name()
+                if name:
+                    names.append(name)
+                nodes.extend(node.get_child_at_index(index) for index in range(node.get_child_count()))
+            (ROOT / "native-accessibility.json").write_text(json.dumps(names, indent=2))
+            return names if (any(identity + "@example.test" in name for name in names)
+                             and all(name in names for name in value.get("required", []))) else None
         return fixture.until("native selected account accessibility", selected_names)
     if action == "native-back":
         node = fixture.until("native All accounts action", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0))
@@ -199,11 +611,62 @@ def command(value):
         close = next(n for n in fixture.walk(root) if n.get_name() == "Close settings")
         assert close.get_action_iface().do_action(0)
         return None
+    if action == "authorization-input":
+        (ROOT / "next-identity").write_text(value["identity"])
+        return None
+    if action == "authorization-start":
+        (ROOT / "next-identity").write_text(value.get("identity", "cancel"))
+        return fixture.request(ROOT, {"Connect": {"reconnect": identity}})
+    if action == "authorization-replace":
+        operation = value["operation"]
+        fixture.request(ROOT, {"CancelAuthorization": {"operation_id": operation["id"], "reconnect": operation["reconnect"]}})
+        fixture.until("previous authorization settled", lambda: not fixture.request(ROOT)["authorizing"])
+        (ROOT / "next-identity").write_text("cancel")
+        return fixture.request(ROOT, {"Connect": {"reconnect": identity}})
+    if action == "activity-marker":
+        name = value["name"]
+        assert name in ("fail-opener", "hold-opener", "fail-unmount", "fail-list-alice")
+        marker = ROOT / name
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "mount-obstruction":
+        path = ROOT / f"{identity}-drive" / "unrelated-local-file"
+        assert fixture.account(ROOT, identity)["mount"] != "Mounted"
+        if value["value"]: path.write_bytes(b"never adopt this local file")
+        else:
+            assert path.read_bytes() == b"never adopt this local file"
+            path.unlink()
+        return None
+    if action == "busy-handle":
+        if not value["value"]:
+            os.close(handles.pop(identity))
+        else:
+            path = ROOT / f"{identity}-drive"
+            handles[identity] = os.open(path if value["directory"] else path / "file.bin", os.O_RDONLY | (os.O_DIRECTORY if value["directory"] else 0))
+        return None
+    if action == "read-mounted":
+        return list((ROOT / f"{identity}-drive" / "file.bin").read_bytes())
+    if action == "read-uncached":
+        try: return list((ROOT / f"{identity}-drive" / "demand.bin").read_bytes())
+        except OSError as error: return {"errno": error.errno}
+    if action == "activity-evidence":
+        def lines(name):
+            path = ROOT / name
+            return path.read_text().splitlines() if path.exists() else []
+        return {"network": lines("network"), "authorizations": lines("authorizations"),
+                "credential_saves": lines("credential-saves"), "opened_paths": lines("opened-paths"),
+                "unmount_arguments": lines("unmount-arguments"),
+                "remote": json.loads((ROOT / f"remote-{identity}.json").read_text())}
     raise AssertionError(f"Unknown fixture action: {action}")
 
 
 try:
     with fixture.PrivateBus(ROOT / "session") as bus, fixture.desktop_accessibility(ROOT / "accessibility") as accessibility:
+        session_bus = bus
+        portal = fixture.Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Settings"><method name="ReadAll"><arg type="as" direction="in"/><arg type="a{sa{sv}}" direction="out"/></method><signal name="SettingChanged"><arg type="s"/><arg type="s"/><arg type="v"/></signal></interface></node>')
+        bus.connection.register_object('/org/freedesktop/portal/desktop', portal.interfaces[0], desktop_read, None, None)
+        own_portal(True)
         info = fixture.Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.a11y.Bus"><method name="GetAddress"><arg type="s" direction="out"/></method></interface></node>')
         def address(connection, sender, path, interface, method, parameters, invocation):
             invocation.return_value(fixture.GLib.Variant('(s)', (accessibility.address,)))
@@ -231,7 +694,16 @@ try:
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
     if held_cache_file: held_cache_file.close()
-    for marker in ROOT.glob("hold-list-*"): marker.unlink()
+    preference_directory = ROOT / "config/syncjetty"
+    if preference_directory.is_dir(): preference_directory.chmod(0o700)
+    for handle in handles.values(): os.close(handle)
+    for pattern in ("hold-list-*", "hold-opener", "fail-unmount"):
+        for marker in ROOT.glob(pattern): marker.unlink()
+    (ROOT / "hold-credential-save").unlink(missing_ok=True)
+    (ROOT / "hold-connect-response").unlink(missing_ok=True)
+    for native in windows:
+        if native.process.poll() is None:
+            native.close()
     if daemon and daemon.poll() is None:
         daemon.send_signal(signal.SIGCONT)
         fixture.request(ROOT, "Quit")

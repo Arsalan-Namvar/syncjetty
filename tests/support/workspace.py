@@ -159,8 +159,18 @@ def command(value):
         return None
     if action == "a11y":
         def selected_names():
-            names = [node.get_name() for node in fixture.walk(fixture.Atspi.get_desktop(0)) if node.get_name()]
-            return names if any(identity + "@example.test" in name for name in names) else None
+            nodes = [fixture.Atspi.get_desktop(0)]
+            names = []
+            while nodes:
+                node = nodes.pop()
+                if node is None:
+                    continue
+                node.clear_cache()
+                name = node.get_name()
+                if name:
+                    names.append(name)
+                nodes.extend(node.get_child_at_index(index) for index in range(node.get_child_count()))
+            return names if any(identity + "@example.test" in name for name in names) and all(name in names for name in value.get("required", [])) else None
         return fixture.until("native selected account accessibility", selected_names)
     if action == "native-back":
         node = fixture.until("native All accounts action", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0))

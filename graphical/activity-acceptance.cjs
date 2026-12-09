@@ -90,7 +90,7 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
   const credentialsBefore = (await evidence()).credential_saves;
   await click('Reconnect');
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel review', exact: true }).click();
-  assert(await control('Reconnect').evaluate(node => document.activeElement === node), 'Review cancellation lost trigger focus');
+  await until('Review cancellation restores trigger focus', () => control('Reconnect').evaluate(node => document.activeElement === node));
   assert.deepEqual((await evidence()).credential_saves, credentialsBefore);
   await reconnect('cancel');
   await control('Cancel sign-in for alice@example.test').waitFor();
@@ -227,8 +227,9 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
   assert(lifecycleEvidence.unmount_arguments.length > 0);
   for (const args of lifecycleEvidence.unmount_arguments) assert.equal(args, "['-u', '--', '" + path.join(root, 'alice-drive') + "']", 'Unmount did not use only safe selected-account flags');
   await isolated();
-  const native = await external('a11y', { id: 'alice' });
-  for (const name of ['Resume', 'Work offline', 'Sync now', 'Reconnect', 'Safe unmount', 'Open streamed storage']) assert(native.includes(name), 'Native accessible action missing: ' + name);
+  const nativeActions = ['Resume', 'Work offline', 'Sync now', 'Reconnect', 'Safe unmount', 'Open streamed storage'];
+  const native = await external('a11y', { id: 'alice', required: nativeActions });
+  for (const name of nativeActions) assert(native.includes(name), 'Native accessible action missing: ' + name);
   fs.writeFileSync(path.join(root, backend + '-activity-state.json'), JSON.stringify(await snapshot(), null, 2));
   await page.screenshot({ path: path.join(root, backend + '-activity.png'), fullPage: true });
   console.log('PASS ' + backend + ': account activity controls, offline no-network/Resume, paused on-demand and metadata-only check, reconnect review/cancel/wrong identity/auth failure, mounted opener/unmounted refusal, busy file/directory/opener, provider/mount/unmount/opener failures, retained pending bytes and unrelated-account isolation.');

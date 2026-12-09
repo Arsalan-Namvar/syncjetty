@@ -99,8 +99,7 @@ fn account_snapshot() -> Snapshot {
                 desired: None, error: Some("Remote edit requires review".into()), attempted: false, observed: Some(remote),
             }],
         }],
-        authorizing: false, notice: None,
-        authorization_operation: None,
+        authorizing: false, authorization_operation: None, authorization_reservation: None, authorization_outcomes: vec![], notice: None,
         notifications: syncjetty::notifications::DeliveryState {
             status: "Desktop notifications available".into(),
             problems: vec![

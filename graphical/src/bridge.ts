@@ -35,10 +35,17 @@ export interface AuthorizationOperation {
   reconnect: string | null;
 }
 
+export interface AuthorizationOutcome {
+  operation_id: string;
+  account_id: string | null;
+  notice: string | null;
+}
+
 export interface Health {
   accounts: HealthAccount[];
   authorizing: boolean;
-  authorization_operation?: AuthorizationOperation;
+  authorization_operation: AuthorizationOperation | null;
+  authorization_outcomes: AuthorizationOutcome[];
   notice: string | null;
 }
 
@@ -60,6 +67,9 @@ export interface Preferences {
 
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  connect(): Promise<{ operation_id: string; health: Health }>;
+  cancelSetup(): Promise<Health>;
+  activate(accountId: string, mountPath: string, cacheValue: string, cacheUnit: string, acceptDeletion: boolean): Promise<Health>;
   preferences(): Promise<Preferences>;
   savePreferences(choices: PreferenceChoices): Promise<Preferences>;
   onPreferences(callback: (value: Preferences) => void): () => void;

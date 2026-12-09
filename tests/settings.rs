@@ -19,6 +19,10 @@ impl CredentialStore for Vault {
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })
     }
     fn save(&self, account: &str, _: &Credentials) -> anyhow::Result<()> {
+        if self.0.join("hold-credential-save").exists() {
+            std::fs::write(self.0.join("credential-save-entered"), account)?;
+            while self.0.join("hold-credential-save").exists() { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        }
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("credential-saves"))?;
         writeln!(log, "{account}")?;
         std::fs::write(self.0.join(format!("credential-{account}")), b"controlled credential")?;
@@ -135,6 +139,8 @@ impl Drive for DesktopDrive {
         drop(log);
         if identity == "cancel" { cancel.cancelled().await; return Err(ProviderError::Cancelled); }
         if identity == "unavailable" { return Err(ProviderError::Unavailable); }
+        if identity == "configuration" { return Err(ProviderError::Configuration("Google sign-in is unavailable in this build. Install a release with Google sign-in enabled, then retry. No account was activated.".into())); }
+        if identity == "invalid" { return Err(ProviderError::InvalidResponse); }
         let _ = std::fs::remove_file(self.0.join(format!("revoked-{identity}")));
         let name = std::fs::read_to_string(self.0.join(format!("display-name-{identity}")))
             .unwrap_or_else(|_| format!("名前-é-{identity}"));

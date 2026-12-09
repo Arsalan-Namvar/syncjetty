@@ -558,12 +558,26 @@ pub struct AuthorizationOperation {
     pub reconnect: Option<String>,
 }
 
+/// A settled attempt's own committed identity; absence means failure or cancellation.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct AuthorizationOutcome {
+    pub operation_id: String,
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub authorizing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_operation: Option<AuthorizationOperation>,
+    /// One-use receipt returned only by ReserveAuthorization; never starts consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_reservation: Option<AuthorizationOperation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_outcomes: Vec<AuthorizationOutcome>,
     pub notice: Option<String>,
     #[serde(default)]
     pub notifications: notifications::DeliveryState,
@@ -611,8 +625,11 @@ pub struct SearchResult {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum Command {
     Connect { reconnect: Option<String> },
-    Cancel,
+    ReserveAuthorization { reconnect: Option<String> },
+    ConnectAuthorization { operation_id: String, reconnect: Option<String> },
     CancelAuthorization { operation_id: String, reconnect: Option<String> },
+    CancelAuthorizationAttempt { operation_id: String, reconnect: Option<String> },
+    Cancel,
     Activate { account_id: String, mount_path: PathBuf, cache_bytes: u64, accept_deletion: bool },
     Browse { account_id: String, folder_id: String, more: bool },
     Mount { account_id: String },

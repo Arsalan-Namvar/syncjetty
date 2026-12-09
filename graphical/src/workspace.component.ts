@@ -4,6 +4,8 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatDividerModule } from '@angular/material/divider';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
+import { SetupComponent } from './setup.component';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
 import { AccountActivityComponent } from './account-activity.component';
@@ -15,13 +17,14 @@ type Route = 'accounts' | 'overview' | 'preferences';
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, AppearanceComponent, AccountActivityComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, AppearanceComponent, AccountActivityComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class WorkspaceComponent {
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
+  private readonly dialogs = inject(MatDialog);
   readonly heading = viewChild<ElementRef<HTMLHeadingElement>>('workspaceHeading');
   readonly health = signal<Health | null>(null);
   readonly refreshing = signal(false);
@@ -114,6 +117,13 @@ export class WorkspaceComponent {
   changePage(delta: number): void {
     this.page.update(page => Math.max(0, Math.min(this.pageCount() - 1, page + delta)));
     this.focusWorkspace();
+  }
+
+  setup(account: HealthAccount | null = null): void {
+    const dialog = this.dialogs.open(SetupComponent, { data: account, disableClose: true, width: '680px', maxWidth: 'calc(100vw - 24px)', autoFocus: 'first-heading', restoreFocus: true });
+    dialog.afterClosed().subscribe(() => {
+      void this.refresh().then(() => { if (document.activeElement === document.body) this.focusWorkspace(); });
+    });
   }
 
   async legacy(accountId: string | null, problem: LegacyProblem): Promise<void> {

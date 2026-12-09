@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -20,6 +20,26 @@ let pending;
 let window;
 let stopped = false;
 let queue = Promise.resolve();
+let setupAttempt;
+let closing = false;
+let connectionPending;
+let cancellationPending;
+
+async function cancelSetup() {
+  if (cancellationPending) return cancellationPending;
+  cancellationPending = (async () => {
+    if (connectionPending) await connectionPending.catch(() => {});
+    const operation_id = setupAttempt;
+    if (!operation_id) return request({ action: 'status' });
+    // Keep the receipt on transport loss: only the engine can settle an attempt
+    // whose Connect response was lost, including credential publication.
+    const health = await request({ action: 'cancel_setup', operation_id });
+    if (setupAttempt === operation_id) setupAttempt = undefined;
+    return health;
+  })();
+  try { return await cancellationPending; }
+  finally { cancellationPending = undefined; }
+}
 let preferenceTimer;
 let preferenceSnapshot;
 let preferencePolling = false;
@@ -92,6 +112,35 @@ function trusted(event) {
 app.whenReady().then(async () => {
   if (!ownsPreferences) return;
   ipcMain.handle('workspace:status', event => { trusted(event); return request({ action: 'status' }); });
+  ipcMain.handle('workspace:connect', async event => {
+    trusted(event);
+    if (connectionPending) throw new Error('Google connection is already starting');
+    if (cancellationPending || closing) throw new Error('Setup cancellation is still being acknowledged');
+    connectionPending = (async () => {
+      if (setupAttempt) {
+        const health = await request({ action: 'status' });
+        if (health.authorization_operation?.id === setupAttempt) throw new Error('This Google sign-in is already pending. Complete it or cancel setup before starting another connection');
+        // Retire a settled or unknown prior receipt before another reservation.
+        // This also fences a delayed Connect after a lost helper response.
+        await request({ action: 'cancel_setup', operation_id: setupAttempt });
+        setupAttempt = undefined;
+      }
+      const reservation = await request({ action: 'reserve_setup' });
+      setupAttempt = reservation.operation_id;
+      if (cancellationPending || closing) throw new Error('Setup closed before Google sign-in started; cancellation will retire its reservation');
+      const health = await request({ action: 'connect', operation_id: setupAttempt });
+      return { operation_id: setupAttempt, health };
+    })();
+    try { return await connectionPending; }
+    finally { connectionPending = undefined; }
+  });
+  ipcMain.handle('workspace:cancel-setup', event => { trusted(event); return cancelSetup(); });
+  ipcMain.handle('workspace:activate', async (event, account_id, mount_path, cache_value, cache_unit, accept_deletion) => {
+    trusted(event);
+    if ([account_id, mount_path, cache_value].some(value => typeof value !== 'string' || value.length > 4096)
+      || !['B', 'KiB', 'MiB', 'GiB', 'TiB'].includes(cache_unit) || typeof accept_deletion !== 'boolean') throw new Error('Invalid activation fields');
+    return request({ action: 'activate', account_id, mount_path, cache_value, cache_unit, accept_deletion });
+  });
   ipcMain.handle('workspace:preferences', event => {
     trusted(event);
     return request({ action: 'preferences' }).then(publishPreferences).catch(error => {
@@ -142,6 +191,16 @@ app.whenReady().then(async () => {
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false,
       contextIsolation: true, sandbox: true, webSecurity: true, spellcheck: false },
   });
+  window.on('close', event => {
+    if (closing || (!setupAttempt && !connectionPending && !cancellationPending)) return;
+    event.preventDefault();
+    if (window.webContents.isDestroyed()) return;
+    cancelSetup().then(() => { closing = true; window.close(); }).catch(error => {
+      // Do not close while publication settlement is unknown. A retry of the
+      // window close retries cancellation; no disconnect is ever synthesized.
+      void dialog.showMessageBox(window, { type: 'error', title: 'Setup cancellation not acknowledged', message: 'Keep this window open and retry closing. No disconnect was requested.', detail: error.message, buttons: ['Keep window open'] });
+    });
+  });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event, url) => { if (!localWorkspace(url)) event.preventDefault(); });
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -153,7 +212,14 @@ app.whenReady().then(async () => {
   preferenceTimer = setInterval(pollPreferences, 1000);
 });
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', () => {
+app.on('before-quit', event => {
+  if (!closing && (setupAttempt || connectionPending || cancellationPending)) {
+    event.preventDefault();
+    cancelSetup().then(() => { closing = true; app.quit(); }).catch(error => {
+      if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { type: 'error', title: 'Setup cancellation not acknowledged', message: 'Keep this window open and retry closing. No disconnect was requested.', detail: error.message, buttons: ['Keep window open'] });
+    });
+    return;
+  }
   stopped = true;
   clearInterval(preferenceTimer);
   // Closing controls ends only the helper. The daemon owns its own lifetime.

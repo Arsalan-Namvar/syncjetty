@@ -11,14 +11,15 @@ import { AccountHealthComponent } from './account-health.component';
 import { FilesComponent } from './files.component';
 import { AccountActivityComponent } from './account-activity.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
+import { PendingWorkComponent } from './pending-work.component';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
-type Route = 'accounts' | 'overview' | 'files' | 'preferences';
+type Route = 'accounts' | 'overview' | 'files' | 'pending' | 'preferences';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, FilesComponent, AppearanceComponent, AccountActivityComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, FilesComponent, PendingWorkComponent, AppearanceComponent, AccountActivityComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })

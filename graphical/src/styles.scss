@@ -289,3 +289,23 @@ dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+.pending-work, .pending-layout, .pending-list, .pending-detail { min-width: 0; }
+.pending-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-block: 12px; }
+.pending-layout { display: grid; grid-template-columns: minmax(200px, 0.8fr) minmax(0, 1.4fr); gap: 16px; align-items: start; }
+.pending-rows { display: grid; gap: 6px; max-height: 65vh; overflow-y: auto; }
+.pending-rows button { width: 100%; height: auto; min-height: 64px; text-align: start; justify-content: start; padding: 10px 12px; white-space: normal; }
+.pending-rows button[aria-pressed='true'] { background: var(--mat-sys-primary-container); color: var(--mat-sys-on-primary-container); }
+.pending-row-content { display: grid; overflow-wrap: anywhere; gap: 2px; }
+.pending-detail { position: sticky; top: 12px; overflow-wrap: anywhere; }
+#pending-detail-heading { scroll-margin-top: 16px; }
+.pending-detail dl { margin: 0; }
+.pending-detail dt { font-weight: 650; margin-top: 12px; }
+.pending-detail dd { margin: 4px 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.pending-actions { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
+.pending-actions button, .pending-detail .state-note button { height: auto; min-height: 44px; white-space: normal; }
+@media (max-width: 850px) {
+  .pending-layout { grid-template-columns: minmax(0, 1fr); }
+  .pending-detail { position: static; }
+  .pending-rows { max-height: 32vh; }
+}

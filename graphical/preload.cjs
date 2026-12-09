@@ -2,6 +2,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   status: () => ipcRenderer.invoke('workspace:status'),
+  pending: (accountId, offset, selected, exceptionOffset) => ipcRenderer.invoke('workspace:pending', accountId, offset, selected, exceptionOffset),
+  recover: (accountId, target, operation, reviewed, value) => ipcRenderer.invoke('workspace:recover', accountId, target, operation, reviewed, value),
   files: (accountId, folderId, offset, browse, more) => ipcRenderer.invoke('workspace:files', accountId, folderId, offset, browse, more),
   fileAction: (accountId, entryId, operation) => ipcRenderer.invoke('workspace:file-action', accountId, entryId, operation),
   connect: () => ipcRenderer.invoke('workspace:connect'),

@@ -116,7 +116,7 @@ let app;
     await visible(page, 'Last successful');
     await external('offline', { id: 'alice', value: true });
     const before = await external('snapshot');
-    await page.getByRole('button', { name: 'Files — open legacy account controls', exact: true }).click();
+    await page.getByRole('button', { name: 'Account settings — open legacy controls', exact: true }).click();
     await external('legacy', { id: 'bob' });
     const after = await external('snapshot');
     assert.deepEqual(after.accounts, before.accounts, 'Opening targeted controls changed engine state');

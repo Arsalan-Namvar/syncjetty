@@ -255,6 +255,48 @@ async fn activation_rejects_approved_overlap_before_traversing_its_filesystem() 
     drop(engine);
 }
 
+#[tokio::test]
+async fn scoped_cancellation_rejects_a_settled_operation_without_cancelling_a_later_reconnect() {
+    let temp = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Google { identity: Mutex::new("alice".into()), wait_for_cancel: AtomicBool::new(false), revoked: AtomicBool::new(false) });
+    let vault = Arc::new(Secrets::default());
+    let engine = Engine::open(&temp.path().join("state"), Dependencies { drive: provider.clone(), credentials: vault.clone() }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap();
+    settled(&engine).await;
+    *provider.identity.lock().unwrap() = "bob".into();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap();
+    settled(&engine).await;
+
+    *provider.identity.lock().unwrap() = "alice".into();
+    let alice = engine.command(Command::Connect { reconnect: Some("alice".into()) }).await.unwrap().authorization_operation.unwrap();
+    assert_eq!(alice.reconnect.as_deref(), Some("alice"));
+    let completed = settled(&engine).await;
+    assert!(completed.authorization_operation.is_none());
+    let alice_account = serde_json::to_value(&completed.accounts[0]).unwrap();
+    let alice_credentials = vault.load("alice").unwrap();
+
+    provider.wait_for_cancel.store(true, Ordering::SeqCst);
+    let bob = engine.command(Command::Connect { reconnect: Some("bob".into()) }).await.unwrap().authorization_operation.unwrap();
+    assert_ne!(alice.id, bob.id);
+    assert_eq!(bob.reconnect.as_deref(), Some("bob"));
+    let stale = engine.command(Command::CancelAuthorization { operation_id: alice.id, reconnect: alice.reconnect }).await;
+    assert!(stale.is_err(), "A stale Alice operation must not cancel Bob's later reconnect");
+    let wrong_target = engine.command(Command::CancelAuthorization { operation_id: bob.id.clone(), reconnect: Some("alice".into()) }).await;
+    assert!(wrong_target.is_err(), "An operation id alone must not authorize cancellation for another target");
+    let active = engine.command(Command::Snapshot).await.unwrap();
+    assert!(active.authorizing);
+    assert_eq!(active.authorization_operation.as_ref(), Some(&bob));
+
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(3), engine.command(Command::CancelAuthorization { operation_id: bob.id, reconnect: bob.reconnect })).await.unwrap().unwrap();
+    assert!(!cancelled.authorizing);
+    assert!(cancelled.authorization_operation.is_none());
+    assert_eq!(serde_json::to_value(&cancelled.accounts[0]).unwrap(), alice_account);
+    let retained = vault.load("alice").unwrap();
+    assert_eq!(retained.access_token, alice_credentials.access_token);
+    assert_eq!(retained.refresh_token, alice_credentials.refresh_token);
+    assert!(engine.shutdown().await);
+}
+
 struct DelayedSecrets {
     values: Mutex<HashMap<String, Credentials>>,
     entered: tokio::sync::Notify,
@@ -275,6 +317,55 @@ impl CredentialStore for DelayedSecrets {
         self.values.lock().unwrap().insert(id.into(), value.clone());
         Ok(())
     }
+}
+
+struct ReleasePublication(Arc<DelayedSecrets>);
+impl Drop for ReleasePublication {
+    fn drop(&mut self) {
+        *self.0.release.0.lock().unwrap() = true;
+        self.0.release.1.notify_all();
+    }
+}
+
+#[tokio::test]
+async fn scoped_cancellation_waits_for_credential_publication_without_mutating_another_account() {
+    let temp = tempfile::tempdir().unwrap();
+    let provider = Arc::new(Google { identity: Mutex::new("alice".into()), wait_for_cancel: AtomicBool::new(false), revoked: AtomicBool::new(false) });
+    let vault = Arc::new(DelayedSecrets { values: Mutex::new(HashMap::new()), entered: tokio::sync::Notify::new(), release: (Mutex::new(false), std::sync::Condvar::new()), delay: AtomicBool::new(false) });
+    let engine = Engine::open(&temp.path().join("state"), Dependencies { drive: provider.clone(), credentials: vault.clone() }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap();
+    settled(&engine).await;
+    *provider.identity.lock().unwrap() = "bob".into();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap();
+    settled(&engine).await;
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    let before = engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    let alice_account = serde_json::to_value(&before.accounts[0]).unwrap();
+    let alice_credentials = vault.load("alice").unwrap();
+
+    let release = ReleasePublication(vault.clone());
+    vault.delay.store(true, Ordering::SeqCst);
+    let connecting = engine.command(Command::Connect { reconnect: Some("bob".into()) }).await.unwrap();
+    let operation = connecting.authorization_operation.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), vault.entered.notified()).await.unwrap();
+    let mut cancel = Box::pin(engine.command(Command::CancelAuthorization { operation_id: operation.id.clone(), reconnect: operation.reconnect.clone() }));
+    let premature_ack = tokio::time::timeout(std::time::Duration::from_millis(50), &mut cancel).await;
+    let publishing = engine.command(Command::Snapshot).await.unwrap();
+    drop(release);
+    assert!(premature_ack.is_err(), "Scoped cancellation acknowledged before the credential publication settled");
+    assert!(publishing.authorizing);
+    assert_eq!(publishing.authorization_operation.as_ref(), Some(&operation));
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(3), cancel).await.unwrap().unwrap();
+    assert!(!finished.authorizing);
+    assert!(finished.authorization_operation.is_none());
+    assert_eq!(finished.accounts[1].identity.id, "bob");
+    assert!(!finished.accounts[1].needs_reconnect);
+    assert_eq!(serde_json::to_value(&finished.accounts[0]).unwrap(), alice_account);
+    let retained = vault.load("alice").unwrap();
+    assert_eq!(retained.access_token, alice_credentials.access_token);
+    assert_eq!(retained.refresh_token, alice_credentials.refresh_token);
+    assert_eq!(vault.load("bob").unwrap().access_token, "bob");
+    assert!(engine.shutdown().await);
 }
 
 #[tokio::test]

@@ -49,11 +49,39 @@ export interface Health {
   notice: string | null;
 }
 
+export type Appearance = 'system' | 'light' | 'dark';
+export type Accent = 'indigo' | 'blue' | 'teal' | 'green' | 'rose' | 'amber';
+export interface PreferenceChoices {
+  appearance: Appearance;
+  accent: 'system' | 'manual';
+  last_manual_accent: Accent;
+}
+export interface Preferences {
+  choices: PreferenceChoices;
+  dark: boolean;
+  effective_accent: Accent;
+  appearance_label: string;
+  accent_label: string;
+  load_error: string | null;
+}
+
 export interface WorkspaceBridge {
   status(): Promise<Health>;
   connect(): Promise<{ operation_id: string; health: Health }>;
   cancelSetup(): Promise<Health>;
   activate(accountId: string, mountPath: string, cacheValue: string, cacheUnit: string, acceptDeletion: boolean): Promise<Health>;
+  preferences(): Promise<Preferences>;
+  savePreferences(choices: PreferenceChoices): Promise<Preferences>;
+  onPreferences(callback: (value: Preferences) => void): () => void;
+  onPreferenceError(callback: (message: string) => void): () => void;
+  setPaused(accountId: string, paused: boolean): Promise<Health>;
+  setOffline(accountId: string, offline: boolean): Promise<Health>;
+  syncNow(accountId: string): Promise<Health>;
+  reconnect(accountId: string): Promise<Health>;
+  cancelReconnect(accountId: string, operationId: string): Promise<Health>;
+  mount(accountId: string): Promise<Health>;
+  unmount(accountId: string): Promise<Health>;
+  openStorage(accountId: string): Promise<Health>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
 }

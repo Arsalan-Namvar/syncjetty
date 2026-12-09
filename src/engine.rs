@@ -914,7 +914,8 @@ impl Engine {
         let authorization = self.0.dependencies.drive.authorize(cancel.clone());
         let authorization = async {
             match &reconnect {
-                // Reconnect bypasses the authorization pause it is repairing.
+                // Authorization bypasses the auth pause it is repairing, but
+                // switching offline during consent blocks the next HTTP call.
                 Some(account_id) => PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id.as_str()), true), authorization).await,
                 None => authorization.await,
             }

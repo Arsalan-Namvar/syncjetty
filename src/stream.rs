@@ -312,8 +312,10 @@ impl Engine {
                         account.check_error = Some("Check interrupted by Quit; use Sync now to retry. Pending work retained.".into());
                     }
                 }
+                // Commit these transient fields with the final success/refusal
+                // below; serializing a large inventory here delays admitted
+                // owners and consumes their drain deadline without new durability.
                 state.snapshot.notice = Some("Stopping: waiting for admitted operations; pending contents and conflicts are retained.".into());
-                state.persist()?;
             }
             let opening = self.0.mounts.lock().unwrap().iter().filter(|(_, mount)| mount.storage_opens.load(std::sync::atomic::Ordering::SeqCst) != 0).map(|(id, _)| id.clone()).collect::<Vec<_>>();
             anyhow::ensure!(opening.is_empty(), "Cannot quit: account(s) {} have a running storage/file opener. Close it and retry; the engine remains running.", opening.join(", "));

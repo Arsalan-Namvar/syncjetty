@@ -192,7 +192,7 @@ impl Listing {
 
     fn name_problem_reason(&self, entry: &Entry) -> Option<&'static str> {
         let represented = entry.mount_name();
-        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.contains(['/', '\0']) {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.len() > 255 || entry.name.as_bytes().contains(&b'/') || entry.name.as_bytes().contains(&0) {
             Some("Name held: Linux-incompatible name; explicit remote rename required")
         } else if self.duplicate_names.contains(&entry.name) {
             Some("Name held: duplicate sibling name; explicit remote rename required")

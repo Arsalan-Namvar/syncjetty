@@ -11,6 +11,10 @@ const engine = index < 0 ? path.join(process.resourcesPath, 'syncjetty') : proce
 if (!engine || !path.isAbsolute(engine)) throw new Error('An absolute engine path is required');
 const entry = path.join(__dirname, 'dist', 'browser', 'index.html');
 const entryURL = pathToFileURL(entry).href;
+// One host/bridge owns application preferences, including subsequent launches.
+const ownsPreferences = app.requestSingleInstanceLock();
+if (!ownsPreferences) app.quit();
+app.on('second-instance', () => { if (window) { window.show(); window.focus(); } });
 let helper;
 let pending;
 let window;
@@ -35,6 +39,28 @@ async function cancelSetup() {
   })();
   try { return await cancellationPending; }
   finally { cancellationPending = undefined; }
+}
+let preferenceTimer;
+let preferenceSnapshot;
+let preferencePolling = false;
+let preferenceReadFailed = false;
+function publishPreferences(value) {
+  const serialized = JSON.stringify(value);
+  if (serialized !== preferenceSnapshot || preferenceReadFailed) {
+    preferenceSnapshot = serialized;
+    preferenceReadFailed = false;
+    for (const target of BrowserWindow.getAllWindows()) target.webContents.send('workspace:preferences-changed', value);
+  }
+  return value;
+}
+async function pollPreferences() {
+  if (stopped || preferencePolling) return;
+  preferencePolling = true;
+  try { publishPreferences(await request({ action: 'preferences' })); }
+  catch (error) {
+    preferenceReadFailed = true;
+    for (const target of BrowserWindow.getAllWindows()) target.webContents.send('workspace:preferences-error', error.message);
+  } finally { preferencePolling = false; }
 }
 function bridgeFailure(child, error) {
   if (helper !== child) return;
@@ -84,6 +110,7 @@ function trusted(event) {
       || !localWorkspace(event.senderFrame.url)) throw new Error('Untrusted workspace request');
 }
 app.whenReady().then(async () => {
+  if (!ownsPreferences) return;
   ipcMain.handle('workspace:status', event => { trusted(event); return request({ action: 'status' }); });
   ipcMain.handle('workspace:connect', async event => {
     trusted(event);
@@ -113,6 +140,39 @@ app.whenReady().then(async () => {
     if ([account_id, mount_path, cache_value].some(value => typeof value !== 'string' || value.length > 4096)
       || !['B', 'KiB', 'MiB', 'GiB', 'TiB'].includes(cache_unit) || typeof accept_deletion !== 'boolean') throw new Error('Invalid activation fields');
     return request({ action: 'activate', account_id, mount_path, cache_value, cache_unit, accept_deletion });
+  });
+  ipcMain.handle('workspace:preferences', event => {
+    trusted(event);
+    return request({ action: 'preferences' }).then(publishPreferences).catch(error => {
+      preferenceReadFailed = true;
+      throw error;
+    });
+  });
+  ipcMain.handle('workspace:save-preferences', (event, choices) => {
+    trusted(event);
+    if (!choices || Object.keys(choices).sort().join(',') !== 'accent,appearance,last_manual_accent' ||
+      !['system', 'light', 'dark'].includes(choices.appearance) || !['system', 'manual'].includes(choices.accent) ||
+      !['indigo', 'blue', 'teal', 'green', 'rose', 'amber'].includes(choices.last_manual_accent)) throw new Error('Invalid appearance preferences');
+    return request({ action: 'save_preferences', choices }).then(publishPreferences);
+  });
+  const accountActions = {
+    'set-paused': ['set_paused', 'paused'], 'set-offline': ['set_offline', 'offline'],
+    'sync-now': ['sync_now'], reconnect: ['reconnect'],
+    mount: ['mount'], unmount: ['unmount'], 'open-storage': ['open_storage'],
+  };
+  for (const [channel, [action, flag]] of Object.entries(accountActions)) {
+    ipcMain.handle('workspace:' + channel, (event, account_id, value) => {
+      trusted(event);
+      if (typeof account_id !== 'string' || !account_id || account_id.length > 4096) throw new Error('Invalid account identity');
+      if (flag && typeof value !== 'boolean') throw new Error('Invalid account policy');
+      return request(flag ? { action, account_id, [flag]: value } : { action, account_id });
+    });
+  }
+  ipcMain.handle('workspace:cancel-reconnect', (event, account_id, operation_id) => {
+    trusted(event);
+    if (typeof account_id !== 'string' || !account_id || account_id.length > 4096) throw new Error('Invalid account identity');
+    if (typeof operation_id !== 'string' || !operation_id || operation_id.length > 4096) throw new Error('Invalid authorization operation');
+    return request({ action: 'cancel_reconnect', account_id, operation_id });
   });
   ipcMain.handle('workspace:legacy', (event, account_id, problem) => {
     trusted(event);
@@ -145,6 +205,11 @@ app.whenReady().then(async () => {
   window.webContents.on('will-navigate', (event, url) => { if (!localWorkspace(url)) event.preventDefault(); });
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   await window.loadFile(entry);
+  // ReadAll samples the external portal, never Chromium's inferred theme. A
+  // bounded poll also handles missing/invalid data and owner disappearance or
+  // replacement without relying on a particular backend's signal behavior.
+  void pollPreferences();
+  preferenceTimer = setInterval(pollPreferences, 1000);
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
@@ -156,6 +221,7 @@ app.on('before-quit', event => {
     return;
   }
   stopped = true;
+  clearInterval(preferenceTimer);
   // Closing controls ends only the helper. The daemon owns its own lifetime.
   if (helper) helper.stdin.end();
 });

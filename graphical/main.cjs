@@ -65,6 +65,20 @@ function trusted(event) {
 }
 app.whenReady().then(async () => {
   ipcMain.handle('workspace:status', event => { trusted(event); return request({ action: 'status' }); });
+  const identity = value => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 4096) throw new Error('Invalid item/account identity');
+    return value;
+  };
+  ipcMain.handle('workspace:files', (event, account_id, folder_id, offset, browse, more) => {
+    trusted(event); identity(account_id); identity(folder_id);
+    if (!Number.isSafeInteger(offset) || offset < 0 || typeof browse !== 'boolean' || typeof more !== 'boolean') throw new Error('Invalid inventory request');
+    return request({ action: 'files', account_id, folder_id, offset, browse, more });
+  });
+  ipcMain.handle('workspace:file-action', (event, account_id, entry_id, operation) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    if (!['open', 'reveal', 'resolve_shortcut', 'pin', 'unpin'].includes(operation)) throw new Error('Unsupported file action');
+    return request({ action: 'file_action', account_id, entry_id, operation });
+  });
   ipcMain.handle('workspace:legacy', (event, account_id, problem) => {
     trusted(event);
     if (account_id !== null && (typeof account_id !== 'string' || account_id.length > 4096)) throw new Error('Invalid account identity');

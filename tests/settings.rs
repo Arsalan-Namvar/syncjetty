@@ -146,9 +146,10 @@ impl Drive for DesktopDrive {
     }
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
         self.record(credentials, "verify", folder)?;
+        if self.0.join(format!("denied-scope-{folder}")).exists() { return Err(ProviderError::PermissionDenied("Scope permission lost; last-known data retained".into())); }
         self.file(credentials, folder).map(|_| ())
     }
-    async fn list(&self, credentials: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+    async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         self.available(credentials)?;
         self.record(credentials, "list", folder)?;
         while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
@@ -156,6 +157,13 @@ impl Drive for DesktopDrive {
         }
         if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
             return Err(ProviderError::Unavailable);
+        }
+        if self.0.join("files-fixture").exists() {
+            if self.0.join(format!("denied-scope-{folder}")).exists() { return Err(ProviderError::PermissionDenied("Scope permission lost; last-known data retained".into())); }
+            let entries: Vec<_> = self.records(credentials)?.into_values().filter(|record| !record.trashed && record.file.entry.parents.iter().any(|parent| parent == folder)).map(|record| record.file.entry).collect();
+            let offset = page.unwrap_or("0").parse::<usize>().map_err(|_| ProviderError::InvalidResponse)?;
+            return Ok(Page { next_page: (offset + 55 < entries.len()).then(|| (offset + 55).to_string()),
+                entries: entries.into_iter().skip(offset).take(55).collect(), incomplete: self.0.join(format!("partial-scope-{folder}")).exists() });
         }
         if self.0.join("conflict-fixture").exists() {
             return Ok(Page { entries: self.records(credentials)?.into_values().filter(|record| !record.trashed && record.file.entry.parents.iter().any(|parent| parent == folder)).map(|record| record.file.entry).collect(), next_page: None, incomplete: false });
@@ -181,6 +189,11 @@ impl Drive for DesktopDrive {
     async fn list_shared(&self, credentials: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
         self.record(credentials, "shared", "")?;
         self.available(credentials)?;
+        if self.0.join("files-fixture").exists() {
+            while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            if self.0.join("fail-shared").exists() { return Err(ProviderError::Unavailable); }
+            return Ok(Page { entries: self.records(credentials)?.into_values().filter(|record| record.file.entry.access.as_ref().is_some_and(|access| access.shared_with_me)).map(|record| record.file.entry).collect(), next_page: None, incomplete: self.0.join("partial-shared").exists() });
+        }
         Ok(Page { entries: vec![], next_page: None, incomplete: false })
     }
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> {
@@ -188,9 +201,26 @@ impl Drive for DesktopDrive {
         self.available(credentials)?;
         Ok("cursor".into())
     }
-    async fn shared_drives(&self, credentials: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
+    async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, _: Option<&str>) -> Result<Page, ProviderError> {
+        self.list(credentials, folder, page).await
+    }
+    async fn start_drive_changes(&self, credentials: &Credentials, _: Option<&str>) -> Result<String, ProviderError> {
+        self.start_changes(credentials).await
+    }
+    async fn drive_changes(&self, credentials: &Credentials, cursor: &str, _: Option<&str>) -> Result<ChangesPage, ProviderError> {
+        self.changes(credentials, cursor).await
+    }
+    async fn shared_drives(&self, credentials: &Credentials, page: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
         self.record(credentials, "shared-drives", "")?;
         self.available(credentials)?;
+        if self.0.join("files-fixture").exists() {
+            if self.0.join("fail-drives").exists() { return Err(ProviderError::Unavailable); }
+            let id = if page.is_some() { "team-two" } else { "team" };
+            let drives = if self.0.join("lost-membership").exists() && id == "team" { vec![] } else {
+                vec![SharedDrive { id: id.into(), name: format!("Workspace {id}"), available: true, last_success: None, error: None }]
+            };
+            return Ok(SharedDrivesPage { drives, next_page: page.is_none().then(|| "second".into()) });
+        }
         Ok(SharedDrivesPage { drives: vec![], next_page: None })
     }
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
@@ -198,6 +228,12 @@ impl Drive for DesktopDrive {
         self.record(credentials, "changes", cursor)?;
         while self.0.join(format!("hold-list-{}", credentials.access_token)).exists() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.0.join("files-fixture").exists() {
+            if self.0.join("fail-shared").exists() || self.0.join(format!("fail-list-{}", credentials.access_token)).exists() { return Err(ProviderError::Unavailable); }
+            let changes = self.records(credentials)?.into_values().filter(|record| record.trashed)
+                .map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: true, entry: Some(record.file.entry) }).collect();
+            return Ok(ChangesPage { changes, next_page: None, new_start: Some("cursor".into()) });
         }
         if self.0.join("conflict-fixture").exists() {
             return Ok(ChangesPage { changes: self.records(credentials)?.into_values().filter(|record| record.file.entry.id != "root").map(|record| MetadataChange { id: record.file.entry.id.clone(), removed: record.trashed, entry: Some(record.file.entry) }).collect(), next_page: None, new_start: Some("cursor".into()) });
@@ -229,6 +265,12 @@ impl Drive for DesktopDrive {
             return Err(ProviderError::NotFound);
         }
         self.file(credentials, id)
+    }
+    async fn native_document(&self, credentials: &Credentials, id: &str) -> Result<Entry, ProviderError> {
+        self.record(credentials, "native", id)?;
+        let entry = self.file(credentials, id)?.entry;
+        if self.0.join("native-mismatch").exists() { let mut changed = entry; changed.name.push_str(" changed"); return Ok(changed); }
+        Ok(entry)
     }
     async fn shortcut_target(&self, credentials: &Credentials, shortcut: &Entry) -> Result<Entry, ProviderError> {
         self.record(credentials, "shortcut", &shortcut.id)?;

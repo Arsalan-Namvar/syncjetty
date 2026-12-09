@@ -15,6 +15,7 @@
           <span>{{ identity.email }}</span>
           <span class="account-id">ID: {{ identity.id }}</span>
           <button mat-button class="nav-button" (click)="navigate('overview')" [attr.aria-current]="route() === 'overview' ? 'page' : null">Overview</button>
+          <button mat-button class="nav-button" (click)="navigate('files')" [attr.aria-current]="route() === 'files' ? 'page' : null">Files</button>
         </section>
       }
       <mat-divider />
@@ -26,7 +27,7 @@
     <div class="workspace-topline">
       <div>
         <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : 'App preferences' }}</h1>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'files' ? 'Files' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
@@ -99,6 +100,12 @@ systemctl --user disable syncjetty.service</pre>
             </nav>
           }
         }
+      } @else if (route() === 'files') {
+        @if (selected(); as account) {
+          <sj-files [account]="account" (openLegacy)="legacy(account.identity.id, $event)" />
+        } @else {
+          <p role="alert">Selected account is no longer connected. No other account was selected in its place.</p>
+        }
       } @else {
         @if (selected(); as account) {
           <div class="overview-identity" [attr.data-account-id]="account.identity.id">
@@ -111,11 +118,11 @@ systemctl --user disable syncjetty.service</pre>
           </mat-card-content></mat-card>
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
-            <p>Files, recovery, and account changes remain in the existing settings during this staged migration. Each action below opens controls for this account, without changing its state.</p>
+            <p>Browse Files here. Recovery and account changes remain in the existing settings during this staged migration.</p>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Files</h3><p>Review mount and account controls in legacy settings. It does not open a file browser or a Files view.</p>
-                <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Files — open legacy account controls</button>
+                <h3>Files</h3><p>Browse supported storage and open items through your system applications.</p>
+                <button mat-stroked-button (click)="navigate('files')">Browse files</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Pending work</h3><p>Review uploads, conflicts, and held operations in legacy recovery controls.</p>

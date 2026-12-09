@@ -36,8 +36,40 @@ export interface Health {
   notice: string | null;
 }
 
+export type FileOperation = 'open' | 'reveal' | 'resolve_shortcut' | 'pin' | 'unpin';
+export interface FileItem {
+  entry: { id: string; name: string; mime_type: string; parents: string[]; size: string | null;
+    shortcut: { targetId: string; targetMimeType: string; targetResourceKey: string | null } | null };
+  location: string;
+  access: string;
+  offline: string;
+  hold: string | null;
+  shortcut_error: string | null;
+  membership_available: boolean | null;
+}
+export interface Files {
+  identity: Identity;
+  folder_id: string;
+  location: string;
+  state: 'NotStarted' | 'Loading' | 'Partial' | 'Complete' | { Failed: string };
+  incomplete: boolean;
+  has_provider_page: boolean;
+  replay_pending: boolean;
+  last_success: number | null;
+  offset: number;
+  total_discovered: number;
+  entries: FileItem[];
+  work_offline: boolean;
+  needs_reconnect: boolean;
+  mounted: boolean;
+  hold: string | null;
+  notice: string | null;
+}
+
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  files(accountId: string, folderId: string, offset: number, browse: boolean, more: boolean): Promise<Files>;
+  fileAction(accountId: string, entryId: string, operation: FileOperation): Promise<string | null>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
 }

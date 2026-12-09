@@ -35,6 +35,15 @@ html {
   --sj-warning-surface: #fff4d8;
 }
 
+sj-setup {
+  display: block;
+  overflow-wrap: anywhere;
+  mat-form-field { display: block; width: 100%; }
+  mat-dialog-content { max-height: 65vh; }
+  mat-checkbox { display: block; margin-block: 16px; }
+  p { line-height: 1.55; }
+}
+
 @media (prefers-color-scheme: dark) {
   html {
     color-scheme: dark;

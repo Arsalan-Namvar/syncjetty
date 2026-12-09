@@ -1,5 +1,5 @@
 //! Narrow graphical transport: the daemon remains the only state/lifecycle authority.
-use crate::{Account, CacheUsage, Command, ContentState, Identity, MountState, PinState, Snapshot, UploadState, ipc::Client};
+use crate::{Account, AuthorizationOperation, AuthorizationOutcome, CacheUsage, Command, ContentState, Identity, MountState, PinState, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{os::unix::process::CommandExt, process::Stdio};
@@ -14,7 +14,23 @@ const MAX_ERROR_BYTES: usize = 1024;
 enum Request {
     Status,
     Legacy { account_id: Option<String>, problem: LegacyProblem },
+    ReserveSetup,
+    Connect { operation_id: String },
+    CancelSetup { operation_id: String },
+    Activate { account_id: String, mount_path: std::path::PathBuf, cache_value: String, cache_unit: CacheUnit, accept_deletion: bool },
     Quit,
+}
+
+#[derive(Deserialize)]
+enum CacheUnit { B, KiB, MiB, GiB, TiB }
+
+impl CacheUnit {
+    fn bytes(self, value: &str) -> Result<u64> {
+        let multiplier = match self { Self::B => 1, Self::KiB => 1 << 10, Self::MiB => 1 << 20, Self::GiB => 1 << 30, Self::TiB => 1 << 40 };
+        let bytes = value.trim().parse::<u64>().ok().and_then(|value| value.checked_mul(multiplier));
+        bytes.filter(|value| *value > 0 && *value <= i64::MAX as u64)
+            .context("Cache budget must be a positive whole number in B, KiB, MiB, GiB or TiB, within the supported byte range")
+    }
 }
 
 // These are the explicit targets implemented by settings::run_targeted. Other
@@ -36,6 +52,8 @@ impl LegacyProblem {
 struct Health<'a> {
     accounts: Vec<HealthAccount<'a>>,
     authorizing: bool,
+    authorization_operation: &'a Option<AuthorizationOperation>,
+    authorization_outcomes: &'a [AuthorizationOutcome],
     notice: &'a Option<String>,
 }
 
@@ -63,6 +81,8 @@ impl<'a> Health<'a> {
         Self {
             accounts: snapshot.accounts.iter().map(|account| HealthAccount::project(account, snapshot)).collect(),
             authorizing: snapshot.authorizing,
+            authorization_operation: &snapshot.authorization_operation,
+            authorization_outcomes: &snapshot.authorization_outcomes,
             notice: &snapshot.notice,
         }
     }
@@ -146,6 +166,32 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             } else {
                 client.request(Command::Snapshot).await?
             };
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        Request::ReserveSetup => {
+            // Reservation starts no browser work. The host retains this receipt
+            // before a separate Connect can be accepted by the daemon.
+            let snapshot = client.request(Command::ReserveAuthorization { reconnect: None }).await?;
+            let operation = snapshot.authorization_reservation.as_ref().context("Engine did not reserve Google sign-in; no connection was started")?;
+            #[derive(Serialize)]
+            struct Reservation<'a> { operation_id: &'a str }
+            Ok(serde_json::to_vec(&Success { ok: Reservation { operation_id: &operation.id } })?)
+        }
+        Request::Connect { operation_id } => {
+            let snapshot = client.request(Command::ConnectAuthorization { operation_id, reconnect: None }).await?;
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        Request::CancelSetup { operation_id } => {
+            // The exact receipt fences delayed Connect and waits for publication
+            // even when a prior helper lost the acceptance response.
+            let snapshot = client.request(Command::CancelAuthorizationAttempt { operation_id, reconnect: None }).await?;
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        Request::Activate { account_id, mount_path, cache_value, cache_unit, accept_deletion } => {
+            let snapshot = client.request(Command::Snapshot).await?;
+            let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account is no longer connected; setup has not activated another identity")?;
+            ensure!(!matches!(account.mount, MountState::Mounted | MountState::Mounting), "Safely unmount this account before reviewing its location again");
+            let snapshot = client.request(Command::Activate { account_id, mount_path, cache_bytes: cache_unit.bytes(&cache_value)?, accept_deletion }).await?;
             Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
         }
         Request::Legacy { account_id, problem } => {

@@ -29,6 +29,48 @@ if os.environ.get("WAYLAND_DISPLAY"):
     env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
 
 
+
+def bridge_transport(engine):
+    # A real pipe peer may disappear after forwarding an accepted request. This
+    # proxy only delays/drops transport bytes; it never synthesizes engine state.
+    proxy = ROOT / "workspace-transport"
+    proxy.write_text('''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+root = pathlib.Path(os.environ["SYNCJETTY_SETTINGS_ROOT"])
+child = subprocess.Popen([os.environ["SYNCJETTY_REAL_ENGINE"], *sys.argv[1:]],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+try:
+    for line in sys.stdin:
+        child.stdin.write(line)
+        child.stdin.flush()
+        if json.loads(line).get("action") == "cancel_setup":
+            (root / "cancel-request-forwarded").touch()
+        response = child.stdout.readline()
+        if json.loads(line).get("action") == "cancel_setup":
+            (root / "cancel-response-observed").touch()
+        if not response:
+            raise RuntimeError("Real workspace bridge disconnected")
+        if json.loads(line).get("action") == "connect" and (root / "hold-connect-response").exists():
+            (root / "connect-response-held").touch()
+            while (root / "hold-connect-response").exists():
+                if (root / "drop-connect-response").exists():
+                    sys.exit(0)
+                time.sleep(0.02)
+        sys.stdout.write(response)
+        sys.stdout.flush()
+finally:
+    child.stdin.close()
+    child.wait(timeout=3)
+''')
+    proxy.chmod(0o700)
+    env.update(SYNCJETTY_REAL_ENGINE=engine, SYNCJETTY_WORKSPACE_ENGINE=str(proxy))
+
 def start():
     global daemon
     daemon = fixture.launch(env, "daemon", log)
@@ -50,10 +92,89 @@ def command(value):
     action = value["action"]
     identity = value.get("id", "alice")
     if action == "start":
+        if "engine" in value:
+            bridge_transport(value["engine"])
         start()
         return env
     if action == "suspend":
         daemon.send_signal(signal.SIGSTOP if value["value"] else signal.SIGCONT)
+        return None
+    if action == "prepare-connection":
+        (ROOT / "next-identity").write_text(identity)
+        records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin")}
+        (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
+        return None
+    if action == "credential-hold":
+        marker = ROOT / "hold-credential-save"
+        if value["value"]:
+            (ROOT / "credential-save-entered").unlink(missing_ok=True)
+            marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "credential-entered":
+        return fixture.until("credential publication entered", lambda: (ROOT / "credential-save-entered").exists())
+    if action == "helper-response-hold":
+        marker = ROOT / "hold-connect-response"
+        if value["value"]:
+            (ROOT / "connect-response-held").unlink(missing_ok=True)
+            (ROOT / "drop-connect-response").unlink(missing_ok=True)
+            marker.touch()
+            (ROOT / "cancel-request-forwarded").unlink(missing_ok=True)
+            (ROOT / "cancel-response-observed").unlink(missing_ok=True)
+        else:
+            marker.unlink(missing_ok=True)
+        return None
+    if action == "helper-response-entered":
+        return fixture.until("accepted Connect response held outside helper", lambda: (ROOT / "connect-response-held").exists())
+    if action == "helper-drop":
+        assert (ROOT / "connect-response-held").exists(), "Connect was not accepted before helper loss"
+        (ROOT / "drop-connect-response").touch()
+        return None
+    if action == "cancel-request-entered":
+        fixture.until("exact setup cancellation forwarded to real engine", lambda: (ROOT / "cancel-request-forwarded").exists())
+        # Give an incorrectly immediate acknowledgement time to cross the real
+        # helper pipe while the controlled keyring remains deterministically held.
+        fixture.time.sleep(0.2)
+        assert not (ROOT / "cancel-response-observed").exists(), "Engine acknowledged setup cancellation before credential publication settled"
+        return None
+    if action == "native-connect":
+        process = fixture.launch(env, "window", log)
+        native = fixture.Window(process, ROOT / "captures")
+        windows.append(native)
+        native.click("Connect Google")
+        snapshot = fixture.request(ROOT)
+        assert snapshot["authorization_operation"], "Native Connect did not start sign-in"
+        return snapshot["authorization_operation"]
+    if action == "native-cancel":
+        native = windows.pop()
+        native.click("Cancel sign-in")
+        native.close()
+        return fixture.request(ROOT)
+    if action == "setup-paths":
+        populated = ROOT / "populated"
+        populated.mkdir(exist_ok=True)
+        (populated / "keep.txt").write_bytes(b"never adopt or delete")
+        (ROOT / "ordinary-file").write_bytes(b"not a directory")
+        (ROOT / "link-mount").symlink_to(populated, target_is_directory=True)
+        (ROOT / "alice-alias").symlink_to(ROOT / "alice-drive", target_is_directory=True)
+        return {"populated": str(populated), "symlink": str(ROOT / "link-mount"),
+                "traversal": str(ROOT / "child/../unsafe"), "file": str(ROOT / "ordinary-file"), "alias": str(ROOT / "alice-alias/nested"),
+                "overlap": str(ROOT / "alice-drive/nested"), "valid": str(ROOT / "bob 流-é-drive")}
+    if action == "setup-evidence":
+        assert (ROOT / "populated/keep.txt").read_bytes() == b"never adopt or delete"
+        assert (ROOT / "ordinary-file").read_bytes() == b"not a directory"
+        assert not (ROOT / "alice-drive/nested").exists(), "refused overlap created a directory in Alice's streamed drive"
+        return {"network": (ROOT / "network").read_text() if (ROOT / "network").exists() else "",
+                "authorizations": (ROOT / "authorizations").read_text().splitlines() if (ROOT / "authorizations").exists() else [],
+                "credentials": sorted(path.name for path in ROOT.glob("credential-*") if path.is_file())}
+    if action == "setup-mounted":
+        account = fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted" and not a["checking"] and a["last_successful_check"] is not None)
+        mount = pathlib.Path(account["mount_path"])
+        assert (mount / "file.bin").exists(), "discovered file not exposed through real FUSE"
+        return account
+    if action == "setup-read":
+        account = next(a for a in fixture.request(ROOT)["accounts"] if a["identity"]["id"] == identity)
+        assert (pathlib.Path(account["mount_path"]) / "file.bin").read_bytes() == b"baseline"
         return None
     if action == "connect":
         (ROOT / "next-identity").write_text(identity)
@@ -182,6 +303,11 @@ try:
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
     for marker in ROOT.glob("hold-list-*"): marker.unlink()
+    (ROOT / "hold-credential-save").unlink(missing_ok=True)
+    (ROOT / "hold-connect-response").unlink(missing_ok=True)
+    for native in windows:
+        if native.process.poll() is None:
+            native.close()
     if daemon and daemon.poll() is None:
         daemon.send_signal(signal.SIGCONT)
         fixture.request(ROOT, "Quit")

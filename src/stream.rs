@@ -302,8 +302,9 @@ impl Engine {
                     .context("Cannot quit while credential publication is still in flight. Let the keyring save finish and retry; the engine remains running")?;
                 let mut state = self.0.state.lock().await;
                 state.authorization.cancel();
-                state.generation += 1;
-                state.snapshot.authorizing = false;
+                // The authorization worker owns final settlement and clears
+                // its projection only after consent/publication has stopped.
+                state.authorization_reservations.clear();
                 self.0.discovery_cancellation.lock().unwrap().cancel();
                 for account in &mut state.snapshot.accounts {
                     if account.checking {

@@ -47,7 +47,7 @@
     @if (actionMessage()) { <p class="action-notice" role="status">{{ actionMessage() }}</p> }
     @if (actionError()) { <p class="failure-banner" role="alert">{{ actionError() }}</p> }
     @if (health()?.notice; as notice) { <p class="state-note">{{ notice }}</p> }
-    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress. Complete it in the browser and legacy settings; this is not account activation.</p> }
+    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress in the system browser. Connection is not activation.</p> }
 
     @if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
@@ -69,12 +69,19 @@ systemctl --user disable syncjetty.service</pre>
       </mat-card>
     } @else if (health() !== null) {
       @if (route() === 'accounts') {
+        @if (accounts().length > 0) {
+          <button mat-flat-button (click)="setup()" [disabled]="accounts().length >= 4 || health()?.authorizing">Connect Google</button>
+          @if (accounts().length >= 4) { <p role="status">Four-account limit reached. Up to four Google accounts can be connected.</p> }
+          @for (account of accounts(); track account.identity.id) {
+            @if (!account.activated) { <button mat-stroked-button (click)="setup(account)">Review activation for {{ account.identity.email }}</button> }
+          }
+        }
         @if (accounts().length === 0) {
           <mat-card appearance="outlined" class="empty-state"><mat-card-content>
             <span class="empty-mark" aria-hidden="true">＋</span>
             <h2>No accounts connected.</h2>
-            <p>Connect Google in legacy settings to review your identity and activate a drive safely.</p>
-            <button mat-flat-button (click)="legacy(null, 'account')" [attr.aria-busy]="actionBusy()">Connect Google in legacy settings</button>
+            <p>Connect Google to review your exact identity, dedicated empty mount location, cache budget and permanent-deletion policy before activation.</p>
+            <button mat-flat-button (click)="setup()" [disabled]="health()?.authorizing">Connect Google</button>
           </mat-card-content></mat-card>
         } @else {
           <p class="supporting health-qualification">Health is reported by the background engine. A successful metadata check does not mean uploads are cloud-complete.</p>

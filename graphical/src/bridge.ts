@@ -30,14 +30,30 @@ export interface HealthAccount {
   } | null;
 }
 
+export interface AuthorizationOperation {
+  id: string;
+  reconnect: string | null;
+}
+
+export interface AuthorizationOutcome {
+  operation_id: string;
+  account_id: string | null;
+  notice: string | null;
+}
+
 export interface Health {
   accounts: HealthAccount[];
   authorizing: boolean;
+  authorization_operation: AuthorizationOperation | null;
+  authorization_outcomes: AuthorizationOutcome[];
   notice: string | null;
 }
 
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  connect(): Promise<{ operation_id: string; health: Health }>;
+  cancelSetup(): Promise<Health>;
+  activate(accountId: string, mountPath: string, cacheValue: string, cacheUnit: string, acceptDeletion: boolean): Promise<Health>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
 }

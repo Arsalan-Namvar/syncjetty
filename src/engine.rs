@@ -135,17 +135,67 @@ impl Drop for WorkGuard {
     }
 }
 
+const MAX_AUTHORIZATION_RESERVATIONS: usize = 64;
+const AUTHORIZATION_RESERVATION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const MAX_AUTHORIZATION_OUTCOMES: usize = 64;
+
+struct AuthorizationReservation {
+    reconnect: Option<String>,
+    created: tokio::time::Instant,
+}
+
 struct State {
     database: Connection,
     snapshot: Snapshot,
     authorization: CancellationToken,
+    authorization_settled: CancellationToken,
+    authorization_nonce: String,
+    next_authorization: u64,
+    authorization_reservations: HashMap<String, AuthorizationReservation>,
     generation: u64,
 }
 impl State {
+    fn authorization_id(&mut self) -> Result<String> {
+        self.next_authorization = self.next_authorization.checked_add(1).context("Authorization identity exhausted; restart the daemon")?;
+        Ok(format!("{}-{}", self.authorization_nonce, self.next_authorization))
+    }
+
+    fn retire_authorization_id(&mut self, operation_id: &str) {
+        // Advance the issuer watermark instead of retaining unbounded
+        // tombstones for unknown ids in this daemon's namespace.
+        if let Some((nonce, sequence)) = operation_id.rsplit_once('-') {
+            if nonce == self.authorization_nonce {
+                if let Ok(sequence) = sequence.parse::<u64>() {
+                    self.next_authorization = self.next_authorization.max(sequence);
+                }
+            }
+        }
+    }
+
+    fn validate_authorization(&self, reconnect: Option<&str>) -> Result<()> {
+        anyhow::ensure!(!self.snapshot.authorizing && self.snapshot.authorization_operation.is_none(), "Authorization already in progress; cancel its owning operation first");
+        if let Some(id) = reconnect {
+            let account = self.snapshot.accounts.iter().find(|account| account.identity.id == id).context("Unknown account")?;
+            anyhow::ensure!(!account.work_offline, "Turn off Work offline before reconnecting in the browser");
+        } else {
+            anyhow::ensure!(self.snapshot.accounts.len() < 4, "At most four accounts can be connected");
+        }
+        Ok(())
+    }
+
+    fn authorization_outcome(&mut self, operation_id: String, account_id: Option<String>, notice: Option<String>) {
+        if self.snapshot.authorization_outcomes.len() == MAX_AUTHORIZATION_OUTCOMES {
+            self.snapshot.authorization_outcomes.remove(0);
+        }
+        self.snapshot.authorization_outcomes.push(AuthorizationOutcome { operation_id, account_id, notice });
+    }
+
     fn persist(&mut self) -> Result<()> {
         crate::notifications::reconcile(&mut self.snapshot);
         let json = serde_json::to_string(&self.snapshot)?;
         if let Err(error) = self.database.execute("INSERT INTO state(id, snapshot) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot", params![json]) {
+            let authorization_operation = self.snapshot.authorization_operation.take();
+            let authorization_outcomes = std::mem::take(&mut self.snapshot.authorization_outcomes);
             // Never expose approval or completed discovery that was not committed.
             let durable: Option<String> = self.database.query_row("SELECT snapshot FROM state WHERE id=1", [], |row| row.get(0)).ok();
             if let Some(durable) = durable {
@@ -155,7 +205,11 @@ impl State {
             }
             self.authorization.cancel();
             self.generation += 1;
-            self.snapshot.authorizing = false;
+            self.snapshot.authorization_operation = authorization_operation;
+            self.snapshot.authorization_outcomes = authorization_outcomes;
+            self.snapshot.authorizing = self.snapshot.authorization_operation.is_some();
+            self.snapshot.authorization_reservation = None;
+            self.authorization_reservations.clear();
             for listing in self.snapshot.accounts.iter_mut().flat_map(|a| &mut a.listings) {
                 if listing.state == Discovery::Loading {
                     listing.state = Discovery::Failed("Local storage commit failed; last durable entries retained. Retry after fixing storage.".into());
@@ -267,6 +321,9 @@ impl Engine {
             }
         };
         snapshot.authorizing = false;
+        snapshot.authorization_operation = None;
+        snapshot.authorization_reservation = None;
+        snapshot.authorization_outcomes.clear();
         snapshot.drive_presentation_error = None;
         snapshot.drive_unmount_errors.clear();
         for account in &mut snapshot.accounts {
@@ -295,7 +352,11 @@ impl Engine {
                 listing.state = Discovery::Failed("Discovery interrupted; retry. Last-known entries are retained.".into());
             }
         }
-        let mut state = State { database, snapshot, authorization: CancellationToken::new(), generation: 0 };
+        use rand::RngCore;
+        let mut nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let authorization_nonce = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut state = State { database, snapshot, authorization: CancellationToken::new(), authorization_settled: CancellationToken::new(), authorization_nonce, next_authorization: 0, authorization_reservations: HashMap::new(), generation: 0 };
         state.persist()?;
         let cache = path.with_extension("cache");
         fs::create_dir_all(&cache)?;
@@ -316,6 +377,11 @@ impl Engine {
             tokio::spawn(async move { engine.shutdown_checked().await }).await??;
             return Ok(self.0.state.lock().await.snapshot.clone());
         }
+        if matches!(command, Command::Cancel | Command::CancelAuthorization { .. } | Command::CancelAuthorizationAttempt { .. }) {
+            let work = self.admit_work()?;
+            let engine = self.clone();
+            return tokio::spawn(async move { let _work = work; engine.cancel_authorization(command).await }).await?;
+        }
         if matches!(command, Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. }) {
             let work = self.admit_work()?;
             let engine = self.clone();
@@ -326,12 +392,16 @@ impl Engine {
         let _mount_lifecycle = if matches!(command, Command::Mount { .. }) { Some(self.0.lifecycle.lock().await) } else { None };
         if _mount_lifecycle.is_some() { self.reconcile_mounts_locked().await?; }
         else { self.reconcile_mounts().await?; }
-        let _work = if matches!(command, Command::Snapshot) { None } else { Some(self.admit_scoped_work(disconnect::command_account(&command))?) };
-        let _publication = if matches!(command, Command::Cancel | Command::Connect { .. }) {
+        let account_scope = match &command {
+            Command::ConnectAuthorization { reconnect, .. } | Command::ReserveAuthorization { reconnect } => reconnect.as_deref(),
+            _ => disconnect::command_account(&command),
+        };
+        let _work = if matches!(command, Command::Snapshot) { None } else { Some(self.admit_scoped_work(account_scope)?) };
+        let _publication = if matches!(command, Command::Connect { .. } | Command::ConnectAuthorization { .. }) {
             Some(self.0.publication.lock().await)
         } else { None };
         let reconnect_locks = match &command {
-            Command::Connect { reconnect: Some(account) } => Some(self.account_locks(account)),
+            Command::Connect { reconnect: Some(account) } | Command::ConnectAuthorization { reconnect: Some(account), .. } => Some(self.account_locks(account)),
             _ => None,
         };
         let _credentials = match &reconnect_locks {
@@ -528,37 +598,69 @@ impl Engine {
                     let _ = state.persist();
                 });
             },
-            Command::Cancel => {
-                if !state.snapshot.authorizing {
-                    state.snapshot.notice = Some("No authorization is pending; any completed account connection is retained".into());
-                    state.persist()?;
-                    return Ok(state.snapshot.clone());
-                }
-                state.authorization.cancel();
-                state.generation += 1;
-                state.snapshot.authorizing = false;
-                state.snapshot.notice = Some("Authorization cancelled; existing accounts are unchanged".into());
-                state.persist()?;
+            Command::Cancel | Command::CancelAuthorization { .. } | Command::CancelAuthorizationAttempt { .. } => unreachable!("handled by owned authorization cancellation"),
+            Command::ReserveAuthorization { reconnect } => {
+                state.validate_authorization(reconnect.as_deref())?;
+                state.authorization_reservations.retain(|_, reservation| reservation.created.elapsed() < AUTHORIZATION_RESERVATION_LIFETIME);
+                anyhow::ensure!(state.authorization_reservations.len() < MAX_AUTHORIZATION_RESERVATIONS, "Too many pending authorization reservations; cancel an unused receipt or let it expire");
+                let id = state.authorization_id()?;
+                state.authorization_reservations.insert(id.clone(), AuthorizationReservation { reconnect: reconnect.clone(), created: tokio::time::Instant::now() });
+                let mut response = state.snapshot.clone();
+                response.authorization_reservation = Some(AuthorizationOperation { id, reconnect });
+                return Ok(response);
             },
-            Command::Connect { reconnect } => {
-                anyhow::ensure!(!state.snapshot.authorizing, "Authorization already in progress; Esc cancels");
-                if let Some(id) = &reconnect {
-                    anyhow::ensure!(state.snapshot.accounts.iter().any(|a| &a.identity.id == id), "Unknown account");
-                    anyhow::ensure!(!state.snapshot.accounts.iter().any(|account| &account.identity.id == id && account.work_offline), "Turn off Work offline before reconnecting in the browser");
-                } else {
-                    anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
+            connect @ (Command::Connect { .. } | Command::ConnectAuthorization { .. }) => {
+                let (operation_id, reconnect) = match connect {
+                    Command::Connect { reconnect } => (state.authorization_id()?, reconnect),
+                    Command::ConnectAuthorization { operation_id, reconnect } => {
+                        let reservation = state.authorization_reservations.get(&operation_id).context("Authorization receipt is unknown, already consumed, cancelled, or expired; reserve a new attempt")?;
+                        anyhow::ensure!(reservation.reconnect == reconnect, "Authorization receipt target does not match");
+                        anyhow::ensure!(reservation.created.elapsed() < AUTHORIZATION_RESERVATION_LIFETIME, "Authorization receipt expired; reserve a new attempt");
+                        state.authorization_reservations.remove(&operation_id);
+                        (operation_id, reconnect)
+                    },
+                    _ => unreachable!(),
+                };
+                if let Err(error) = state.validate_authorization(reconnect.as_deref()) {
+                    state.authorization_outcome(operation_id, None, Some(error.to_string()));
+                    return Err(error);
                 }
                 state.authorization = CancellationToken::new();
+                state.authorization_settled = CancellationToken::new();
                 state.generation += 1;
                 let generation = state.generation;
                 let cancel = state.authorization.clone();
+                let settled = state.authorization_settled.clone();
                 state.snapshot.authorizing = true;
+                state.snapshot.authorization_operation = Some(AuthorizationOperation { id: operation_id.clone(), reconnect: reconnect.clone() });
                 state.snapshot.notice = Some("Complete authorization in the system browser; Esc cancels".into());
-                state.persist()?;
+                if let Err(error) = state.persist() {
+                    state.snapshot.authorizing = false;
+                    state.snapshot.authorization_operation = None;
+                    state.authorization_outcome(operation_id, None, Some(error.to_string()));
+                    settled.cancel();
+                    return Err(error);
+                }
                 let work = _work.as_ref().unwrap().clone();
                 let removed = self.0.work.lock().unwrap().removed.clone();
                 let engine = self.clone();
-                tokio::spawn(async move { engine.authorize(generation, cancel, reconnect, work, removed).await; });
+                tokio::spawn(async move {
+                    let _work = work;
+                    let (account_id, notice) = engine.authorize(generation, cancel, reconnect, removed).await;
+                    let mut state = engine.0.state.lock().await;
+                    if state.snapshot.authorization_operation.as_ref().is_some_and(|operation| operation.id == operation_id) {
+                        state.snapshot.authorizing = false;
+                        state.snapshot.authorization_operation = None;
+                        state.authorization_outcome(operation_id, account_id, Some(notice));
+                        if state.authorization.is_cancelled() {
+                            state.snapshot.notice = Some("Authorization cancelled; any completed account connection is retained".into());
+                        }
+                        if state.persist().is_err() {
+                            state.snapshot.notice = Some("Cannot persist authorization outcome; check local storage before continuing".into());
+                        }
+                    }
+                    settled.cancel();
+                });
             },
             Command::Activate { account_id, mount_path, cache_bytes, accept_deletion } => {
                 anyhow::ensure!(!self.0.stopping.load(std::sync::atomic::Ordering::SeqCst), "Engine shutdown in progress");
@@ -566,6 +668,7 @@ impl Engine {
                 anyhow::ensure!(cache_bytes > 0 && cache_bytes <= i64::MAX as u64, "Cache budget must be a positive byte count");
                 let index = state.snapshot.accounts.iter().position(|a| a.identity.id == account_id).context("Unknown account")?;
                 anyhow::ensure!(!matches!(state.snapshot.accounts[index].mount, MountState::Mounted | MountState::Mounting), "Safely unmount this account before reapproving its location (U)");
+                validate_mount_path(&mount_path, &state.snapshot.accounts, &account_id)?;
                 let mount_path = empty_mount(&mount_path)?;
                 anyhow::ensure!(!state.snapshot.accounts.iter().any(|a| a.identity.id != account_id && a.activated && (a.mount_path.starts_with(&mount_path) || mount_path.starts_with(&a.mount_path))), "Mount locations must be separate dedicated directories");
                 let account = &mut state.snapshot.accounts[index];
@@ -626,6 +729,57 @@ impl Engine {
             Command::Quit => unreachable!("Quit is handled before admission"),
         }
         Ok(state.snapshot.clone())
+    }
+
+    async fn cancel_authorization(&self, command: Command) -> Result<Snapshot> {
+        let (requested, strict) = match command {
+            Command::Cancel => (None, false),
+            Command::CancelAuthorization { operation_id, reconnect } => (Some(AuthorizationOperation { id: operation_id, reconnect }), true),
+            Command::CancelAuthorizationAttempt { operation_id, reconnect } => (Some(AuthorizationOperation { id: operation_id, reconnect }), false),
+            _ => unreachable!(),
+        };
+        let (operation, settled) = {
+            let mut state = self.0.state.lock().await;
+            if let Some(requested) = &requested {
+                if !strict { state.retire_authorization_id(&requested.id); }
+                if let Some(reservation) = state.authorization_reservations.get(&requested.id) {
+                    anyhow::ensure!(!strict, "Authorization operation has not started; cancel its reservation instead");
+                    anyhow::ensure!(reservation.reconnect == requested.reconnect, "Authorization receipt target does not match");
+                    state.authorization_reservations.remove(&requested.id);
+                    state.authorization_outcome(requested.id.clone(), None, Some("Authorization cancelled before it started; existing accounts are unchanged".into()));
+                    return Ok(state.snapshot.clone());
+                }
+            }
+            let active = state.snapshot.authorization_operation.clone();
+            if let (Some(requested), Some(active)) = (&requested, &active) {
+                anyhow::ensure!(requested.id != active.id || requested.reconnect == active.reconnect, "Authorization operation target does not match");
+            }
+            let matches = active.as_ref().is_some_and(|active| requested.as_ref().is_none_or(|requested| requested == active));
+            if !matches {
+                anyhow::ensure!(!strict, "Authorization operation is no longer active for this target; refresh before cancelling");
+                if requested.is_none() {
+                    state.snapshot.notice = Some("No authorization is pending; any completed account connection is retained".into());
+                    state.persist()?;
+                }
+                return Ok(state.snapshot.clone());
+            }
+            (active.unwrap(), state.authorization_settled.clone())
+        };
+        {
+            // A save already in publication must finish committing its identity.
+            // Revalidate after waiting: this token can never cancel a later op.
+            let _publication = self.0.publication.lock().await;
+            let mut state = self.0.state.lock().await;
+            if state.snapshot.authorization_operation.as_ref() == Some(&operation) {
+                state.authorization.cancel();
+                state.snapshot.notice = Some("Authorization cancelled; any completed account connection is retained".into());
+                // Settlement owns the durable result. An error persisting an
+                // intermediate notice must not acknowledge before that fence.
+                let _ = state.persist();
+            }
+        }
+        settled.cancelled().await;
+        Ok(self.0.state.lock().await.snapshot.clone())
     }
 
     async fn resolve_name_owned(&self, account: String, entry: String, reviewed: Option<Entry>, name: Option<String>, destination: Option<PathBuf>) -> Result<()> {
@@ -756,18 +910,26 @@ impl Engine {
         Ok(())
     }
 
-    async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>, _work: WorkGuard, removed: HashMap<String, u64>) {
+    async fn authorize(&self, generation: u64, cancel: CancellationToken, reconnect: Option<String>, removed: HashMap<String, u64>) -> (Option<String>, String) {
         let authorization = self.0.dependencies.drive.authorize(cancel.clone());
-        let authorized = match &reconnect {
-            // Authorization must bypass the auth pause it is repairing, but
-            // switching offline during browser consent blocks the next HTTP call.
-            Some(account_id) => PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id.as_str()), true), authorization).await,
-            None => authorization.await,
+        let authorization = async {
+            match &reconnect {
+                // Reconnect bypasses the authorization pause it is repairing.
+                Some(account_id) => PROVIDER_POLICY.scope((self.clone(), Arc::from(account_id.as_str()), true), authorization).await,
+                None => authorization.await,
+            }
+        };
+        let authorized = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+            result = authorization => result,
         };
         let _publication = self.0.publication.lock().await;
         {
             let state = self.0.state.lock().await;
-            if state.generation != generation || cancel.is_cancelled() { return; }
+            if state.generation != generation || cancel.is_cancelled() {
+                return (None, "Authorization cancelled; any completed account connection is retained".into());
+            }
         }
         let result = async {
             let (identity, credentials) = authorized?;
@@ -793,10 +955,12 @@ impl Engine {
             Ok::<_, anyhow::Error>(identity)
         }.await;
         let mut state = self.0.state.lock().await;
-        if state.generation != generation || cancel.is_cancelled() { return; }
-        state.snapshot.authorizing = false;
-        let result: Result<()> = (|| {
+        if state.generation != generation || cancel.is_cancelled() {
+            return (None, "Authorization cancelled; any completed account connection is retained".into());
+        }
+        let result: Result<String> = (|| {
             let identity = result?;
+            let account_id = identity.id.clone();
             if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == identity.id) {
                 account.identity = identity;
                 account.needs_reconnect = false;
@@ -806,15 +970,20 @@ impl Engine {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
                 state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, paused: false, checking: false, last_successful_check: None, check_error: None, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), shared_drives: Vec::new(), shared_drive_check: None, shared_drive_error: None, change_scopes: Default::default(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
             }
-            Ok(())
+            Ok(account_id)
         })();
-        state.snapshot.notice = Some(match result {
-            Ok(()) => "Account authorized. Review activation before browsing; filesystem NOT mounted.".into(),
+        let account_id = result.as_ref().ok().cloned();
+        let notice = match result {
+            Ok(_) => "Account authorized. Review activation before browsing; filesystem NOT mounted.".into(),
             Err(error) => error.to_string(),
-        });
+        };
+        state.snapshot.notice = Some(notice.clone());
         if state.persist().is_err() {
-            state.snapshot.notice = Some("Cannot persist account state; check local storage before continuing".into());
+            let notice = "Cannot persist account state; check local storage before continuing".to_owned();
+            state.snapshot.notice = Some(notice.clone());
+            return (None, notice);
         }
+        (account_id, notice)
     }
 
     async fn browse(&self, account_id: String, folder_id: String, page: Option<String>) {
@@ -1093,6 +1262,42 @@ fn merge_entries(known: &mut Vec<Entry>, entries: Vec<Entry>) {
             known.push(entry);
         }
     }
+}
+
+// Resolve existing ancestors without creating anything. In particular a
+// refused nested location must not create namespace work in another account.
+fn validate_mount_path(path: &Path, accounts: &[Account], account_id: &str) -> Result<()> {
+    anyhow::ensure!(path.is_absolute(), "Mount location must be an absolute directory path");
+    // Reject lexically first: even statting a nested mounted path can call
+    // back into this engine's FUSE server while its state mutex is held.
+    let mut lexical = PathBuf::new();
+    for component in path.components() {
+        anyhow::ensure!(!matches!(component, Component::ParentDir), "Mount path cannot contain parent-directory traversal");
+        if !matches!(component, Component::CurDir) { lexical.push(component); }
+    }
+    anyhow::ensure!(!accounts.iter().any(|account| account.identity.id != account_id && account.activated
+        && (account.mount_path.starts_with(&lexical) || lexical.starts_with(&account.mount_path))),
+        "Mount locations must be separate dedicated directories");
+    let mut existing = PathBuf::new();
+    let mut missing = PathBuf::new();
+    for component in path.components() {
+        anyhow::ensure!(!matches!(component, Component::ParentDir), "Mount path cannot contain parent-directory traversal");
+        if !missing.as_os_str().is_empty() { missing.push(component); continue; }
+        existing.push(component);
+        match fs::symlink_metadata(&existing) {
+            Ok(metadata) => anyhow::ensure!(!metadata.file_type().is_symlink(), "Mount path cannot traverse symbolic links"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing.pop();
+                missing.push(component);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let resolved = fs::canonicalize(existing)?.join(missing);
+    anyhow::ensure!(!accounts.iter().any(|account| account.identity.id != account_id && account.activated
+        && (account.mount_path.starts_with(&resolved) || resolved.starts_with(&account.mount_path))),
+        "Mount locations must be separate dedicated directories");
+    Ok(())
 }
 
 fn empty_mount(path: &Path) -> Result<PathBuf> {

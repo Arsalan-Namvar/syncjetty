@@ -9,7 +9,8 @@
     "build": "ng build --configuration production",
     "typecheck": "ngc --project tsconfig.app.json --noEmit",
     "start": "electron .",
-    "acceptance": "node acceptance.cjs"
+    "acceptance": "node acceptance.cjs",
+    "acceptance:activation": "node activation.acceptance.cjs"
   },
   "dependencies": {
     "@angular/cdk": "22.3.2",

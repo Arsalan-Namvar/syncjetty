@@ -57,11 +57,18 @@ binary.mkdir()
 real_unmount = __import__("shutil").which("fusermount3")
 assert real_unmount, "fuse3/fusermount3 is required; missing prerequisite is not a pass"
 opener = binary / "xdg-open"
-opener.write_text("#!" + sys.executable + "\nimport os,pathlib,sys,time\n"
+opener.write_text("#!" + sys.executable + "\nimport json,os,pathlib,sys,time\n"
                   "root=pathlib.Path(os.environ['SYNCJETTY_SETTINGS_ROOT'])\n"
                   "with (root/'opened-paths').open('a') as log: log.write(sys.argv[1]+'\\n')\n"
                   "while (root/'hold-opener').exists(): time.sleep(0.02)\n"
-                  "sys.exit(1 if (root/'fail-opener').exists() else 0)\n")
+                  "if (root/'fail-opener').exists(): sys.exit(1)\n"
+                  "path=sys.argv[1]\nrecord={'path':path}\n"
+                  "if not path.startswith('https://'):\n"
+                  "    target=pathlib.Path(path)\n"
+                  "    if target.is_file(): record['bytes']=list(target.read_bytes())\n"
+                  "    elif target.is_dir(): record['directory']=True\n"
+                  "    else: sys.exit(2)\n"
+                  "with (root/'opened.jsonl').open('a') as log: log.write(json.dumps(record)+'\\n')\n")
 opener.chmod(0o700)
 unmounter = binary / "fusermount3"
 unmounter.write_text("#!" + sys.executable + "\nimport os,pathlib,sys\n"
@@ -147,6 +154,90 @@ def command(value):
         if daemon and daemon.poll() is None: return env
         start()
         return env
+    if action == "files-seed":
+        (ROOT / "files-fixture").touch()
+        records = {"root": remote_record("root", "My Drive", folder=True)}
+        def add(key, name, parent="root", kind=None, readonly=False, target=None):
+            record = remote_record(key, name, (identity + ":" + key + ":real FUSE bytes\x00").encode(), folder=kind == "folder")
+            entry = record["file"]["entry"]
+            entry["parents"] = [parent] if parent else []
+            if kind and kind != "folder": entry["mime_type"] = "application/vnd.google-apps." + kind
+            if target: entry["shortcut"] = {"targetId": target, "targetMimeType": "application/octet-stream", "targetResourceKey": None}
+            entry["access"]["can_edit"] = not readonly
+            record["file"]["can_edit"] = not readonly
+            records[key] = record
+            return entry
+        add("a-file", "ordinary.bin")
+        add("b-cold", "uncached.bin")
+        add("c-readonly", "read-only.bin", readonly=True)
+        for key, kind in [("d-doc", "document"), ("e-sheet", "spreadsheet"), ("f-slide", "presentation"), ("g-form", "form")]: add(key, key, kind=kind)
+        add("h-link", "Target shortcut", kind="shortcut", target="target")
+        add("i-broken", "Inaccessible shortcut", kind="shortcut", target="bob-only")
+        add("j-empty", "Empty folder", kind="folder")
+        add("k-page", "Page boundary", kind="folder")
+        for index in range(51): add(f"page-{index:03}", f"boundary-{index:03}.bin", parent="k-page")
+        add("target", "target.bin", parent="", readonly=True)
+        if identity == "bob": add("bob-only", "Private Bob target", parent="")
+        for index in range(65): add(f"z-{index:03}", f"paged-{index:03}.bin")
+        add("team", "Workspace team", parent="", kind="folder")
+        add("team-two", "Workspace team-two", parent="", kind="folder")
+        add("team-child", "Team nested folder", parent="team", kind="folder", readonly=True)
+        add("team-file", "team-file.bin", parent="team-child", readonly=True)
+        shared = add("shared-folder", "Shared project", parent="", kind="folder", readonly=True)
+        shared["access"]["shared_with_me"] = True
+        add("shared-child", "Shared nested folder", parent="shared-folder", kind="folder", readonly=True)
+        add("shared-file", "shared-file.bin", parent="shared-child", readonly=True)
+        (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
+        return None
+    if action == "files-shrink":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        records["page-050"]["trashed"] = True
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(records)); partial.replace(path)
+        return None
+    if action == "marker":
+        assert value["name"] in {"partial-shared", "fail-shared", "fail-drives", "lost-membership", "native-mismatch", "denied-scope-shared-folder", "fail-list-alice"}
+        marker = ROOT / value["name"]
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "opened":
+        path = ROOT / "opened.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    if action == "network":
+        path = ROOT / "network"
+        return path.read_text().splitlines() if path.exists() else []
+    if action == "mount":
+        fixture.request(ROOT, {"Mount": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted")
+    if action == "readonly-write":
+        path = ROOT / f"{identity}-drive/read-only.bin"
+        before = path.read_bytes()
+        try:
+            with path.open("wb") as destination: destination.write(b"must be refused")
+        except OSError as error:
+            assert path.read_bytes() == before
+            return {"errno": error.errno}
+        raise AssertionError("Read-only file accepted a write")
+    if action == "read-file":
+        path = ROOT / f"{identity}-drive" / value["path"]
+        try: return {"bytes": list(path.read_bytes())}
+        except OSError as error: return {"errno": error.errno}
+    if action == "edit-pinned-offline":
+        entry_id = "a-file"
+        account = fixture.wait_account(ROOT, identity, lambda a: a["work_offline"] and not a["checking"])
+        assert any(pin["entry_id"] == entry_id and isinstance(pin["state"], dict) and "Available" in pin["state"] for pin in account["pins"])
+        destination = ROOT / f"{identity}-drive/ordinary.bin"
+        contents = b"pinned offline edit awaiting upload\x00\xff"
+        with destination.open("wb") as saved:
+            saved.write(contents)
+            saved.flush()
+            os.fsync(saved.fileno())
+        account = fixture.wait_account(ROOT, identity, lambda a: any(upload["entry_id"] == entry_id and upload["state"] != "Uploaded" for upload in a["uploads"]))
+        assert any(pin["entry_id"] == entry_id and isinstance(pin["state"], dict) and "Available" in pin["state"] for pin in account["pins"])
+        assert destination.read_bytes() == contents
+        return account
     if action == "desktop":
         desktop_input.update(appearance=value.get("appearance"), accent=value.get("accent"))
         for key, setting in desktop_values().items():
@@ -251,6 +342,11 @@ def command(value):
         fixture.request(ROOT, {"Connect": {"reconnect": None}})
         return fixture.until("connected " + identity, lambda: next((a for a in fixture.request(ROOT)["accounts"]
                              if a["identity"]["id"] == identity), None))
+    if action == "activate-files":
+        fixture.request(ROOT, {"SetPaused": {"account_id": identity, "paused": True}})
+        fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
+                        "cache_bytes": 1024 ** 3, "accept_deletion": True}})
+        return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted" and not a["checking"])
     if action == "activate":
         fixture.request(ROOT, {"Activate": {"account_id": identity, "mount_path": str(ROOT / f"{identity}-drive"),
                         "cache_bytes": 1024 ** 3, "accept_deletion": True}})

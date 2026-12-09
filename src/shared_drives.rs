@@ -45,7 +45,7 @@ fn drive_basename(drive: &SharedDrive) -> String {
 
 const MEMBERSHIP_UNAVAILABLE: &str = "Membership unavailable; last-known files and pending saves retained";
 
-pub(super) fn containing_drive<'a>(account: &'a Account, id: &str) -> Option<&'a SharedDrive> {
+pub(crate) fn containing_drive<'a>(account: &'a Account, id: &str) -> Option<&'a SharedDrive> {
     let mut pending = vec![id];
     let mut visited = HashSet::new();
     while let Some(id) = pending.pop() {

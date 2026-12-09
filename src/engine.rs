@@ -8,9 +8,9 @@ mod stream;
 #[path = "uploads.rs"]
 mod uploads;
 #[path = "discovery.rs"]
-mod discovery;
+pub(crate) mod discovery;
 #[path = "shared_drives.rs"]
-mod shared_drives;
+pub(crate) mod shared_drives;
 #[path = "conflicts.rs"]
 mod conflicts;
 #[path = "deletion_conflicts.rs"]

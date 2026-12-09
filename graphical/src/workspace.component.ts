@@ -8,16 +8,17 @@ import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { SetupComponent } from './setup.component';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
+import { FilesComponent } from './files.component';
 import { AccountActivityComponent } from './account-activity.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
-type Route = 'accounts' | 'overview' | 'preferences';
+type Route = 'accounts' | 'overview' | 'files' | 'preferences';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, AppearanceComponent, AccountActivityComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, FilesComponent, AppearanceComponent, AccountActivityComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })

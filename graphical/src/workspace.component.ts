@@ -6,14 +6,15 @@ import { MatDividerModule } from '@angular/material/divider';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent } from './account-health.component';
+import { AccountCacheComponent } from './account-cache.component';
 import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
 
-type Route = 'accounts' | 'overview' | 'preferences';
+type Route = 'accounts' | 'overview' | 'preferences' | 'account-settings';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, AccountHealthComponent, AccountCardComponent, AccountCacheComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })

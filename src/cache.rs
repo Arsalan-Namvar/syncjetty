@@ -151,12 +151,13 @@ impl Engine {
         state.persist()
     }
 
-    fn evict_locked(&self, state: &mut State, account_id: &str, target: u64, exclude: Option<&str>) -> Result<()> {
-        if state.snapshot.disconnect_removals.iter().any(|removal| removal.identity.id == account_id) { return Ok(()); }
+    fn evict_locked(&self, state: &mut State, account_id: &str, target: u64, exclude: Option<&str>) -> Result<u64> {
+        if state.snapshot.disconnect_removals.iter().any(|removal| removal.identity.id == account_id) { return Ok(0); }
         let opened = self.opened_cache_inodes()?;
         let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
         let mut copies = self.copies(account, &opened)?;
         let mut used = copies.iter().filter(|copy| !copy.protected).map(|copy| copy.bytes).sum::<u64>();
+        let mut reclaimed = 0u64;
         copies.sort_unstable_by(|a, b| (a.recency, &a.name).cmp(&(b.recency, &b.name)));
         for copy in copies {
             if used <= target { break; }
@@ -174,20 +175,27 @@ impl Engine {
                 if download.entry_id == copy.entry && current.is_some_and(|entry| content_key(account_id, entry) == copy.name)
                     && matches!(download.state, ContentState::Cached { .. }) { download.state = ContentState::Evicted; }
             }
+            reclaimed = reclaimed.saturating_add(copy.bytes);
             used = used.saturating_sub(copy.bytes);
         }
         fs::File::open(&self.0.cache)?.sync_all()?;
         self.refresh_cache_usage(state)?;
-        state.persist()
+        state.persist()?;
+        Ok(reclaimed)
     }
 
-    pub(super) async fn reclaim_cache(&self, account_id: &str, all: bool) -> Result<()> {
+    pub(super) async fn reclaim_cache(&self, account_id: &str, all: bool) -> Result<String> {
         let _storage = self.0.storage.lock().await;
         let mut state = self.0.state.lock().await;
         let target = if all { 0 } else { state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?.cache_bytes };
-        self.evict_locked(&mut state, account_id, target, None)?;
-        state.snapshot.notice = Some("Cache reclaimed locally; protected and open contents retained. Cloud files unchanged.".into());
-        state.persist()
+        let reclaimed = self.evict_locked(&mut state, account_id, target, None)?;
+        let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
+        let usage = &account.cache_usage;
+        let retained = usage.evictable_bytes.saturating_sub(usage.reclaimable_bytes);
+        let outcome = format!("Account {account_id}: reclaimed {reclaimed} bytes of local copies; retained {retained} bytes in use and {} protected bytes. {} bytes remain eligible for retry. Cloud contents unchanged; no unpinning, account removal, or upload completion.", usage.protected_bytes, usage.reclaimable_bytes);
+        state.snapshot.notice = Some(outcome.clone());
+        state.persist()?;
+        Ok(outcome)
     }
 
     pub(crate) fn enqueue_cache_trim(&self, account: String) {

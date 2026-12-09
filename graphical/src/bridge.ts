@@ -23,6 +23,13 @@ export interface HealthAccount {
   pending_conflicts: number;
   held_operations: number;
   errors: string[];
+  cache_storage: {
+    budget_bytes: string;
+    evictable_bytes: string;
+    protected_bytes: string;
+    reclaimable_bytes: string;
+    retained_in_use_bytes: string;
+  };
   cache_usage?: {
     evictable_bytes: number;
     protected_bytes: number;
@@ -38,6 +45,8 @@ export interface Health {
 
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  setCacheBudget(accountId: string, cacheBytes: string): Promise<void>;
+  cleanCache(accountId: string): Promise<string>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
 }

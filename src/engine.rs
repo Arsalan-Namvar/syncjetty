@@ -364,14 +364,18 @@ impl Engine {
                 account.cache_bytes = cache_bytes;
                 state.persist()?;
                 drop(state);
-                self.reclaim_cache(&account_id, false).await?;
-                return Ok(self.0.state.lock().await.snapshot.clone());
+                let outcome = self.reclaim_cache(&account_id, false).await?;
+                let mut snapshot = self.0.state.lock().await.snapshot.clone();
+                snapshot.notice = Some(outcome);
+                return Ok(snapshot);
             },
             Command::CleanCache { account_id } => {
                 anyhow::ensure!(state.snapshot.accounts.iter().any(|account| account.identity.id == account_id), "Unknown account");
                 drop(state);
-                self.reclaim_cache(&account_id, true).await?;
-                return Ok(self.0.state.lock().await.snapshot.clone());
+                let outcome = self.reclaim_cache(&account_id, true).await?;
+                let mut snapshot = self.0.state.lock().await.snapshot.clone();
+                snapshot.notice = Some(outcome);
+                return Ok(snapshot);
             },
             Command::ResolveShortcut { account_id, entry_id } => {
                 drop(state);

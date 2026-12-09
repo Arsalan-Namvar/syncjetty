@@ -13,6 +13,8 @@ const MAX_ERROR_BYTES: usize = 1024;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Status,
+    SetCacheBudget { account_id: String, cache_bytes: String },
+    CleanCache { account_id: String },
     Legacy { account_id: Option<String>, problem: LegacyProblem },
     Quit,
 }
@@ -56,6 +58,16 @@ struct HealthAccount<'a> {
     held_operations: usize,
     errors: Vec<String>,
     cache_usage: &'a CacheUsage,
+    cache_storage: CacheStorage,
+}
+
+#[derive(Serialize)]
+struct CacheStorage {
+    budget_bytes: String,
+    evictable_bytes: String,
+    protected_bytes: String,
+    reclaimable_bytes: String,
+    retained_in_use_bytes: String,
 }
 
 impl<'a> Health<'a> {
@@ -128,6 +140,13 @@ impl<'a> HealthAccount<'a> {
             // unsafe exposed names. A held scope does not count every child.
             held_operations: account.namespace_changes.len() + account.discovery_holds.len() + unsafe_names,
             errors, cache_usage: &account.cache_usage,
+            cache_storage: CacheStorage {
+                budget_bytes: account.cache_bytes.to_string(),
+                evictable_bytes: account.cache_usage.evictable_bytes.to_string(),
+                protected_bytes: account.cache_usage.protected_bytes.to_string(),
+                reclaimable_bytes: account.cache_usage.reclaimable_bytes.to_string(),
+                retained_in_use_bytes: account.cache_usage.evictable_bytes.saturating_sub(account.cache_usage.reclaimable_bytes).to_string(),
+            },
         }
     }
 }
@@ -147,6 +166,17 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
                 client.request(Command::Snapshot).await?
             };
             Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+        }
+        Request::SetCacheBudget { account_id, cache_bytes } => {
+            ensure!(!cache_bytes.is_empty() && cache_bytes.bytes().all(|byte| byte.is_ascii_digit()), "Enter a whole positive byte count");
+            let cache_bytes = cache_bytes.parse::<u64>().context("Cache budget is too large; maximum is 9223372036854775807 bytes")?;
+            ensure!(cache_bytes > 0 && cache_bytes <= i64::MAX as u64, "Cache budget must be between 1 and 9223372036854775807 bytes");
+            client.request(Command::SetCacheBudget { account_id, cache_bytes }).await?;
+            Ok(serde_json::to_vec(&Success { ok: () })?)
+        }
+        Request::CleanCache { account_id } => {
+            let snapshot = client.request(Command::CleanCache { account_id }).await?;
+            Ok(serde_json::to_vec(&Success { ok: snapshot.notice })?)
         }
         Request::Legacy { account_id, problem } => {
             ensure!(account_id.is_some() || matches!(problem, LegacyProblem::Account), "An account target is required for this legacy problem");

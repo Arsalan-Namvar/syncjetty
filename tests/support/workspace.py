@@ -76,7 +76,10 @@ def command(value):
         return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Unmounted")
     if action in ("offline", "paused"):
         field, operation = ("offline", "SetOffline") if action == "offline" else ("paused", "SetPaused")
-        return fixture.request(ROOT, {operation: {"account_id": identity, field: value["value"]}})
+        snapshot = fixture.request(ROOT, {operation: {"account_id": identity, field: value["value"]}})
+        if action == "offline" and value["value"]:
+            fixture.wait_account(ROOT, identity, lambda a: a["work_offline"] and not a["checking"])
+        return snapshot
     if action == "sync":
         return fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
     if action == "hold":
@@ -91,6 +94,9 @@ def command(value):
         except AssertionError as error:
             assert "Reconnect this account" in str(error), error
         return fixture.wait_account(ROOT, identity, lambda a: a["needs_reconnect"])
+    if action == "hydrate":
+        assert (ROOT / f"{identity}-drive/file.bin").read_bytes() == b"baseline"
+        return None
     if action == "save":
         destination = ROOT / f"{identity}-drive/file.bin"
         with destination.open("wb") as saved:

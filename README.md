@@ -45,6 +45,15 @@ SYNCJETTY_WORKSPACE_BACKEND=x11 pnpm --dir graphical acceptance
 
 This explicitly requires the requested real desktop backend, native AT-SPI and FUSE; missing prerequisites fail rather than count as a pass. Each run uses private state, controlled Google/credential adapters and owned D-Bus services, real daemon IPC and mounted local saves. Captures and public-state evidence remain in the printed private temporary directory. X11 through XWayland is not standalone Xorg evidence. Appearance capture controls the runtime light/dark input; desktop-provider integration and persistent preferences belong to the separate appearance slice. This is source-built application acceptance, not package installation or live Google acceptance.
 
+If the host session refuses FUSE mounting but permits unprivileged user namespaces, run the same acceptance in a private user/mount/PID namespace. This retains the current UID and grants capabilities only inside that namespace, without changing host permissions. The private procfs also confines fixture-process cleanup to its own children:
+
+```sh
+unshare --user --map-current-user --mount --keep-caps --pid --fork --mount-proc \
+  env SYNCJETTY_WORKSPACE_BACKEND=wayland pnpm --dir graphical acceptance
+unshare --user --map-current-user --mount --keep-caps --pid --fork --mount-proc \
+  env SYNCJETTY_WORKSPACE_BACKEND=x11 pnpm --dir graphical acceptance
+```
+
 When FUSE mounting is refused, `pnpm --dir graphical acceptance --unmounted-diagnostics` explicitly exercises the remaining real-window and daemon behavior, including the mount error. It is labelled diagnostic-only and never establishes mounted-save, pending-upload, or conflict acceptance. The default command still fails when a required prerequisite is unavailable.
 
 ## GTK file-manager devices

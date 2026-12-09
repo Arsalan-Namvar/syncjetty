@@ -32,7 +32,11 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
     await page.getByRole('dialog').waitFor();
     await until('Final confirmation must focus Cancel', () => button('Cancel final confirmation').evaluate(node => document.activeElement === node));
   }
-  async function confirm() { await button('Confirm disconnect this account').click(); }
+  async function confirm() {
+    await button('Confirm disconnect this account').click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByRole('progressbar', { name: 'Reviewing disconnect operation' }).waitFor({ state: 'hidden' });
+  }
   async function returnedToAccount(id) {
     await page.waitForFunction(expectedId => {
       const selected = document.querySelector('[data-selected-account-id]');

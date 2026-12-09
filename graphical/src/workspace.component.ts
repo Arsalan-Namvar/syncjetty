@@ -22,7 +22,7 @@ export class WorkspaceComponent {
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
   readonly heading = viewChild<ElementRef<HTMLHeadingElement>>('workspaceHeading');
-  readonly disconnectAction = viewChild<ElementRef<HTMLButtonElement>>('disconnectAction');
+  readonly disconnectAction = viewChild('disconnectAction', { read: ElementRef<HTMLButtonElement> });
   readonly health = signal<Health | null>(null);
   readonly refreshing = signal(false);
   readonly statusError = signal<string | null>(null);

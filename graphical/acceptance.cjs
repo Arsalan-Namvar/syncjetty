@@ -56,7 +56,7 @@ let app;
       return page;
     }
     if (process.argv.includes('--disconnect')) {
-      await require('./disconnect-acceptance.cjs')({ external, launch,
+      await require('./disconnect-acceptance.cjs')({ external, launch, until,
         close: async () => { await app.close(); app = undefined; }, root, backend });
       return;
     }

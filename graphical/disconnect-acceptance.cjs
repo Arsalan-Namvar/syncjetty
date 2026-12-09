@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 
 // Only real accessible controls perform review/export/removal. Setup uses public
 // IPC and mounted writes; failures are external disk/credential adapters.
-module.exports = async function disconnectAcceptance({ external, launch, close, root, backend }) {
+module.exports = async function disconnectAcceptance({ external, launch, close, until, root, backend }) {
   const saved = Buffer.from('durable workspace local save\0\xff', 'latin1');
   const changed = Buffer.from('new retained edit after review\0\xfe', 'latin1');
   let page = await launch();
@@ -30,7 +30,7 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
   async function final() {
     await button('Review final disconnect confirmation').click();
     await page.getByRole('dialog').waitFor();
-    assert(await button('Cancel final confirmation').evaluate(node => document.activeElement === node), 'Final confirmation must focus Cancel');
+    await until('Final confirmation must focus Cancel', () => button('Cancel final confirmation').evaluate(node => document.activeElement === node));
   }
   async function confirm() { await button('Confirm disconnect this account').click(); }
   async function returnedToAccount(id) {

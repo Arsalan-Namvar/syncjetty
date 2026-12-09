@@ -299,7 +299,7 @@ def rendered_menu(host):
     # neither compositor focus nor synthetic keyboard input is required.
     host_command(host, b"reset")
     click(host.pid, "Syncjetty tray")
-    observe(host.pid, "Open graphical settings")
+    observe(host.pid, "Open Syncjetty workspace")
 
 
 def activate_settings(host, backend, env):
@@ -310,11 +310,11 @@ def activate_settings(host, backend, env):
         focus_host(host, backend, env)
         rendered_menu(host)
         host_command(host, b"focus-settings")
-        observe(host.pid, "Open graphical settings")
+        observe(host.pid, "Open Syncjetty workspace")
         target = json.dumps(compositor_window(host.pid, env))
         compositor_dispatch(env, f'hl.dsp.send_shortcut({{ mods = {{}}, key = "Return", window = {target} }})')
     else:
-        click(host.pid, "Open graphical settings")
+        click(host.pid, "Open Syncjetty workspace")
 
 
 def open_account(host, identity):
@@ -418,26 +418,13 @@ def exercise(backend):
         click(host.pid, "Resume background work")
         until("offline independent of resume", lambda: not account(root, "alice")["paused"] and account(root, "alice")["work_offline"])
         assert (root / "alice/file.bin").read_bytes() == SAVED
-        # Actual settings activation/focus and close; daemon/tray survive.
+        # This engine-only harness deliberately has no graphical bundle.
+        # Missing launch infrastructure must be a visible refusal, not fallback
+        # to GTK. Actual Material launch/close/targeting is exercised by the
+        # strict graphical/acceptance.cjs --lifecycle native-host scenario.
         rendered_menu(host)
-        activate_settings(host, backend, env)
-        def settings_window():
-            desktop = Atspi.get_desktop(0)
-            for i in range(desktop.get_child_count()):
-                app = desktop.get_child_at_index(i)
-                for node in walk(app):
-                    if node.get_name() == "Syncjetty Settings":
-                        return app.get_process_id()
-        settings_pid = until("actual graphical settings", settings_window)
-        with settings_activation_rule(settings_pid, backend, env):
-            focus_host(host, backend, env)
-            rendered_menu(host)
-            activate_settings(host, backend, env)
-            assert until("existing settings instance", settings_window) == settings_pid
-            until(f"{backend} existing settings actually focused",
-                  lambda: window_active(settings_pid, backend, env))
-        click(settings_pid, "Close settings")
-        until("settings closed", lambda: not settings_window())
+        click(host.pid, "Open Syncjetty workspace")
+        published_menu("Workspace review could not open")
         assert tray.poll() is None and daemon.poll() is None
         assert (root / "alice/file.bin").read_bytes() == SAVED
         # OpenStorage must really launch the user's default file manager; do not
@@ -551,25 +538,13 @@ def exercise(backend):
         published_menu("Authentication required")
         rendered_menu(host)
         observe(host.pid, "Authentication required")
-        # Account-specific reconnect navigates the real settings window to that
-        # stable identity, including when a different account was selected.
-        rendered_menu(host)
-        activate_settings(host, backend, env)
-        settings_pid = until("actual settings for reconnect", settings_window)
-        click(settings_pid, "bob@example.test")
+        # Reconnect retains the requested account in the public menu and fails
+        # actionably without an installed bundle; no authentication is started.
         open_account(host, "alice")
-        click(host.pid, "Reconnect Google in settings")
-        def selected_alice():
-            for node in accessible(settings_pid):
-                if node.get_description() == "Selected account":
-                    interface = node.get_text_iface()
-                    value = Atspi.Text.get_text(interface, 0, -1) if interface else node.get_name()
-                    return "alice@example.test" in value
-            return False
-        until("reconnect selected Alice rather than Bob", selected_alice)
-        assert until("same real settings instance", settings_window) == settings_pid
-        click(settings_pid, "Close settings")
-        until("reconnect settings closed without stopping tray", lambda: not settings_window())
+        click(host.pid, "Reconnect Google — review account")
+        published_menu("Workspace review could not open")
+        assert account(root, "alice")["needs_reconnect"]
+        assert account(root, "bob")["paused"], "Navigation changed another account"
         # External safe stop proves disconnected state is retained rather than
         # auto-restarting or claiming a stale account is currently healthy.
         request(root, "Quit")
@@ -597,7 +572,7 @@ def exercise(backend):
         assert tray.wait(timeout=15) == 0
         assert daemon.wait(timeout=15) == 0
         assert not os.path.ismount(root / "alice") and not os.path.ismount(root / "bob")
-        print(f"{backend}: observed native menu rendering/action routing, isolated bytes, remote upload, account isolation, pause/offline semantics, actual settings close/focus, busy Quit refusal, authentication and disconnect state", flush=True)
+        print(f"{backend}: observed native menu rendering/action routing, isolated bytes, remote upload, account isolation, pause/offline semantics, missing-workspace refusal, busy Quit refusal, authentication and disconnect state; Material targeting/close belongs to strict graphical lifecycle acceptance", flush=True)
     finally:
         if busy:
             busy.close()

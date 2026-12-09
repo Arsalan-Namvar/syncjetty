@@ -42,7 +42,7 @@ async function button(page, name) { await page.getByRole('button', { name, exact
 let app;
 (async () => {
   try {
-    const env = await external('start');
+    const env = await external('start', process.argv.includes('--lifecycle') ? { lifecycle_engine: engine, graphical: __dirname, electron: require('electron') } : {});
     const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND || 'wayland';
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
@@ -58,6 +58,16 @@ let app;
       const page = await app.firstWindow(); page.setDefaultTimeout(12000);
       page.on('pageerror', error => { throw error; });
       return page;
+    }
+    if (process.argv.includes('--lifecycle')) {
+      assert(!unmounted, 'Lifecycle acceptance requires real mounted FUSE; diagnostics is not a pass');
+      await require('./lifecycle-acceptance.cjs')({ external, launch, until, root, backend,
+        resize: size => app.evaluate(({ BrowserWindow }, dimensions) => BrowserWindow.getAllWindows()[0].setContentSize(...dimensions), size),
+        zoom: factor => app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), factor),
+        nativeAction: label => external('native-workspace-action', { pid: app.process().pid, label }),
+        close: async () => { if (app && app.process().exitCode === null) await app.close(); app = undefined; },
+        nativeClose: async () => { const process = app.process(); await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close()); await until('native controls process closed', () => process.exitCode !== null); app = undefined; } });
+      return;
     }
     if (process.argv.includes('--disconnect')) {
       await require('./disconnect-acceptance.cjs')({ external, launch, until,
@@ -188,6 +198,17 @@ let app;
     else assert(restored.accounts.find(a => a.identity.id === 'bob').paused, 'Restart lost account preference');
     await app.close(); app = undefined;
     console.log(`${unmounted ? 'DIAGNOSTIC ONLY — mounted acceptance NOT PASSED' : 'PASS'} ${backend}: zero/single/four accounts; duplicate-name identity; keyboard navigation; legacy target isolation; changing accounts; checking/auth/offline/paused; native AT-SPI; light/dark; constrained native windows and zoom; stale/reconnect/restart; close preserves daemon.${unmounted ? ' Mount prerequisite refused; no pending-upload/conflict/mounted-byte coverage.' : ' Real pending upload/conflict and mounted durable save verified.'}`);
+  } catch (error) {
+    if (app && app.process().exitCode === null) {
+      try {
+        const page = await app.firstWindow();
+        fs.writeFileSync(path.join(root, 'graphical-failure.html'), await page.content());
+        fs.writeFileSync(path.join(root, 'graphical-failure-visible.txt'), await page.locator('body').innerText());
+        fs.writeFileSync(path.join(root, 'graphical-failure-alerts.json'), JSON.stringify(await page.getByRole('alert').allTextContents(), null, 2));
+        await page.screenshot({ path: path.join(root, 'graphical-failure.png'), fullPage: true });
+      } catch (captureError) { console.error('Failure evidence capture unavailable:', captureError); }
+    }
+    throw error;
   } finally {
     if (app) await app.close();
     fixture.stdin.end();

@@ -127,8 +127,15 @@ export interface Preferences {
   load_error: string | null;
 }
 
+export interface Startup { enabled: boolean; unit_state: string; active_state: string }
+export interface NavigationTarget { id: number; accountId: string | null; problem: string; entryId: string | null }
+
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  startup(): Promise<Startup>;
+  setStartup(enabled: boolean): Promise<Startup>;
+  onNavigation(callback: (target: NavigationTarget) => void): () => void;
+  navigationDone(id: number, error: string | null): Promise<void>;
   setCacheBudget(accountId: string, cacheBytes: string): Promise<void>;
   cleanCache(accountId: string): Promise<string>;
   pending(accountId: string, offset: number, selected: PendingTarget | null, exceptionOffset: number): Promise<PendingPage>;
@@ -136,7 +143,7 @@ export interface WorkspaceBridge {
   files(accountId: string, folderId: string, offset: number, browse: boolean, more: boolean): Promise<Files>;
   fileAction(accountId: string, entryId: string, operation: FileOperation): Promise<string | null>;
   connect(): Promise<{ operation_id: string; health: Health }>;
-  cancelSetup(): Promise<Health>;
+  cancelSetup(operationId?: string): Promise<Health>;
   activate(accountId: string, mountPath: string, cacheValue: string, cacheUnit: string, acceptDeletion: boolean): Promise<Health>;
   preferences(): Promise<Preferences>;
   savePreferences(choices: PreferenceChoices): Promise<Preferences>;

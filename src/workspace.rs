@@ -28,6 +28,8 @@ enum Request {
     CancelSetup { operation_id: String },
     Activate { account_id: String, mount_path: std::path::PathBuf, cache_value: String, cache_unit: CacheUnit, accept_deletion: bool },
     Preferences,
+    Startup,
+    SetStartup { enabled: bool },
     SavePreferences { choices: Choices },
     SetPaused { account_id: String, paused: bool },
     SetOffline { account_id: String, offline: bool },
@@ -684,6 +686,34 @@ impl Preferences {
     }
 }
 
+#[derive(Serialize)]
+struct Startup {
+    enabled: bool,
+    unit_state: String,
+    active_state: String,
+}
+
+async fn user_service(arguments: &[&str]) -> Result<String> {
+    let mut command = tokio::process::Command::new("systemctl");
+    command.arg("--user").args(arguments).stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(8), command.output()).await
+        .context("User-service manager timed out; retry after restoring the user session")?
+        .context("Could not run systemctl; install systemd and the supported syncjetty.service user unit")?;
+    ensure!(output.status.success(), "User-service request failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    Ok(String::from_utf8(output.stdout).context("Invalid user-service response")?)
+}
+
+async fn startup() -> Result<Startup> {
+    let output = user_service(&["show", "syncjetty.service", "--property=LoadState,UnitFileState,ActiveState,FragmentPath"]).await?;
+    let properties: HashMap<_, _> = output.lines().filter_map(|line| line.split_once('=')).collect();
+    ensure!(properties.get("LoadState") == Some(&"loaded") && properties.get("FragmentPath").is_some_and(|path| !path.is_empty()),
+        "Login startup unavailable: install the supported syncjetty.service user unit, then reload the user-service manager and retry. The engine was not started or stopped");
+    let unit_state = *properties.get("UnitFileState").context("User-service manager did not report login-startup state")?;
+    ensure!(matches!(unit_state, "enabled" | "disabled"), "Login startup is {unit_state}; restore the supported installable user unit before changing startup");
+    Ok(Startup { enabled: unit_state == "enabled", unit_state: unit_state.into(),
+        active_state: properties.get("ActiveState").context("User-service manager did not report running state")?.to_string() })
+}
+
 async fn dispatch(client: &Client, request: Request, startup_attempted: &mut bool, preferences: &mut Preferences) -> Result<Vec<u8>> {
     match request {
         Request::Pending { account_id, offset, selected, exception_offset } => {
@@ -697,6 +727,16 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             let command = recovery_command(account, &target, operation, reviewed, value)?;
             let snapshot = client.request(command).await?;
             Ok(serde_json::to_vec(&Success { ok: &snapshot.notice })?)
+        }
+        Request::Startup => Ok(serde_json::to_vec(&Success { ok: startup().await? })?),
+        Request::SetStartup { enabled } => {
+            // Startup opt-in is the user service's durable enablement, not a
+            // second preference bit that can disagree with systemd. Never --now.
+            startup().await?;
+            user_service(&[if enabled { "enable" } else { "disable" }, "syncjetty.service"]).await?;
+            let state = startup().await?;
+            ensure!(state.enabled == enabled, "Login-startup change was not confirmed by the user-service manager; refresh and retry. No engine start/stop was requested");
+            Ok(serde_json::to_vec(&Success { ok: state })?)
         }
         Request::Preferences => Ok(serde_json::to_vec(&Success { ok: preferences.view().await? })?),
         Request::SavePreferences { choices } => {
@@ -885,12 +925,49 @@ pub async fn bridge(client: Client) -> Result<()> {
     }
 }
 
-/// Explicit staged graphical entry. Default settings/tray/notification routing
-/// remains unchanged until the coordinated migration cutover.
+/// Explicit staged graphical entry. Normal settings remains a separate route
+/// until coordinated cutover; tray/notification review uses this workspace.
 pub fn launch() -> Result<()> {
+    launch_targeted(None, "account".into(), None)
+}
+
+pub fn launch_targeted(account: Option<String>, problem: String, entry: Option<String>) -> Result<()> {
+    use std::{io::Read, os::unix::{fs::MetadataExt, net::UnixListener}, time::{Duration, Instant}};
     let engine = std::env::current_exe().context("Locate the Syncjetty engine")?;
     let bundle = engine.parent().context("Locate installed graphical bundle")?
         .join("syncjetty-workspace/syncjetty-workspace");
-    let error = std::process::Command::new(&bundle).arg("--engine").arg(&engine).exec();
-    Err(error).with_context(|| format!("Launch graphical workspace at {}. Install the graphical bundle alongside syncjetty; for source development follow README's explicit frontend launch command", bundle.display()))
+    let root = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("A private login runtime is required to acknowledge workspace navigation")?);
+    let metadata = std::fs::symlink_metadata(&root)?;
+    ensure!(root.is_absolute() && metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        "Workspace navigation requires a private runtime directory owned by this user");
+    let receipt = root.join(format!("syncjetty-route-{:016x}.sock", rand::random::<u64>()));
+    let listener = UnixListener::bind(&receipt)?;
+    listener.set_nonblocking(true)?;
+    let result = (|| -> Result<()> {
+        let mut command = std::process::Command::new(&bundle);
+        command.arg("--engine").arg(&engine).arg("--route-receipt").arg(&receipt).arg("--problem").arg(&problem);
+        if let Some(account) = account { command.arg("--account").arg(account); }
+        if let Some(entry) = entry { command.arg("--entry").arg(entry); }
+        let mut child = command.spawn().with_context(|| format!("Launch graphical workspace at {}; install the graphical bundle alongside syncjetty", bundle.display()))?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let result = loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    let mut response = String::new();
+                    stream.take(16384).read_to_string(&mut response)?;
+                    break if response == "ok" { Ok(()) } else { Err(anyhow::anyhow!("Workspace navigation refused: {response}. Open All accounts, refresh connection and select the affected account; no recovery choice was executed")) };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => break Err(error.into()),
+            }
+            if let Some(status) = child.try_wait()? { if !status.success() { break Err(anyhow::anyhow!("Workspace launcher failed: {status}; install the graphical bundle and check display access")); } }
+            if Instant::now() >= deadline { break Err(anyhow::anyhow!("Workspace did not acknowledge the selected review; check display/connection and open Syncjetty workspace manually")); }
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        std::thread::spawn(move || { let _ = child.wait(); });
+        result
+    })();
+    let _ = std::fs::remove_file(receipt);
+    result
 }

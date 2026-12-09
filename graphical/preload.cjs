@@ -2,6 +2,15 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   status: () => ipcRenderer.invoke('workspace:status'),
+  startup: () => ipcRenderer.invoke('workspace:startup'),
+  setStartup: enabled => ipcRenderer.invoke('workspace:set-startup', enabled),
+  onNavigation: callback => {
+    const changed = (_event, target) => callback(target);
+    ipcRenderer.on('workspace:navigation', changed);
+    void ipcRenderer.invoke('workspace:navigation-ready');
+    return () => ipcRenderer.removeListener('workspace:navigation', changed);
+  },
+  navigationDone: (id, error) => ipcRenderer.invoke('workspace:navigation-done', id, error),
   setCacheBudget: (accountId, cacheBytes) => ipcRenderer.invoke('workspace:cache-budget', accountId, cacheBytes),
   cleanCache: accountId => ipcRenderer.invoke('workspace:clean-cache', accountId),
   pending: (accountId, offset, selected, exceptionOffset) => ipcRenderer.invoke('workspace:pending', accountId, offset, selected, exceptionOffset),
@@ -9,7 +18,7 @@ contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   files: (accountId, folderId, offset, browse, more) => ipcRenderer.invoke('workspace:files', accountId, folderId, offset, browse, more),
   fileAction: (accountId, entryId, operation) => ipcRenderer.invoke('workspace:file-action', accountId, entryId, operation),
   connect: () => ipcRenderer.invoke('workspace:connect'),
-  cancelSetup: () => ipcRenderer.invoke('workspace:cancel-setup'),
+  cancelSetup: operationId => ipcRenderer.invoke('workspace:cancel-setup', operationId),
   activate: (accountId, mountPath, cacheValue, cacheUnit, acceptDeletion) => ipcRenderer.invoke('workspace:activate', accountId, mountPath, cacheValue, cacheUnit, acceptDeletion),
   preferences: () => ipcRenderer.invoke('workspace:preferences'),
   savePreferences: choices => ipcRenderer.invoke('workspace:save-preferences', choices),

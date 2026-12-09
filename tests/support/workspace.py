@@ -27,6 +27,212 @@ portal = None
 session_bus = None
 portal_owner = None
 desktop_input = {"appearance": None, "accent": None}
+lifecycle_processes = []
+target_launches = []
+service_mode = "disabled"
+notifications = []
+next_notification = 1
+tray_host_control = None
+tray_host_process = None
+notification_windows = {}
+notification_types = None
+
+
+def native_click(pid, name, contains=False, window_title=''):
+    driver = '''import gi,sys,time
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+pid=int(sys.argv[1]); label=sys.argv[2]; contains=sys.argv[3]=="True"
+window_title=sys.argv[4]
+deadline=time.monotonic()+6
+observed=[]
+roles={Atspi.Role.PUSH_BUTTON, Atspi.Role.TOGGLE_BUTTON, Atspi.Role.MENU_ITEM, Atspi.Role.CHECK_MENU_ITEM, Atspi.Role.RADIO_MENU_ITEM}
+while time.monotonic()<deadline:
+    desktop=Atspi.get_desktop(0)
+    for index in range(desktop.get_child_count()):
+        application=desktop.get_child_at_index(index)
+        if application is not None and application.get_process_id()==pid:
+            application.set_cache_mask(Atspi.Cache.NONE)
+    pending=[desktop]
+    matches=[]
+    observed=[]
+    tree=[]
+    while pending:
+        node=pending.pop()
+        if node is None: continue
+        node.clear_cache()
+        actual_name=node.get_name()
+        role=node.get_role()
+        showing=node.get_state_set().contains(Atspi.StateType.SHOWING)
+        if node.get_process_id()==pid:
+            count=0
+            names=[]
+            if role in roles:
+                action=node.get_action_iface()
+                count=action.get_n_actions() if action else 0
+                names=[action.get_action_name(index) for index in range(count)]
+            tree.append((actual_name, node.get_role_name(), showing, names))
+            if (label in actual_name if contains else label==actual_name) and showing:
+                observed.append((actual_name, node.get_role_name(), names))
+                if count:
+                    ancestor=node
+                    while window_title and ancestor is not None and ancestor.get_name()!=window_title:
+                        ancestor=ancestor.get_parent()
+                    if not window_title or ancestor is not None: matches.append((node, actual_name, names))
+        pending.extend(node.get_child_at_index(i) for i in range(node.get_child_count()))
+    if len(matches)>1:
+        raise RuntimeError("Ambiguous native action "+label+": "+repr(observed))
+    if matches:
+        node,actual_name,names=matches[0]
+        if node.get_name()!=actual_name or not node.get_state_set().contains(Atspi.StateType.SHOWING):
+            continue
+        print("Activating native control: "+repr((actual_name, node.get_role_name(), names)), flush=True)
+        assert node.get_action_iface().do_action(0), "Native control refused activation: "+label
+        sys.exit(0)
+    time.sleep(.05)
+raise RuntimeError("Native actionable control unavailable: "+label+"; matching visible nodes: "+repr(observed)+"; owned native tree: "+repr(tree))
+'''
+    process = subprocess.Popen([sys.executable, '-c', driver, str(pid), name, str(contains), window_title], env=env, stdout=log, stderr=log)
+    fixture.until("native desktop control activated: " + name, lambda: process.poll() is not None)
+    assert process.returncode == 0, "Native action failed; inspect fixture.log"
+
+
+def lifecycle_services(value):
+    global notification_types
+    import shutil
+    import gi
+    gi.require_version('Gtk', '4.0')
+    from gi.repository import Gtk
+    backend = os.environ.get("SYNCJETTY_WORKSPACE_BACKEND", "wayland")
+    assert backend in ("wayland", "x11"), "Unsupported native acceptance backend"
+    env["GDK_BACKEND"] = backend
+    # Native fixture windows must use the owned session/accessibility buses,
+    # never the observer process's original desktop service environment.
+    os.environ.update(env)
+    Gtk.init()
+    notification_types = Gtk
+    unit = ROOT / "config/systemd/user/syncjetty.service"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text('[Unit]\nDescription=Private acceptance unit\n[Service]\nExecStart=/never-start-this-fixture\n[Install]\nWantedBy=default.target\n')
+    unrelated = unit.parent / "unrelated.service"
+    unrelated.write_text("private isolation sentinel\n")
+    shutil.copyfile(value["lifecycle_engine"], binary / "syncjetty")
+    (binary / "syncjetty").chmod(0o700)
+    bundle = binary / "syncjetty-workspace"
+    bundle.mkdir()
+    launcher = bundle / "syncjetty-workspace"
+    import shlex
+    launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(value["electron"]) + ' ' + shlex.quote(value["graphical"]) + ' --force-renderer-accessibility --ozone-platform=' + os.environ.get("SYNCJETTY_WORKSPACE_BACKEND", "wayland") + ' "$@"\n')
+    launcher.chmod(0o700)
+    # systemctl normally talks directly to $XDG_RUNTIME_DIR/systemd/private;
+    # use its supported bus route to reach this owned manager, not the desktop.
+    env["SYSTEMCTL_FORCE_BUS"] = "1"
+    manager = fixture.Gio.DBusNodeInfo.new_for_xml('''<node><interface name="org.freedesktop.systemd1.Manager">
+      <method name="GetUnit"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+      <method name="LoadUnit"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+      <method name="GetUnitFileState"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+      <method name="EnableUnitFiles"><arg type="as" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/><arg type="a(sss)" direction="out"/></method>
+      <method name="DisableUnitFiles"><arg type="as" direction="in"/><arg type="b" direction="in"/><arg type="a(sss)" direction="out"/></method>
+      <method name="EnableUnitFilesWithFlags"><arg type="as" direction="in"/><arg type="t" direction="in"/><arg type="b" direction="out"/><arg type="a(sss)" direction="out"/></method>
+      <method name="DisableUnitFilesWithFlags"><arg type="as" direction="in"/><arg type="t" direction="in"/><arg type="a(sss)" direction="out"/></method>
+      <method name="DisableUnitFilesWithFlagsAndInstallInfo"><arg type="as" direction="in"/><arg type="t" direction="in"/><arg type="b" direction="out"/><arg type="a(sss)" direction="out"/></method>
+      <method name="Reload"/></interface></node>''')
+    enable_methods = ("EnableUnitFiles", "EnableUnitFilesWithFlags")
+    disable_methods = ("DisableUnitFiles", "DisableUnitFilesWithFlags", "DisableUnitFilesWithFlagsAndInstallInfo")
+    def method(connection, sender, path, interface, name, parameters, invocation):
+        global service_mode
+        args = parameters.unpack()
+        with (ROOT / "service-calls.jsonl").open("a") as output: output.write(json.dumps([name, args]) + '\n')
+        if service_mode == "permission" and name in enable_methods + disable_methods:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "controlled permission denied")
+            return
+        if name in ("GetUnit", "LoadUnit"):
+            invocation.return_value(fixture.GLib.Variant("(o)", ("/org/freedesktop/systemd1/unit/syncjetty_2eservice",)))
+        elif name == "GetUnitFileState": invocation.return_value(fixture.GLib.Variant("(s)", ("enabled" if (unit.parent / "default.target.wants/syncjetty.service").is_symlink() else "disabled",)))
+        elif name in enable_methods + disable_methods:
+            # Installed org.freedesktop.systemd1.Manager.xml defines legacy
+            # runtime booleans and newer uint64 flags; this fixture permits
+            # only persistent, non-forced changes to its single owned unit.
+            assert args[0] == ["syncjetty.service"], "Startup must change only the private unit"
+            if "WithFlags" in name:
+                assert args[1] == 0, "Startup must use persistent non-forced user enablement only"
+            else:
+                assert args[1] is False, "Startup must use persistent user enablement only"
+                if name in enable_methods:
+                    assert args[2] is False, "Startup must not force enablement"
+            wants = unit.parent / "default.target.wants"
+            wants.mkdir(exist_ok=True)
+            link = wants / "syncjetty.service"
+            changes = []
+            if name in enable_methods:
+                if not link.is_symlink():
+                    link.symlink_to(unit)
+                    changes.append(("symlink", str(link), str(unit)))
+            elif link.is_symlink():
+                link.unlink()
+                changes.append(("unlink", str(link), ""))
+            carries_install_info = name in enable_methods or name == "DisableUnitFilesWithFlagsAndInstallInfo"
+            invocation.return_value(fixture.GLib.Variant("(ba(sss))", (True, changes)) if carries_install_info else fixture.GLib.Variant("(a(sss))", (changes,)))
+        else: invocation.return_value(None)
+    session_bus.connection.register_object('/org/freedesktop/systemd1', manager.interfaces[0], method, None, None)
+    properties = fixture.Gio.DBusNodeInfo.new_for_xml('''<node><interface name="org.freedesktop.systemd1.Unit"><property name="LoadState" type="s" access="read"/><property name="UnitFileState" type="s" access="read"/><property name="ActiveState" type="s" access="read"/><property name="FragmentPath" type="s" access="read"/></interface></node>''')
+    def property_value(*args):
+        name = args[-1]
+        with (ROOT / "service-calls.jsonl").open("a") as output: output.write(json.dumps(["GetProperty", name]) + '\n')
+        enabled = (unit.parent / "default.target.wants/syncjetty.service").is_symlink()
+        return fixture.GLib.Variant("s", {"LoadState": "not-found" if service_mode == "missing" else "loaded", "UnitFileState": "enabled" if enabled else "disabled", "ActiveState": "inactive", "FragmentPath": "" if service_mode == "missing" else str(unit)}[name])
+    session_bus.connection.register_object('/org/freedesktop/systemd1/unit/syncjetty_2eservice', properties.interfaces[0], None, property_value, None)
+    # systemctl show requests GetAll("") to aggregate every unit interface.
+    # Gio's automatic Properties implementation accepts named interfaces only;
+    # implement systemd's aggregate protocol on the owned external adapter.
+    property_info = fixture.Gio.DBusNodeInfo.new_for_xml('''<node><interface name="org.freedesktop.DBus.Properties"><method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method><method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method></interface></node>''')
+    def get_properties(connection, sender, path, interface, name, parameters, invocation):
+        args = parameters.unpack()
+        with (ROOT / "service-calls.jsonl").open("a") as output: output.write(json.dumps([name, args]) + '\n')
+        if args[0] not in ('', 'org.freedesktop.systemd1.Unit'):
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.UnknownInterface', 'Unknown private unit interface: ' + args[0])
+            return
+        names = ('LoadState', 'UnitFileState', 'ActiveState', 'FragmentPath')
+        if name == 'GetAll':
+            invocation.return_value(fixture.GLib.Variant('(a{sv})', ({key: property_value(key) for key in names},)))
+        elif args[1] in names:
+            invocation.return_value(fixture.GLib.Variant('(v)', (property_value(args[1]),)))
+        else:
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.UnknownProperty', 'Unknown private unit property: ' + args[1])
+    session_bus.connection.register_object('/org/freedesktop/systemd1/unit/syncjetty_2eservice', property_info.interfaces[0], get_properties, None, None)
+    session_bus.connection.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', fixture.GLib.Variant('(su)', ('org.freedesktop.systemd1', 4)), None, fixture.Gio.DBusCallFlags.NONE, 1000, None)
+    watcher = fixture.Gio.DBusNodeInfo.new_for_xml('''<node><interface name="org.kde.StatusNotifierWatcher"><method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method><method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method><property name="IsStatusNotifierHostRegistered" type="b" access="read"/><property name="RegisteredStatusNotifierItems" type="as" access="read"/><property name="ProtocolVersion" type="i" access="read"/><signal name="StatusNotifierItemRegistered"><arg type="s"/></signal><signal name="StatusNotifierHostRegistered"/></interface></node>''')
+    def watch(connection, sender, path, interface, name, parameters, invocation):
+        invocation.return_value(None)
+        if name == 'RegisterStatusNotifierItem': connection.emit_signal(None, path, interface, 'StatusNotifierItemRegistered', fixture.GLib.Variant('(s)', ('org.syncjetty.Tray/StatusNotifierItem',)))
+        else: connection.emit_signal(None, path, interface, 'StatusNotifierHostRegistered', None)
+    session_bus.connection.register_object('/StatusNotifierWatcher', watcher.interfaces[0], watch, lambda *args: fixture.GLib.Variant('b', True) if args[-1] == 'IsStatusNotifierHostRegistered' else fixture.GLib.Variant('as', ['org.syncjetty.Tray/StatusNotifierItem']) if args[-1] == 'RegisteredStatusNotifierItems' else fixture.GLib.Variant('i', 0), None)
+    session_bus.connection.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', fixture.GLib.Variant('(su)', ('org.kde.StatusNotifierWatcher', 4)), None, fixture.Gio.DBusCallFlags.NONE, 1000, None)
+    notification_info = fixture.Gio.DBusNodeInfo.new_for_xml('''<node><interface name="org.freedesktop.Notifications"><method name="GetCapabilities"><arg type="as" direction="out"/></method><method name="GetServerInformation"><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method><method name="Notify"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="as" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="out"/></method><signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal><method name="CloseNotification"><arg type="u" direction="in"/></method></interface></node>''')
+    def notify(connection, sender, path, interface, name, parameters, invocation):
+        global next_notification
+        if name == "GetCapabilities": invocation.return_value(fixture.GLib.Variant('(as)', (['actions', 'body'],)))
+        elif name == "GetServerInformation": invocation.return_value(fixture.GLib.Variant('(ssss)', ('private', 'fixture', '1', '1.2')))
+        elif name == "Notify":
+            args = parameters.unpack(); identifier = next_notification; next_notification += 1
+            notifications.append({"id": identifier, "summary": args[3], "body": args[4], "actions": args[5]})
+            Gtk = notification_types
+            window = Gtk.Window(title='Lifecycle desktop notification ' + str(identifier))
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.append(Gtk.Label(label=args[3])); box.append(Gtk.Label(label=args[4], wrap=True))
+            for key, label in zip(args[5][::2], args[5][1::2]):
+                # The shell's default toast activation is not a second copy of
+                # the explicitly advertised action button.
+                button = Gtk.Button(label='Open notification' if key == 'default' else label)
+                button.connect('clicked', lambda _button, key=key, identifier=identifier: connection.emit_signal(None, '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'ActionInvoked', fixture.GLib.Variant('(us)', (identifier, key))))
+                box.append(button)
+            # Delivery must not focus a window and dismiss an active tray menu.
+            # The public notification-action explicitly presents the chosen toast.
+            window.set_child(box); notification_windows[identifier] = window
+            invocation.return_value(fixture.GLib.Variant('(u)', (identifier,)))
+        else: invocation.return_value(None)
+    session_bus.connection.register_object('/org/freedesktop/Notifications', notification_info.interfaces[0], notify, None, None)
+    session_bus.connection.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', fixture.GLib.Variant('(su)', ('org.freedesktop.Notifications', 4)), None, fixture.Gio.DBusCallFlags.NONE, 1000, None)
 
 
 def desktop_values():
@@ -156,15 +362,66 @@ def upload_attempts(identity, entry):
 
 
 def command(value):
-    global daemon, held_cache_file
+    global daemon, held_cache_file, service_mode, tray_host_control, tray_host_process
     action = value["action"]
     identity = value.get("id", "alice")
     if action == "start":
+        if "lifecycle_engine" in value: lifecycle_services(value)
         if "engine" in value:
             bridge_transport(value["engine"])
         if daemon and daemon.poll() is None: return env
         start()
         return env
+    if action == "service-mode":
+        service_mode = value["value"]
+        return None
+    if action == "service-evidence":
+        unit = ROOT / "config/systemd/user"
+        assert (unit / "unrelated.service").read_text() == "private isolation sentinel\n"
+        return {"enabled": (unit / "default.target.wants/syncjetty.service").is_symlink(), "calls": (ROOT / "service-calls.jsonl").read_text() if (ROOT / "service-calls.jsonl").exists() else ""}
+    if action == "lifecycle-tray":
+        process = subprocess.Popen([str(binary / "syncjetty"), "tray"], env=env, stdout=log, stderr=log)
+        lifecycle_processes.append(process)
+        fixture.until("real tray public bus name", lambda: session_bus.connection.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner', fixture.GLib.Variant('(s)', ('org.syncjetty.Tray',)), None, fixture.Gio.DBusCallFlags.NONE, 1000, None).unpack()[0])
+        import socket
+        tray_host_control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        tray_host_control.settimeout(3)
+        tray_host_process = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).with_name('tray_host.py')), str(child.fileno()), str(binary / 'syncjetty')], env=env, stdout=log, stderr=log, pass_fds=(child.fileno(),))
+        child.close(); lifecycle_processes.append(tray_host_process)
+        return None
+    if action == "tray-layout":
+        result = session_bus.connection.call_sync('org.syncjetty.Tray', '/MenuBar', 'com.canonical.dbusmenu', 'GetLayout', fixture.GLib.Variant('(iias)', (0, -1, [])), None, fixture.Gio.DBusCallFlags.NONE, 2000, None).unpack()
+        return result[1]
+    if action == "tray-action":
+        tray_host_control.sendall(b'reset')
+        fixture.until('native host reset response', lambda: select.select([tray_host_control], [], [], 0)[0])
+        assert tray_host_control.recv(256) == b'ok'
+        native_click(tray_host_process.pid, 'Syncjetty tray')
+        if value.get('id'): native_click(tray_host_process.pid, value['id'] + '@example.test', contains=True)
+        native_click(tray_host_process.pid, value['label'])
+        return None
+    if action == "notification-action":
+        assert value['notification'] in notification_windows
+        for identifier, window in notification_windows.items(): window.set_visible(identifier == value['notification'])
+        notification_windows[value['notification']].present()
+        native_click(os.getpid(), 'Review pending work', window_title='Lifecycle desktop notification ' + str(value['notification']))
+        return None
+    if action == "notifications": return notifications
+    if action == "launcher-available":
+        launcher = binary / "syncjetty-workspace/syncjetty-workspace"
+        other = launcher.with_suffix('.disabled')
+        (other if value["value"] else launcher).rename(launcher if value["value"] else other)
+        return None
+    if action == "launch-target":
+        evidence = ROOT / f'target-launch-{len(target_launches)}.log'
+        with evidence.open('wb') as output:
+            process = subprocess.Popen([str(binary / "syncjetty"), 'workspace', '--account', identity, '--problem', value.get('problem', 'account')], env=env, stdout=output, stderr=output)
+        lifecycle_processes.append(process)
+        target_launches.append((process, evidence))
+        return len(target_launches) - 1
+    if action == "launch-result":
+        process, evidence = target_launches[value['launch']]
+        return {"code": process.poll(), "output": evidence.read_text()}
     if action == "files-seed":
         (ROOT / "files-fixture").touch()
         records = {"root": remote_record("root", "My Drive", folder=True)}
@@ -626,6 +883,17 @@ def command(value):
             return names if (any(identity + "@example.test" in name for name in names)
                              and all(name in names for name in value.get("required", []))) else None
         return fixture.until("native selected account accessibility", selected_names)
+    if action == "native-workspace-action":
+        def locate():
+            matches = [node for node in fixture.walk(fixture.Atspi.get_desktop(0))
+                       if node.get_name() == value['label'] and node.get_role() == fixture.Atspi.Role.PUSH_BUTTON
+                       and node.get_state_set().contains(fixture.Atspi.StateType.SHOWING)
+                       and node.get_action_iface() and node.get_action_iface().get_n_actions()]
+            assert len(matches) <= 1, 'Ambiguous frontend native action: ' + value['label']
+            return matches[0] if matches else None
+        node = fixture.until('native frontend action ' + value['label'], locate)
+        assert node.get_action_iface().do_action(0), 'Native frontend action refused'
+        return None
     if action == "native-back":
         node = fixture.until("native All accounts action", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0))
                     if n.get_name() == "All accounts" and n.get_action_iface()), None))
@@ -741,5 +1009,9 @@ finally:
         daemon.send_signal(signal.SIGCONT)
         fixture.request(ROOT, "Quit")
         assert daemon.wait(timeout=8) == 0, "Safe fixture cleanup refused; data retained"
+    for process in lifecycle_processes:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
     fixture.stop_fixture_trays(env)
     log.close()

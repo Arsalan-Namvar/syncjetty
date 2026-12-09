@@ -137,6 +137,15 @@ app.whenReady().then(async () => {
     if (typeof value !== 'string' || value.length === 0 || value.length > 4096) throw new Error('Invalid item/account identity');
     return value;
   };
+  ipcMain.handle('workspace:review-typed-conflict', (event, account_id, entry_id) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    return request({ action: 'review_typed_conflict', account_id, entry_id });
+  });
+  ipcMain.handle('workspace:resolve-typed-conflict', (event, account_id, entry_id, review, choice) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    if (!['KeepEdited', 'DeleteBoth', 'KeepLocal', 'KeepDrive'].includes(choice)) throw new Error('Unsupported conflict choice');
+    return request({ action: 'resolve_typed_conflict', account_id, entry_id, review, choice });
+  });
   ipcMain.handle('workspace:files', (event, account_id, folder_id, offset, browse, more) => {
     trusted(event); identity(account_id); identity(folder_id);
     if (!Number.isSafeInteger(offset) || offset < 0 || typeof browse !== 'boolean' || typeof more !== 'boolean') throw new Error('Invalid inventory request');

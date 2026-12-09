@@ -472,11 +472,11 @@ impl Engine {
                 self.filesystem_delete(&account_id, &entry_id).await.map_err(std::io::Error::from_raw_os_error)?;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
-            Command::ResolveNamespace { account_id, entry_id, remote, keep_local } => {
+            Command::ResolveNamespace { account_id, entry_id, local, remote, keep_local } => {
                 drop(state);
                 let work = _work.as_ref().unwrap().clone();
                 let engine = self.clone();
-                tokio::spawn(async move { let _work = work; engine.resolve_namespace(&account_id, &entry_id, remote, keep_local).await }).await??;
+                tokio::spawn(async move { let _work = work; engine.resolve_namespace(&account_id, &entry_id, local, remote, keep_local).await }).await??;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
             Command::ReviewConflict { account_id, entry_id } => {

@@ -75,6 +75,11 @@ let app;
     await external('suspend', { value: false });
     await visible(page, 'No accounts connected');
     await page.getByRole('button', { name: /Connect Google/ }).waitFor();
+    if (process.argv.includes('--typed-conflicts')) {
+      if (unmounted) throw new Error('Typed conflicts require real FUSE; diagnostics are not acceptance');
+      await require('./typed-conflicts-acceptance.cjs')({ page, app, external, until, root, backend });
+      return;
+    }
     if (process.argv.includes('--pending-work')) {
       await require('./pending-acceptance.cjs')({ page, app, external, until, root, backend });
       return;

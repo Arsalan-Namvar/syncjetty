@@ -295,7 +295,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) async fn resolve_namespace(&self, account_id: &str, id: &str, remote: RemoteFile, keep_local: bool) -> Result<()> {
+    pub(super) async fn resolve_namespace(&self, account_id: &str, id: &str, local: Entry, remote: RemoteFile, keep_local: bool) -> Result<()> {
         let locks = self.account_locks(account_id);
         let _sync = locks.sync.lock().await;
         let credentials = self.write_credentials(account_id).await?;
@@ -310,6 +310,7 @@ impl Engine {
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
         let index = account.namespace_changes.iter().position(|change| change.entry_id == id).context("No pending namespace intent")?;
         anyhow::ensure!(account.namespace_changes[index].desired.is_some(), "Deletion-versus-edit requires a current deletion review and explicit Delete both or Keep edited choice");
+        anyhow::ensure!(account.namespace_changes[index].desired.as_ref() == Some(&local), "Review expired: local namespace changed since review; refresh and choose again");
         anyhow::ensure!(account.namespace_changes[index].observed.as_ref() == Some(&remote), "Review the current namespace conflict first");
         if keep_local {
             let pending = &mut account.namespace_changes[index];

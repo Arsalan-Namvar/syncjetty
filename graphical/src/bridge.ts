@@ -56,6 +56,18 @@ export interface Health {
   notice: string | null;
 }
 
+export interface DisconnectReview {
+  identity: Identity;
+  mount_path: string;
+  mount: MountState;
+  pending_uploads: number;
+  conflicts: number;
+  namespace_changes: number;
+  revision: string;
+  export: { destination: string; manifest_digest: string } | null;
+  removing: boolean;
+}
+
 export interface PendingTarget { kind: string; id: string }
 export interface PendingItem {
   target: PendingTarget; title: string; path: string; requested: string;
@@ -140,6 +152,9 @@ export interface WorkspaceBridge {
   openStorage(accountId: string): Promise<Health>;
   legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
   quit(): Promise<void>;
+  reviewDisconnect(accountId: string): Promise<DisconnectReview>;
+  exportDisconnect(accountId: string, review: string, destination: string): Promise<DisconnectReview>;
+  disconnect(accountId: string, review: string): Promise<void>;
 }
 
 declare global {

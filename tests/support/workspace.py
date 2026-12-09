@@ -21,6 +21,7 @@ ROOT.mkdir(parents=True, exist_ok=True)
 log = (ROOT / "fixture.log").open("wb")
 daemon = None
 windows = []
+busy_handles = {}
 held_cache_file = None
 portal = None
 session_bus = None
@@ -348,6 +349,7 @@ def command(value):
         (ROOT / f"display-name-{identity}").write_text("同じ名前 — Shared account name " + "long identity " * 8)
         records = {"root": remote_record("root", "My Drive", folder=True), "file": remote_record("file", "file.bin"),
                    "demand": remote_record("demand", "demand.bin", contents=b"paused on-demand bytes\x00\xff")}
+        if value.get("namespace"): records["intent"] = remote_record("intent", "intent.bin", b"namespace retained bytes")
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         fixture.request(ROOT, {"Connect": {"reconnect": None}})
         return fixture.until("connected " + identity, lambda: next((a for a in fixture.request(ROOT)["accounts"]
@@ -542,15 +544,42 @@ def command(value):
         return fixture.wait_account(ROOT, identity, lambda a: a["needs_reconnect"])
     if action == "hydrate":
         assert (ROOT / f"{identity}-drive/file.bin").read_bytes() == b"baseline"
+        if value.get("namespace"):
+            assert (ROOT / f"{identity}-drive/intent.bin").read_bytes() == b"namespace retained bytes"
         return fixture.wait_account(ROOT, identity, lambda a: a["cache_usage"]["reclaimable_bytes"] > 0)
     if action == "save":
         destination = ROOT / f"{identity}-drive/file.bin"
         with destination.open("wb") as saved:
-            saved.write(b"durable workspace local save\x00\xff")
+            saved.write(value.get("contents", "durable workspace local save\u0000\u00ff").encode("latin1"))
             saved.flush()
             os.fsync(saved.fileno())
         fixture.wait_account(ROOT, identity, lambda a: bool(a["uploads"]))
-        assert destination.read_bytes() == b"durable workspace local save\x00\xff"
+        assert destination.read_bytes() == value.get("contents", "durable workspace local save\u0000\u00ff").encode("latin1")
+        return None
+    if action == "new-work":
+        with (ROOT / f"{identity}-drive/new-retained.bin").open("wb") as saved:
+            saved.write(b"new retained edit after review\x00\xfe")
+            saved.flush()
+            os.fsync(saved.fileno())
+        return fixture.wait_account(ROOT, identity, lambda a: len(a["uploads"]) > 1)
+    if action == "namespace":
+        (ROOT / f"{identity}-drive/intent.bin").rename(ROOT / f"{identity}-drive/renamed-intent.bin")
+        return fixture.wait_account(ROOT, identity, lambda a: bool(a["namespace_changes"]))
+    if action == "busy":
+        if value["value"]: busy_handles[identity] = (ROOT / f"{identity}-drive/file.bin").open("rb")
+        else: busy_handles.pop(identity).close()
+        return None
+    if action == "disk":
+        for marker in ("low-space", "disk-space-unavailable"):
+            (ROOT / marker).unlink(missing_ok=True)
+        if value["value"]: (ROOT / value["value"]).touch()
+        return None
+    if action == "credentials":
+        return {id: (ROOT / f"credential-{id}").read_text() if (ROOT / f"credential-{id}").exists() else None for id in value["ids"]}
+    if action == "credential-failure":
+        marker = ROOT / "fail-credential-removal"
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
         return None
     if action == "conflict":
         path = ROOT / f"remote-{identity}.json"
@@ -575,6 +604,9 @@ def command(value):
         return fixture.request(ROOT)
     if action == "stop":
         fixture.request(ROOT, "Quit")
+        assert daemon.wait(timeout=8) == 0
+        return None
+    if action == "wait-stopped":
         assert daemon.wait(timeout=8) == 0
         return None
     if action == "a11y":
@@ -693,6 +725,7 @@ try:
                     pass
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
+    for handle in busy_handles.values(): handle.close()
     if held_cache_file: held_cache_file.close()
     preference_directory = ROOT / "config/syncjetty"
     if preference_directory.is_dir(): preference_directory.chmod(0o700)

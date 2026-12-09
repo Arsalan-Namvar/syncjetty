@@ -29,7 +29,7 @@
     <div class="workspace-topline">
       <div>
         <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'account-settings' ? 'Account settings' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : route() === 'account-settings' ? 'Account settings' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
@@ -52,7 +52,9 @@
     @if (health()?.notice; as notice) { <p class="state-note" role="status" aria-live="polite">{{ notice }}</p> }
     @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress in the system browser. Existing accounts remain connected; sign-in does not activate a new drive.</p> }
 
-    @if (route() === 'preferences') {
+    @if (route() === 'disconnect') {
+      @if (selectedIdentity(); as identity) { <sj-disconnect [accountId]="identity.id" (closed)="disconnectClosed($event)" /> }
+    } @else if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
         <mat-card-content>
           <sj-appearance />
@@ -125,7 +127,7 @@ systemctl --user disable syncjetty.service</pre>
             @for (cacheAccount of [account]; track cacheAccount.identity.id) {
               <sj-account-cache [account]="cacheAccount" [stale]="statusError() !== null" (refresh)="refresh()" />
             }
-            <p class="supporting">Mount, authentication, and reviewed disconnect remain available in legacy settings during this staged migration.</p>
+            <p class="supporting">Mount, authentication, and reviewed disconnect are available on Overview. Legacy settings remain available for other account controls.</p>
             <button mat-stroked-button (click)="legacy(account.identity.id, 'account')">Open legacy account controls</button>
           } @else {
           <mat-card appearance="outlined"><mat-card-content>
@@ -135,7 +137,7 @@ systemctl --user disable syncjetty.service</pre>
           <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
-            <p>Browse Files, inspect pending work, and manage cache and protected storage here. Disconnect review remains in the existing settings during this staged migration. Account activity and streamed storage controls above act only on the identified account.</p>
+            <p>Browse Files, inspect pending work, manage cache and protected storage, and review disconnect here. Account activity and streamed storage controls above act only on the identified account.</p>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Files</h3><p>Browse supported storage and open items through your system applications.</p>
@@ -146,8 +148,10 @@ systemctl --user disable syncjetty.service</pre>
                 <button mat-stroked-button (click)="navigate('pending')">Inspect pending work</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Account settings</h3><p>Manage this account’s cache budget and protected storage.</p>
+                <h3>Account settings</h3><p>Manage this account’s cache budget and protected storage, or review disconnect.</p>
                 <button mat-stroked-button (click)="navigate('account-settings')">Manage cache and storage</button>
+                <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Account settings — open legacy controls</button>
+                <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
               </mat-card-content></mat-card>
             </div>
           </section>

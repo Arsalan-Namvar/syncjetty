@@ -49,6 +49,7 @@ fn permitted() -> bool { true }
 struct DesktopDisk(PathBuf);
 impl DiskSpace for DesktopDisk {
     fn available_bytes(&self, _: &Path) -> std::io::Result<u64> {
+        if self.0.join("disk-space-unavailable").exists() { return Err(std::io::Error::other("controlled export destination disk failure")); }
         Ok(if self.0.join("low-space").exists() { 0 } else { 1024 * 1024 * 1024 })
     }
 }

@@ -124,7 +124,7 @@ impl Engine {
 
     fn disconnect_revision(&self, account: &Account, sources: &[Source]) -> Result<String> {
         // Canonical JSON sorts map keys, independent of HashMap iteration order.
-        let value = serde_json::to_value((&account.identity, &account.mount_path, &account.mount_identity, &account.uploads, &account.conflicts, &account.namespace_changes, &account.pending_deletions,
+        let value = serde_json::to_value((&account.identity, &account.mount_path, &account.mount, &account.mount_identity, &account.uploads, &account.conflicts, &account.namespace_changes, &account.pending_deletions,
             sources.iter().map(|source| (&source.name, &source.content.sha256, source.content.bytes)).collect::<Vec<_>>()))?;
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
     }
@@ -149,7 +149,7 @@ impl Engine {
         let resolved = parent_path.join(destination.file_name().unwrap());
         anyhow::ensure!(!resolved.starts_with(fs::canonicalize(&self.0.cache)?), "Export must be outside the private cache");
         let state = self.0.state.lock().await;
-        anyhow::ensure!(!state.snapshot.accounts.iter().any(|account| account.activated && resolved.starts_with(&account.mount_path)), "Export must be outside every streamed drive");
+        anyhow::ensure!(!state.snapshot.accounts.iter().any(|account| account.mount_path.is_absolute() && resolved.starts_with(&account.mount_path)), "Export must be outside every streamed drive");
         drop(state);
         let manifest = DisconnectManifest { identity: account.identity.clone(), revision: review.revision.clone(), contents: sources.iter().map(|source| source.content.clone()).collect(), uploads: account.uploads.iter().filter(|upload| pending(upload) || account.conflicts.iter().any(|conflict| conflict.entry_id == upload.entry_id)).cloned().collect(), conflicts: account.conflicts.clone(), namespace_changes: account.namespace_changes.clone(), pending_deletions: account.pending_deletions.clone() };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;

@@ -15,6 +15,7 @@
           <span>{{ identity.email }}</span>
           <span class="account-id">ID: {{ identity.id }}</span>
           <button mat-button class="nav-button" (click)="navigate('overview')" [attr.aria-current]="route() === 'overview' ? 'page' : null">Overview</button>
+          <button mat-button class="nav-button" (click)="navigate('account-settings')" [attr.aria-current]="route() === 'account-settings' ? 'page' : null">Account settings</button>
           <button mat-button class="nav-button" (click)="navigate('pending')" [attr.aria-current]="route() === 'pending' ? 'page' : null">Pending work</button>
           <button mat-button class="nav-button" (click)="navigate('files')" [attr.aria-current]="route() === 'files' ? 'page' : null">Files</button>
         </section>
@@ -28,7 +29,7 @@
     <div class="workspace-topline">
       <div>
         <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'account-settings' ? 'Account settings' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
@@ -119,6 +120,14 @@ systemctl --user disable syncjetty.service</pre>
             <h2>{{ account.identity.name || account.identity.email }}</h2>
             <p>{{ account.identity.email }}</p><p class="account-id">ID: {{ account.identity.id }}</p>
           </div>
+          @if (route() === 'account-settings') {
+            <sj-account-health [account]="account" [details]="false" (openLegacy)="legacy(account.identity.id, $event)" />
+            @for (cacheAccount of [account]; track cacheAccount.identity.id) {
+              <sj-account-cache [account]="cacheAccount" [stale]="statusError() !== null" (refresh)="refresh()" />
+            }
+            <p class="supporting">Mount, authentication, and reviewed disconnect remain available in legacy settings during this staged migration.</p>
+            <button mat-stroked-button (click)="legacy(account.identity.id, 'account')">Open legacy account controls</button>
+          } @else {
           <mat-card appearance="outlined"><mat-card-content>
             <sj-account-health [account]="account" [details]="true" (openLegacy)="legacy(account.identity.id, $event)" />
             <p class="supporting">A successful metadata check does not mean uploads are cloud-complete.</p>
@@ -126,7 +135,7 @@ systemctl --user disable syncjetty.service</pre>
           <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
-            <p>Browse Files and inspect pending work here. Cache and disconnect review remain in the existing settings during this staged migration. Account activity and streamed storage controls above act only on the identified account.</p>
+            <p>Browse Files, inspect pending work, and manage cache and protected storage here. Disconnect review remains in the existing settings during this staged migration. Account activity and streamed storage controls above act only on the identified account.</p>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Files</h3><p>Browse supported storage and open items through your system applications.</p>
@@ -137,11 +146,12 @@ systemctl --user disable syncjetty.service</pre>
                 <button mat-stroked-button (click)="navigate('pending')">Inspect pending work</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Account settings</h3><p>Review this account’s mount, cache, reconnect, and disconnect controls.</p>
-                <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Account settings — open legacy controls</button>
+                <h3>Account settings</h3><p>Manage this account’s cache budget and protected storage.</p>
+                <button mat-stroked-button (click)="navigate('account-settings')">Manage cache and storage</button>
               </mat-card-content></mat-card>
             </div>
           </section>
+          }
         } @else {
           <section class="failure-banner" aria-labelledby="removed-heading">
             <h2 id="removed-heading">Selected account is no longer connected</h2>

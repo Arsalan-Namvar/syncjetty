@@ -23,6 +23,13 @@ export interface HealthAccount {
   pending_conflicts: number;
   held_operations: number;
   errors: string[];
+  cache_storage: {
+    budget_bytes: string;
+    evictable_bytes: string;
+    protected_bytes: string;
+    reclaimable_bytes: string;
+    retained_in_use_bytes: string;
+  };
   cache_usage?: {
     evictable_bytes: number;
     protected_bytes: number;
@@ -110,6 +117,8 @@ export interface Preferences {
 
 export interface WorkspaceBridge {
   status(): Promise<Health>;
+  setCacheBudget(accountId: string, cacheBytes: string): Promise<void>;
+  cleanCache(accountId: string): Promise<string>;
   pending(accountId: string, offset: number, selected: PendingTarget | null, exceptionOffset: number): Promise<PendingPage>;
   recover(accountId: string, target: PendingTarget, operation: Recovery, reviewed: Record<string, unknown> | null, value: string | null): Promise<string | null>;
   files(accountId: string, folderId: string, offset: number, browse: boolean, more: boolean): Promise<Files>;

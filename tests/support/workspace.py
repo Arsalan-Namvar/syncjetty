@@ -21,6 +21,7 @@ ROOT.mkdir(parents=True, exist_ok=True)
 log = (ROOT / "fixture.log").open("wb")
 daemon = None
 windows = []
+held_cache_file = None
 portal = None
 session_bus = None
 portal_owner = None
@@ -154,7 +155,7 @@ def upload_attempts(identity, entry):
 
 
 def command(value):
-    global daemon
+    global daemon, held_cache_file
     action = value["action"]
     identity = value.get("id", "alice")
     if action == "start":
@@ -471,6 +472,54 @@ def command(value):
     if action == "unmount":
         fixture.request(ROOT, {"Unmount": {"account_id": identity}})
         return fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Unmounted")
+    if action == "cache-seed":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        for entry, contents in {"eligible": b"eligible clean copy", "pinned": b"pinned offline contents", "inuse": b"open local copy", "pending": b"pending baseline", "space": b"uncached low-space contents"}.items():
+            records[entry] = remote_record(entry, entry + ".bin", contents)
+        path.write_text(json.dumps(records))
+        return records
+    if action == "cache-hydrate":
+        for entry, expected in {"file": b"baseline", "eligible": b"eligible clean copy", "pinned": b"pinned offline contents", "inuse": b"open local copy", "pending": b"pending baseline"}.items():
+            assert (ROOT / f"{identity}-drive" / (entry + ".bin")).read_bytes() == expected
+        fixture.request(ROOT, {"PinFile": {"account_id": identity, "entry_id": "pinned", "pinned": True}})
+        return fixture.wait_account(ROOT, identity, lambda a: a["cache_usage"]["reclaimable_bytes"] > 0 and a["cache_usage"]["protected_bytes"] >= len(b"pinned offline contents"))
+    if action == "cache-in-use":
+        if value["value"]:
+            held_cache_file = (ROOT / f"{identity}-drive/inuse.bin").open("rb")
+            assert held_cache_file.read() == b"open local copy"
+        else:
+            held_cache_file.close(); held_cache_file = None
+        return fixture.wait_account(ROOT, identity, lambda a: a["cache_usage"]["evictable_bytes"] - a["cache_usage"]["reclaimable_bytes"] == (15 if value["value"] else 0))
+    if action == "cache-save-pending":
+        destination = ROOT / f"{identity}-drive/pending.bin"
+        with destination.open("wb") as saved:
+            saved.write(b"durable independent pending contents"); saved.flush(); os.fsync(saved.fileno())
+        return fixture.wait_account(ROOT, identity, lambda a: any(u["entry_id"] == "pending" for u in a["uploads"]))
+    if action == "cache-evidence":
+        fixture.wait_account(ROOT, identity, lambda a: a["mount"] == "Mounted")
+        mount = ROOT / f"{identity}-drive"
+        assert (mount / "pinned.bin").read_bytes() == b"pinned offline contents"
+        assert (mount / "pending.bin").read_bytes() == b"durable independent pending contents"
+        assert (mount / "file.bin").read_bytes() == b"durable workspace local save\x00\xff"
+        for entry in value.get("unavailable", []):
+            try: (mount / (entry + ".bin")).read_bytes()
+            except OSError: pass
+            else: raise AssertionError("Evicted copy remained readable offline: " + entry)
+        return json.loads((ROOT / f"remote-{identity}.json").read_text())
+    if action == "low-space":
+        marker = ROOT / "low-space"
+        if value["value"]: marker.touch()
+        else: marker.unlink(missing_ok=True)
+        return None
+    if action == "cache-space-read":
+        try: result = (ROOT / f"{identity}-drive/space.bin").read_bytes()
+        except OSError:
+            assert value["fails"], "Download still failed after restoring disk space"
+            return fixture.wait_account(ROOT, identity, lambda a: any("Failed" in d["state"] for d in a["downloads"]))
+        assert not value["fails"], "Low-space download unexpectedly succeeded"
+        assert result == b"uncached low-space contents"
+        return None
     if action in ("offline", "paused"):
         field, operation = ("offline", "SetOffline") if action == "offline" else ("paused", "SetPaused")
         snapshot = fixture.request(ROOT, {operation: {"account_id": identity, field: value["value"]}})
@@ -493,7 +542,7 @@ def command(value):
         return fixture.wait_account(ROOT, identity, lambda a: a["needs_reconnect"])
     if action == "hydrate":
         assert (ROOT / f"{identity}-drive/file.bin").read_bytes() == b"baseline"
-        return None
+        return fixture.wait_account(ROOT, identity, lambda a: a["cache_usage"]["reclaimable_bytes"] > 0)
     if action == "save":
         destination = ROOT / f"{identity}-drive/file.bin"
         with destination.open("wb") as saved:
@@ -644,6 +693,7 @@ try:
                     pass
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
+    if held_cache_file: held_cache_file.close()
     preference_directory = ROOT / "config/syncjetty"
     if preference_directory.is_dir(): preference_directory.chmod(0o700)
     for handle in handles.values(): os.close(handle)

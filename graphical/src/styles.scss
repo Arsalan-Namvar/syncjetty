@@ -290,6 +290,15 @@ dd { margin: 2px 0 0; overflow-wrap: anywhere; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 
+.cache-card { margin-block: 20px; }
+.cache-card p, .cache-usage dd { overflow-wrap: anywhere; }
+.cache-usage { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 16px; }
+.cache-usage div { padding: 12px; border-radius: 12px; background: var(--mat-sys-surface-container-low); min-width: 0; }
+.cache-usage dt { color: var(--mat-sys-on-surface-variant); }
+.cache-usage dd { margin: 4px 0 0; font-weight: 600; }
+.cache-budget-form { display: flex; flex-wrap: wrap; align-items: start; gap: 12px; margin-top: 24px; }
+.cache-budget-form mat-form-field { flex: 1 1 180px; min-width: 0; max-width: 100%; }
+.cache-clean-review { border: 1px solid var(--mat-sys-outline-variant); border-radius: 16px; padding: 16px; margin-block: 16px; }
 .pending-work, .pending-layout, .pending-list, .pending-detail { min-width: 0; }
 .pending-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-block: 12px; }
 .pending-layout { display: grid; grid-template-columns: minmax(200px, 0.8fr) minmax(0, 1.4fr); gap: 16px; align-items: start; }

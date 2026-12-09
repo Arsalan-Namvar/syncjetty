@@ -46,6 +46,10 @@ let app;
     const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND || 'wayland';
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
+    if (process.argv.includes('--cache')) {
+      await require('./cache-acceptance.cjs')({ external, until, visible, button, launch, backend, root, resize: async size => { await app.evaluate(({ BrowserWindow }, dimensions) => BrowserWindow.getAllWindows()[0].setContentSize(...dimensions), size); } });
+      return;
+    }
     async function launch(dark = false) {
       await external('desktop', { appearance: dark ? 1 : 2, accent: null });
       app = await electron.launch({ args: [__dirname, '--engine', engine, '--ozone-platform=' + backend,
@@ -107,7 +111,7 @@ let app;
     await visible(page, 'Last successful');
     await external('offline', { id: 'alice', value: true });
     const before = await external('snapshot');
-    await page.getByRole('button', { name: /Account settings/ }).click();
+    await page.getByRole('button', { name: 'Files — open legacy account controls', exact: true }).click();
     await external('legacy', { id: 'bob' });
     const after = await external('snapshot');
     assert.deepEqual(after.accounts, before.accounts, 'Opening targeted controls changed engine state');

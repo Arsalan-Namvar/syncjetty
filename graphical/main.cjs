@@ -112,6 +112,17 @@ function trusted(event) {
 app.whenReady().then(async () => {
   if (!ownsPreferences) return;
   ipcMain.handle('workspace:status', event => { trusted(event); return request({ action: 'status' }); });
+  ipcMain.handle('workspace:cache-budget', (event, account_id, cache_bytes) => {
+    trusted(event);
+    if (typeof account_id !== 'string' || account_id.length > 4096) throw new Error('Invalid account identity');
+    if (typeof cache_bytes !== 'string' || cache_bytes.length > 19) throw new Error('Invalid cache budget; maximum is 9223372036854775807 bytes');
+    return request({ action: 'set_cache_budget', account_id, cache_bytes });
+  });
+  ipcMain.handle('workspace:clean-cache', (event, account_id) => {
+    trusted(event);
+    if (typeof account_id !== 'string' || account_id.length > 4096) throw new Error('Invalid account identity');
+    return request({ action: 'clean_cache', account_id });
+  });
   ipcMain.handle('workspace:pending', (event, account_id, offset, selected, exception_offset) => {
     trusted(event);
     if (typeof account_id !== 'string' || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(exception_offset) || exception_offset < 0) throw new Error('Invalid pending-work request');

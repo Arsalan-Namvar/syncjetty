@@ -68,11 +68,24 @@ export interface DisconnectReview {
   removing: boolean;
 }
 
+export interface ConflictEntry {
+  id: string; name: string; mime_type: string; parents: string[];
+  size: string | null; modified_time: string | null; version: string | null; content_revision: string | null;
+  access: { shared_with_me: boolean; owners: string[]; can_edit: boolean; can_add_children: boolean } | null;
+  shortcut: null;
+}
+export type ConflictChoice = 'KeepLocal' | 'KeepDrive' | 'KeepBoth';
+export interface ConflictReview {
+  local: ConflictEntry; local_generation: number; local_digest: string;
+  remote: { entry: ConflictEntry; revision: string; can_edit: boolean; can_add_children: boolean };
+}
+
 export interface PendingTarget { kind: string; id: string }
 export interface PendingItem {
   target: PendingTarget; title: string; path: string; requested: string;
   state: string; retained: string; explanation: string; actions: string[];
   entry: Record<string, unknown> | null;
+  conflict_review: ConflictReview | null; conflict_choices: ConflictChoice[];
   exceptions: { entry_id: string; reason: string }[]; exception_count: number;
 }
 export interface PendingPage {
@@ -121,6 +134,18 @@ export interface Files {
   notice: string | null;
 }
 
+export interface SearchAccount {
+  account_id: string; email: string; status: string;
+  discovery_scopes: { location: string; state: Files['state']; incomplete: boolean; last_success: number | null }[];
+  total_scopes: number;
+}
+export interface SearchItem {
+  account_id: string; account_email: string; entry_id: string; name: string;
+  location: string; kind: string; status: string;
+  can_open: boolean; can_reveal: boolean; can_pin: boolean; pinned: boolean; shortcut: boolean;
+}
+export interface SearchPage { accounts: SearchAccount[]; entries: SearchItem[]; offset: number; total: number; notice: string | null }
+
 export type Appearance = 'system' | 'light' | 'dark';
 export type Accent = 'indigo' | 'blue' | 'teal' | 'green' | 'rose' | 'amber';
 export interface PreferenceChoices {
@@ -143,7 +168,10 @@ export interface WorkspaceBridge {
   cleanCache(accountId: string): Promise<string>;
   pending(accountId: string, offset: number, selected: PendingTarget | null, exceptionOffset: number): Promise<PendingPage>;
   recover(accountId: string, target: PendingTarget, operation: Recovery, reviewed: Record<string, unknown> | null, value: string | null): Promise<string | null>;
+  reviewConflict(accountId: string, entryId: string): Promise<ConflictReview>;
+  resolveConflict(accountId: string, entryId: string, review: ConflictReview, choice: ConflictChoice): Promise<string | null>;
   files(accountId: string, folderId: string, offset: number, browse: boolean, more: boolean): Promise<Files>;
+  search(accountId: string | null, query: string, offset: number): Promise<SearchPage>;
   fileAction(accountId: string, entryId: string, operation: FileOperation): Promise<string | null>;
   connect(): Promise<{ operation_id: string; health: Health }>;
   cancelSetup(): Promise<Health>;

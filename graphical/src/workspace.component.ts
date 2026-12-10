@@ -7,7 +7,7 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { SetupComponent } from './setup.component';
 import { AccountCardComponent } from './account-card.component';
-import { AccountHealthComponent } from './account-health.component';
+import { AccountHealthComponent, PendingCategory } from './account-health.component';
 import { DisconnectComponent } from './disconnect.component';
 import { AccountCacheComponent } from './account-cache.component';
 import { FilesComponent } from './files.component';
@@ -47,10 +47,16 @@ export class WorkspaceComponent {
   readonly startupBusy = signal(false);
   readonly startupMessage = signal<string | null>(null);
   readonly pendingTarget = signal<PendingTarget | null>(null);
+  readonly pendingCategory = signal<{ kind: PendingCategory; count: number } | null>(null);
   readonly recoveryContext = signal<{ kind: 'download' | 'shared-drives'; entryId: string | null } | null>(null);
   readonly navigationId = signal<number | null>(null);
   readonly preferences = inject(AppearancePreferences);
   readonly accounts = computed(() => this.health()?.accounts ?? []);
+  readonly pendingTotal = computed(() => {
+    const health = this.health();
+    return health === null ? null : health.accounts.reduce((total, account) =>
+      total + account.pending_uploads + account.pending_conflicts + account.held_operations, 0);
+  });
   readonly selected = computed(() => this.accounts().find(account => account.identity.id === this.selection()?.id) ?? null);
   readonly selectedIdentity = computed(() => this.selected()?.identity ?? this.selection());
   readonly pageCount = computed(() => Math.max(1, Math.ceil(this.accounts().length / 4)));
@@ -62,6 +68,7 @@ export class WorkspaceComponent {
   private focusFrame: number | undefined;
   private disposed = false;
   private navigationReview: number | null = null;
+  private categoryRequest = 0;
 
   constructor() {
     this.destroyRef.onDestroy(() => {
@@ -97,10 +104,7 @@ export class WorkspaceComponent {
           control?.focus({ preventScroll: true });
         }, { injector: this.injector });
       }
-      this.health.set(health);
-      this.fetchedAt.set(new Date());
-      this.statusError.set(null);
-      if (this.page() >= this.pageCount()) this.page.set(this.pageCount() - 1);
+      this.adoptHealth(health);
     } catch (error: unknown) {
       if (!this.disposed) this.statusError.set(this.errorMessage(error));
     } finally {
@@ -111,11 +115,20 @@ export class WorkspaceComponent {
     }
   }
 
+  adoptHealth(health: Health): void {
+    this.health.set(health);
+    this.fetchedAt.set(new Date());
+    this.statusError.set(null);
+    if (this.page() >= this.pageCount()) this.page.set(this.pageCount() - 1);
+  }
+
   navigate(route: Route, focusAction?: 'reconnect'): void {
+    ++this.categoryRequest;
     this.recoveryContext.set(null);
     this.route.set(route);
     if (route === 'overview') void this.refresh();
     if (route === 'preferences') void this.refreshStartup();
+    this.pendingCategory.set(null);
     if (route !== 'pending') this.pendingTarget.set(null);
     this.focusWorkspace(focusAction);
   }
@@ -169,6 +182,14 @@ export class WorkspaceComponent {
     if (destination === 'pending') this.pendingTarget.set(null);
     this.navigate(destination === 'authentication' ? 'overview' : destination, destination === 'authentication' ? 'reconnect' : undefined);
   }
+
+  inspectPending(identity: Identity, category: PendingCategory): void {
+    this.openDestination(identity, 'pending');
+    const account = this.selected();
+    const count = account ? category === 'upload' ? account.pending_uploads : category === 'conflict' ? account.pending_conflicts : account.held_operations : 0;
+    this.pendingCategory.set({ kind: category, count });
+    this.navigationId.set(-this.categoryRequest);
+  }
   async refreshStartup(enabled?: boolean): Promise<void> {
     if (this.startupBusy()) return;
     this.startupBusy.set(true); this.startupError.set(null); this.startupMessage.set(null);
@@ -187,7 +208,7 @@ export class WorkspaceComponent {
     try {
       if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open setup dialog, then retry this review. Pending Google sign-in was not cancelled.');
       const health = await window.syncjetty.status();
-      this.health.set(health); this.fetchedAt.set(new Date()); this.statusError.set(null);
+      this.adoptHealth(health);
       if (!target.accountId) {
         this.selection.set(null); this.navigate('accounts');
       } else {
@@ -236,7 +257,7 @@ export class WorkspaceComponent {
     this.actionBusy.set(true); this.actionError.set(null);
     this.actionMessage.set('Waiting for Google sign-in cancellation; credential publication must settle before cancellation is acknowledged.');
     try {
-      this.health.set(await window.syncjetty.cancelSetup(operation.id));
+      this.adoptHealth(await window.syncjetty.cancelSetup(operation.id));
       this.actionMessage.set('Google sign-in cancellation acknowledged. Existing accounts and pending local work were retained.');
     } catch (error) {
       this.actionMessage.set(null);

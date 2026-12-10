@@ -96,6 +96,9 @@ export class PendingWorkComponent {
   readonly identity = input.required<Identity>();
   readonly initialTarget = input<PendingTarget | null>(null);
   readonly navigationId = input<number | null>(null);
+  readonly category = input<{ kind: 'upload' | 'conflict' | 'held'; count: number } | null>(null);
+  private readonly categorySelection = signal<{ kind: 'upload' | 'conflict' | 'held'; count: number } | null>(null);
+  private resolveCategoryPage = false;
   readonly openDestination = output<WorkspaceDestination>();
   readonly reviewReady = output<string | null>();
   readonly page = signal<PendingPage | null>(null);
@@ -209,6 +212,7 @@ export class PendingWorkComponent {
   private activeAccount = '';
   private activeTarget: PendingTarget | null = null;
   private activeNavigation: number | null = null;
+  private activeCategory: { kind: 'upload' | 'conflict' | 'held'; count: number } | null = null;
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private recoveryOrigin: HTMLElement | null = null;
 
@@ -229,16 +233,27 @@ export class PendingWorkComponent {
       const id = this.identity().id;
       const target = this.initialTarget();
       const navigation = this.navigationId();
-      if (id === this.activeAccount && target === this.activeTarget && navigation === this.activeNavigation) return;
-      this.activeAccount = id; this.activeTarget = target; this.activeNavigation = navigation;
+      const category = this.category();
+      if (id === this.activeAccount && target === this.activeTarget && navigation === this.activeNavigation && category === this.activeCategory) return;
+      this.activeAccount = id; this.activeTarget = target; this.activeNavigation = navigation; this.activeCategory = category;
       untracked(() => {
         ++this.serial;
         this.page.set(null); this.selected.set(null); this.target.set(target);
+        this.missing.set(false);
         this.offset.set(0); this.exceptionOffset.set(0); this.confirmation.set(null);
         this.typedReview.set(null); this.conflictChoice.set('');
         this.clearContentReview();
         this.name = ''; this.destination = ''; this.error.set(null); this.message.set(null);
-        void this.refresh();
+        this.categorySelection.set(category);
+        this.resolveCategoryPage = true;
+        clearTimeout(this.timer);
+        if (category?.count === 0) {
+          const label = category.kind === 'upload' ? 'uploads waiting' : category.kind === 'conflict' ? 'conflicts' : 'held operations';
+          this.message.set('No ' + label + ' reported for ' + this.identity().email + ' in the latest account status. No recovery was requested.');
+          this.loading.set(false);
+        } else {
+          void this.refresh();
+        }
       });
     });
     inject(DestroyRef).onDestroy(() => { this.disposed = true; ++this.serial; clearTimeout(this.timer); this.contentDialog?.close(false); });
@@ -257,7 +272,20 @@ export class PendingWorkComponent {
       const page = await window.syncjetty.pending(id, this.offset(), this.target(), this.exceptionOffset());
       if (this.disposed || serial !== this.serial) return;
       this.page.set(page); this.offset.set(page.offset); this.stale.set(null); this.fetchedAt.set(new Date());
-      if (this.target()) {
+      const category = this.categorySelection();
+      const resolveCategory = category !== null && this.resolveCategoryPage;
+      if (category && resolveCategory) {
+        this.resolveCategoryPage = false;
+        const item = category.count === 0 ? undefined : page.rows.find(row => category.kind === 'held'
+          ? ['namespace', 'scope', 'name'].includes(row.target.kind)
+          : row.target.kind === category.kind && (category.kind !== 'upload' || row.state !== 'Completed'));
+        this.target.set(item?.target ?? null); this.selected.set(item ?? null); this.missing.set(false);
+        const label = category.kind === 'upload' ? 'uploads waiting' : category.kind === 'conflict' ? 'conflicts' : 'held operations';
+        this.message.set(item ? null : category.count === 0
+          ? 'No ' + label + ' reported in the latest account status. No recovery was requested.'
+          : 'No ' + label + ' on this queue page. Use Next pending work to inspect another page when available. No recovery was requested.');
+      }
+      if (!resolveCategory && this.target()) {
         this.missing.set(page.selected === null);
         if (reviewed && this.typedReview() === reviewed && JSON.stringify(page.selected?.typed_review ?? null) !== JSON.stringify(reviewed)) {
           this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set('');
@@ -267,7 +295,7 @@ export class PendingWorkComponent {
         const contentReviewed = this.contentReview();
         if (contentReviewed && JSON.stringify(page.selected?.conflict_review) !== JSON.stringify(contentReviewed)) this.expireContentReview();
       }
-      this.reviewReady.emit(this.target() && !page.selected ? 'Requested pending review changed; refresh Pending work. No resolution was executed.' : null);
+      this.reviewReady.emit(!resolveCategory && this.target() && !page.selected ? 'Requested pending review changed; refresh Pending work. No resolution was executed.' : null);
     } catch (error: unknown) {
       if (!this.disposed && serial === this.serial) {
         this.stale.set(String(error));
@@ -285,6 +313,7 @@ export class PendingWorkComponent {
 
   select(item: PendingItem): void {
     if (this.busy()) return;
+    this.categorySelection.set(null);
     this.target.set(item.target); this.selected.set(item); this.missing.set(false);
     this.exceptionOffset.set(0); this.confirmation.set(null); this.error.set(null); this.message.set(null);
     this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set('');
@@ -303,7 +332,15 @@ export class PendingWorkComponent {
     group?.querySelectorAll<HTMLButtonElement>('[data-pending-row]')[next]?.focus();
   }
 
-  changePage(delta: number): void { this.offset.set(Math.max(0, this.offset() + delta * 40)); void this.refresh(); }
+  changePage(delta: number): void {
+    if (this.categorySelection()) {
+      this.resolveCategoryPage = true;
+      this.target.set(null); this.selected.set(null); this.missing.set(false);
+      this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set(''); this.clearContentReview();
+      this.confirmation.set(null); this.exceptionOffset.set(0);
+    }
+    this.offset.set(Math.max(0, this.offset() + delta * 40)); void this.refresh();
+  }
   exceptions(delta: number): void { this.exceptionOffset.set(Math.max(0, this.exceptionOffset() + delta * 40)); void this.refresh(); }
 
   private clearContentReview(): void {

@@ -34,6 +34,18 @@ fn kernel_mount_id(path: &Path, identity: (u64, u64)) -> Result<u64> {
     matched.context("Streamed mount disappeared before its identity could be recorded")
 }
 
+fn kernel_session_connected(connection: &std::os::fd::OwnedFd) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut descriptor = libc::pollfd { fd: connection.as_raw_fd(), events: 0, revents: 0 };
+    loop {
+        if unsafe { libc::poll(&mut descriptor, 1, 0) } >= 0 {
+            return Ok(descriptor.revents & (libc::POLLERR | libc::POLLHUP) == 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted { return Err(error).context("Check streamed drive connection"); }
+    }
+}
+
 async fn recover_disconnected_mount(account: &Account) -> Result<()> {
     let path = &account.mount_path;
     anyhow::ensure!(account.activated && account.mount_identity.is_some(), "Only approved account mounts can be recovered");
@@ -150,7 +162,13 @@ impl Engine {
         let mut state = self.0.state.lock().await;
         let retired = {
             let mut sessions = self.0.mounts.lock().unwrap();
-            let ids = sessions.iter().filter(|(_, mount)| !live.contains(&mount.mount_id)).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            let mut ids = Vec::new();
+            for (id, mount) in sessions.iter() {
+                // Kernel mount IDs and filesystem device numbers can both be
+                // recycled before this session's background thread exits. The
+                // original FUSE connection distinguishes that new filesystem.
+                if !live.contains(&mount.mount_id) || !kernel_session_connected(&mount.fuse_connection)? { ids.push(id.clone()); }
+            }
             ids.into_iter().map(|id| { let mount = sessions.remove(&id).unwrap(); (id, mount) }).collect::<Vec<_>>()
         };
         if retired.is_empty() { return Ok(()); }
@@ -208,14 +226,17 @@ impl Engine {
             // actions must identify this engine session, not a recycled mount ID.
             let presentation_token = self.0.next_mount_token.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |token| token.checked_add(1))
                 .map_err(|_| anyhow::anyhow!("Mount session tokens exhausted; restart the engine before mounting"))?;
-            let (session, root_identity, mount_id) = tokio::task::spawn_blocking(move || {
-                let session = fuser::spawn_mount2(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])?;
+            let (session, fuse_connection, root_identity, mount_id) = tokio::task::spawn_blocking(move || {
+                use std::os::fd::AsFd;
+                let session = fuser::Session::new(adapter, path, &[fuser::MountOption::RW, fuser::MountOption::NoExec, fuser::MountOption::NoSuid, fuser::MountOption::NoDev, fuser::MountOption::FSName("syncjetty".into())])?;
+                let fuse_connection = session.as_fd().try_clone_to_owned()?;
+                let session = session.spawn()?;
                 let metadata = fs::symlink_metadata(&mounted_path)?;
                 let root_identity = (metadata.dev(), metadata.ino());
                 let mount_id = kernel_mount_id(&mounted_path, root_identity)?;
-                Ok::<_, anyhow::Error>((session, root_identity, mount_id))
+                Ok::<_, anyhow::Error>((session, fuse_connection, root_identity, mount_id))
             }).await??;
-            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, namespace, root_identity, mount_id, presentation_token, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
+            self.0.mounts.lock().unwrap().insert(id.to_owned(), MountedSession { session, fuse_connection, namespace, root_identity, mount_id, presentation_token, storage_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)) });
             Ok::<_, anyhow::Error>(())
         }.await;
         let mut state = self.0.state.lock().await;

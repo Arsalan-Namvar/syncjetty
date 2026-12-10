@@ -128,7 +128,7 @@ let app;
     const beforeQueries = await snapshot();
     await search('  BUDGET.XLSX  ');
     assert.equal(await rows.count(), 1, 'Default scope crossed accounts or searched undiscovered descendants');
-    assert.match(await row('alice', 'search-duplicate').innerText(), /alice@example.test.*alice/s);
+    assert.match(await row('alice', 'search-duplicate').innerText(), /alice@example.test/s);
     assert.match(await row('alice', 'search-duplicate').innerText(), /My Drive\/Campaign.*budget.xlsx/s);
     assert.match(await row('alice', 'search-duplicate').innerText(), /application\/octet-stream.*Cloud-only/s);
     assert.match(await coverage.innerText(), /Paused; metadata may be stale/);
@@ -158,7 +158,11 @@ let app;
     await row('bob', 'search-duplicate').focus(); await page.keyboard.press('Enter');
     await until('keyboard-selected search identity rendered', async () => await row('bob', 'search-duplicate').getAttribute('aria-pressed') === 'true');
     assert(await row('bob', 'search-duplicate').evaluate(node => document.activeElement === node), 'Selection stole keyboard focus');
-    assert.match(await detail.innerText(), /bob@example.test.*bob.*search-duplicate.*Household/s);
+    assert.match(await detail.innerText(), /bob@example.test.*Household/s);
+    assert(!/Item ID|Account ID:/.test(await results.innerText()), 'Search exposed technical identifiers without request');
+    await detail.getByText('Result support details', { exact: true }).click();
+    assert.match(await detail.innerText(), /Item ID\s+search-duplicate/);
+    await detail.getByText('Result support details', { exact: true }).click();
     assert.equal((await opened()).length, 0, 'Selection launched opener');
     await page.getByRole('button', { name: 'Read selected result details', exact: true }).focus();
     await page.keyboard.press('Enter');
@@ -253,14 +257,36 @@ let app;
     // Restore external adapters; keep no fake success/diagnostic opt-out path.
     await external('marker', { name: 'fail-shared', value: false });
     await external('marker', { name: 'fail-drives', value: false });
-    for (const viewport of [{ width: 900, height: 900 }, { width: 360, height: 640 }, { width: 640, height: 480 }]) {
-      await page.setViewportSize(viewport);
-      await search('budget'); await row('bob', 'search-duplicate').click();
-      await until('constrained result detail rendered', async () => /bob@example.test.*Household/s.test(await detail.innerText()));
-      await click('Read selected result details');
-      assert(await detail.getByRole('heading', { name: 'budget.xlsx', exact: true }).evaluate(node => document.activeElement === node), 'Constrained result detail was not reachable');
-      assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'Search layout overflowed constrained viewport');
-      await page.screenshot({ path: path.join(root, backend + '-search-' + viewport.width + '.png'), fullPage: true });
+    for (const appearance of ['Light', 'Dark']) {
+      await click('App preferences');
+      await page.getByRole('radiogroup', { name: 'Appearance', exact: true }).getByRole('radio', { name: appearance, exact: true }).check();
+      await until('saved search appearance', () => page.getByText('Preferences saved.', { exact: true }).isVisible());
+      await click('Files'); await search('budget'); await scope('All accounts');
+      for (const [width, height, zoom] of [[1280, 800, 1], [360, 640, 1], [640, 480, 1], [1280, 800, 2]]) {
+        await app.evaluate(({ BrowserWindow }, [width, height, zoom]) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          window.webContents.setZoomFactor(1); window.setMinimumSize(0, 0); window.setMaximumSize(width, height); window.setContentSize(width, height); window.setResizable(false); window.hide();
+          window.webContents.setZoomFactor(zoom);
+        }, [width, height, zoom]);
+        await app.evaluate(({ BrowserWindow }, [width, height]) => { const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(width, height); window.show(); }, [width, height]);
+        await until('native search viewport', () => page.evaluate(([w, h, z]) => innerWidth === w / z && innerHeight === h / z, [width, height, zoom]));
+        await row('bob', 'search-duplicate').focus(); await page.keyboard.press('Enter');
+        assert(await row('bob', 'search-duplicate').evaluate(node => document.activeElement === node), 'Constrained selection stole focus');
+        await click('Read selected result details');
+        assert(await detail.getByRole('heading', { name: 'budget.xlsx', exact: true }).evaluate(node => document.activeElement === node), 'Constrained result detail was not reachable');
+        assert.match(await detail.innerText(), /bob@example.test.*Household/s);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Search overflowed native viewport');
+        const evidence = await app.evaluate(async ({ BrowserWindow }) => {
+          const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage();
+          if (image.isEmpty()) throw new Error('Empty native search capture');
+          const bitmap = image.toBitmap(); const first = bitmap.readUInt32LE(0); let varied = false;
+          for (let offset = 4; offset < bitmap.length; offset += 4) if (bitmap.readUInt32LE(offset) !== first) { varied = true; break; }
+          return { png: image.toPNG().toString('base64'), varied };
+        });
+        assert(evidence.varied, 'Native search capture was blank');
+        fs.writeFileSync(path.join(root, `${backend}-search-${appearance}-${width}-${height}-zoom${zoom}.png`), Buffer.from(evidence.png, 'base64'));
+      }
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));
     }
     fs.writeFileSync(path.join(root, backend + '-final-snapshot.json'), JSON.stringify(await snapshot(), null, 2));
     console.log('PASS: strict mounted graphical search (' + backend + '), public metadata-only queries and identity-bound actions');

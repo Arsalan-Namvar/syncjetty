@@ -183,10 +183,11 @@
             @for (cacheAccount of [account]; track cacheAccount.identity.id) {
               <sj-account-cache [account]="cacheAccount" [stale]="statusError() !== null" (refresh)="refresh()" />
             }
-            <p class="supporting">Mount and reconnect controls are on Overview.</p>
-            <button mat-stroked-button (click)="navigate('overview')">Account activity on Overview</button>
-            <button mat-stroked-button (click)="navigate('pending')">Review pending work</button>
-            @if (!account.activated) { <button mat-stroked-button (click)="setup(account)">Review activation</button> }
+            <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="adoptHealth($event)" (activationRequested)="setup(account)" />
+            <section aria-label="Account management" class="migration-actions">
+              <button mat-stroked-button (click)="navigate('pending')">Review pending work</button>
+              <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
+            </section>
           } @else {
           <mat-card appearance="outlined"><mat-card-content>
             <sj-account-health [account]="account" [details]="true" (inspectOverview)="navigate('overview')" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />

@@ -12,6 +12,7 @@ import { FileItem, FileOperation, Files, HealthAccount, WorkspaceDestination, Se
   selector: 'sj-files', standalone: true,
   imports: [DatePipe, MatButtonModule, MatCardModule, MatProgressBarModule, MatFormFieldModule, MatInputModule, MatSelectModule],
   templateUrl: './files.component.html', styleUrl: './files.component.scss',
+  styles: ['summary { min-height: 40px; display: list-item; align-content: center; cursor: pointer; } summary:focus-visible, h3:focus { outline: 3px solid var(--sj-focus); outline-offset: 3px; border-radius: .25rem; }'],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class FilesComponent {
@@ -51,6 +52,7 @@ export class FilesComponent {
   readonly searchDetailHeading = viewChild<ElementRef<HTMLHeadingElement>>('searchDetailHeading');
   readonly stateLabel = computed(() => {
     const files = this.inventory();
+    if (this.busy()) return files ? 'Refreshing inventory — last-known items remain visible.' : 'Loading folder metadata…';
     if (!files) return 'Inventory unknown — discovery has not completed.';
     if (typeof files.state !== 'string') return 'Discovery failed: ' + files.state.Failed + '. Last-known items retained; absence is not deletion.';
     if (files.state === 'Loading') return 'Loading inventory — previous items remain visible.';
@@ -73,6 +75,7 @@ export class FilesComponent {
       this.generation++;
       this.stack.set([account.identity.root_id]); this.offset.set(0); this.selectedId.set(null);
       this.inventory.set(null); this.error.set(null); this.message.set(null);
+      this.actionError.set(null); this.resetExceptions();
       this.query.set(''); this.searchScope.set('current'); this.activeQuery.set(null);
       this.searchResults.set(null); this.selectedSearchKey.set(null);
       void this.load(false);
@@ -106,6 +109,16 @@ export class FilesComponent {
   }
   searchKey(item: SearchItem): string { return JSON.stringify([item.account_id, item.entry_id]); }
   discoveryLabel(state: Files['state']): string { return typeof state === 'string' ? state : 'Failed: ' + state.Failed; }
+  metadataAge(timestamp: number): string {
+    const minutes = Math.max(0, Math.floor((Date.now() / 1000 - timestamp) / 60));
+    return minutes === 0 ? 'less than a minute ago' : minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.floor(minutes / 60)} h ago` : `${Math.floor(minutes / 1440)} d ago`;
+  }
+  fileType(item: FileItem): string {
+    if (this.folder(item)) return 'Folder';
+    if (item.entry.shortcut) return 'Shortcut';
+    if (this.native(item)) return 'Google browser document';
+    return item.entry.mime_type === 'application/octet-stream' ? 'File' : item.entry.mime_type;
+  }
   submitSearch(event?: Event): void {
     event?.preventDefault();
     this.activeQuery.set(this.query().trim()); this.offset.set(0);
@@ -223,9 +236,9 @@ export class FilesComponent {
     this.actionBusy.set(true); this.message.set(null); this.actionError.set(null);
     try {
       const notice = await window.syncjetty.fileAction(accountId, entryId, operation);
-      if (!this.disposed && generation === this.generation) this.message.set(notice ?? 'Request accepted; check current item status.');
+      if (!this.disposed && generation === this.generation && (result ? this.selectedSearchKey() === this.searchKey(result) : this.activeQuery() === null && this.selectedId() === entryId)) this.message.set(notice ?? 'Request accepted; check current item status.');
     } catch (error: unknown) {
-      if (!this.disposed && generation === this.generation) this.actionError.set(String(error instanceof Error ? error.message : error));
+      if (!this.disposed && generation === this.generation && (result ? this.selectedSearchKey() === this.searchKey(result) : this.activeQuery() === null && this.selectedId() === entryId)) this.actionError.set(`${result?.account_email ?? this.account().identity.email} · ${result?.name ?? item!.entry.name}: ${String(error instanceof Error ? error.message : error)}. Retry the action or refresh this item.`);
     } finally {
       this.actionBusy.set(false);
       if (!this.disposed) await this.load(false);

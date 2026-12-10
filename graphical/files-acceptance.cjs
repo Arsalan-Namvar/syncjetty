@@ -42,13 +42,17 @@ let app;
     const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND || 'wayland';
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend missing');
     for (const id of ['alice', 'bob']) {
-      await external('connect', { id }); await external('files-seed', { id }); await external('activate-files', { id });
+      await external('connect', { id }); await external('files-seed', { id, long_path: id === 'alice' }); await external('activate-files', { id });
     }
     app = await electron.launch({ args: [__dirname, '--engine', engine, '--ozone-platform=' + backend, '--force-renderer-accessibility'], env, executablePath: require('electron'), timeout: 15000 });
     const page = await app.firstWindow(); page.setDefaultTimeout(12000);
     const click = name => page.getByRole('button', { name, exact: true }).click();
     const text = value => page.getByText(value, { exact: false }).first().waitFor();
-    const select = id => page.locator('sj-files [data-item-id="' + id + '"]').click();
+    const select = async id => {
+      const row = page.locator('sj-files [data-item-id="' + id + '"]');
+      await row.click();
+      await until('Files row selection rendered for ' + id, async () => await row.getAttribute('aria-pressed') === 'true');
+    };
     const marker = (name, value) => external('marker', { name, value });
     const opened = () => external('opened');
     const open = async (id, name = 'Open in default application') => { await select(id); await click(name); };
@@ -81,6 +85,12 @@ let app;
     await page.getByRole('button', { name: 'Read selected details', exact: true }).focus();
     await page.keyboard.press('Enter');
     assert(await page.getByRole('heading', { name: 'ordinary.bin', exact: true }).evaluate(node => document.activeElement === node), 'Detail jump did not focus selected item heading');
+    const selectedDetail = page.getByLabel('Selected item detail', { exact: true });
+    assert(!/Account ID:|Parent IDs|Folder ID:/.test(await page.locator('sj-files').innerText()), 'Routine Files exposed technical identifiers');
+    assert(!/Online ordinary files fetch on demand/.test(await selectedDetail.innerText()), 'Background explanation remained permanent');
+    await selectedDetail.getByText('File support details', { exact: true }).click();
+    assert.match(await selectedDetail.innerText(), /Item ID\s+a-file/);
+    await selectedDetail.getByText('File support details', { exact: true }).click();
     const recoveryBefore = (await external('snapshot')).accounts;
     await click('Review storage recovery');
     await page.getByRole('heading', { name: 'Pending work', exact: true }).waitFor();
@@ -106,7 +116,7 @@ let app;
     await select('c-readonly'); await click('Make available offline');
     const pinAck = 'Pin intent accepted for read-only.bin [c-readonly] in account alice@example.test [alice]; offline availability is reported separately.';
     await page.getByRole('status').filter({ hasText: pinAck }).waitFor();
-    assert.match(await page.locator('sj-files mat-card[aria-label="Selected item detail"]').innerText(), /Item ID\s+c-readonly/, 'Pin acknowledgement changed item identity');
+    assert.match(await page.getByRole('heading', { name: 'read-only.bin', exact: true }).innerText(), /read-only\.bin/, 'Pin acknowledgement changed item identity');
     await click('Remove offline pin');
     await page.getByRole('status').filter({ hasText: 'Unpin accepted for read-only.bin [c-readonly] in account alice@example.test [alice]; cloud contents and pending local work retained; cached contents may remain.' }).waitFor();
     await open('a-file'); await waitOpen(2);
@@ -228,8 +238,32 @@ let app;
       const state = await detail.innerText();
       return state.includes('Pinned: available offline') && state.includes('pending upload');
     });
-    assert.match(await detail.innerText(), /Item ID\s+a-file/, 'Pending upload detail changed item identity');
+    assert.equal(await detail.getByRole('heading', { name: 'ordinary.bin', exact: true }).count(), 1, 'Pending upload detail changed item identity');
     assert.match(await detail.innerText(), /alice@example\.test/, 'Pending upload detail changed account identity');
+    if (await page.locator('sj-files [data-item-id="unicode-folder"]').count() === 0) await click('Next items');
+    await select('unicode-folder'); await click('Browse selected folder');
+    const unicodeName = '報告書 — ' + '長い名前 '.repeat(8) + '.bin';
+    const unicodeFolder = '資料 — ' + '長い場所 '.repeat(8);
+    await external('offline', { id: 'alice', value: false }); await click('Refresh folder');
+    await select('unicode-file');
+    assert.equal(await detail.getByRole('heading', { name: unicodeName, exact: true }).count(), 1, 'Unicode filename was truncated');
+    assert.match(await detail.innerText(), new RegExp(unicodeFolder));
+    await click('Read selected details');
+    assert(await detail.getByRole('heading', { name: unicodeName, exact: true }).evaluate(node => document.activeElement === node), 'Unicode detail jump lost identity');
+    const beforeUnicodeOpen = (await opened()).length;
+    await click('Open in default application'); await waitOpen(beforeUnicodeOpen + 1);
+    assert.deepEqual((await opened()).at(-1).bytes, [...Buffer.from('alice:unicode-file:real FUSE bytes\0')]);
+    assert.equal((await opened()).at(-1).path, path.join(root, 'alice-drive', unicodeFolder, unicodeName));
+    await external('offline', { id: 'alice', value: true });
+    await click('Back to parent folder'); await select('a-file');
+    for (const appearance of ['Light', 'Dark']) {
+      await click('App preferences');
+      await page.getByRole('radiogroup', { name: 'Appearance', exact: true }).getByRole('radio', { name: appearance, exact: true }).check();
+      await until('saved Files appearance', () => page.getByText('Preferences saved.', { exact: true }).isVisible());
+      await click('Files');
+      await until('Files route and initial inventory rendered', async () => await page.getByRole('heading', { name: 'Files', exact: true }).isVisible() && await page.locator('sj-files [data-item-id="a-file"]').isVisible() && await page.locator('sj-files h2[aria-busy="false"]').count() === 1);
+      if (await page.locator('sj-files [data-item-id="unicode-folder"]').count() === 0) await click('Next items');
+      await select('unicode-folder'); await click('Browse selected folder'); await select('unicode-file');
     for (const [width, height] of [[360, 640], [640, 480], [1280, 800]]) {
       await app.evaluate(({ BrowserWindow }, size) => {
         const window = BrowserWindow.getAllWindows()[0];
@@ -244,12 +278,51 @@ let app;
       assert(await page.evaluate(([w, h]) => innerWidth === w && innerHeight === h, [width, height]), 'Compositor overrode Files size');
       fs.writeFileSync(path.join(root, `${backend}-files-${width}-layout.json`), JSON.stringify(await page.evaluate(() => ({ innerWidth, clientWidth: document.documentElement.clientWidth, grid: getComputedStyle(document.querySelector('.app-layout')).gridTemplateColumns, compact: matchMedia('(max-width: 849px)').matches }))));
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Files overflow at ' + width);
-      await page.screenshot({ path: path.join(root, `${backend}-files-${width}.png`) });
+      await click('Read selected details');
+      assert(await detail.getByRole('heading', { name: unicodeName, exact: true }).evaluate(node => document.activeElement === node), 'Constrained detail jump lost identity focus');
+      assert((await detail.innerText()).includes(unicodeFolder) && (await detail.innerText()).includes(unicodeName), 'Constrained detail lost full Unicode location');
+      const readability = await detail.getByRole('heading', { name: unicodeName, exact: true }).evaluate(node => {
+        const rgb = value => value.match(/[\d.]+/g).map(Number);
+        const blend = (front, back) => front.slice(0, 3).map((value, index) => value * (front[3] ?? 1) + back[index] * (1 - (front[3] ?? 1)));
+        let background = [255, 255, 255];
+        for (const ancestor of [document.documentElement, document.body, ...Array.from((function* () { let current = node; while (current && current !== document.body && current !== document.documentElement) { yield current; current = current.parentElement; } })()).reverse()]) background = blend(rgb(getComputedStyle(ancestor).backgroundColor), background);
+        const style = getComputedStyle(node);
+        const luminance = channels => channels.map(value => { const s = value / 255; return s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4; }).reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0);
+        const foreground = luminance(blend(rgb(style.color), background)), behind = luminance(background);
+        return { appearance: document.documentElement.dataset.appearance, contrast: (Math.max(foreground, behind) + .05) / (Math.min(foreground, behind) + .05), focusWidth: parseFloat(style.outlineWidth), fontSize: parseFloat(style.fontSize) };
+      });
+      assert.equal(readability.appearance, appearance.toLowerCase());
+      assert(readability.contrast >= 4.5, 'Selected Files identity contrast below 4.5:1');
+      assert(readability.focusWidth >= 3, 'Files detail focus ring below 3px');
+      fs.writeFileSync(path.join(root, `${backend}-files-${appearance}-${width}-readability.json`), JSON.stringify(readability));
+      const evidence = await app.evaluate(async ({ BrowserWindow }) => {
+        const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage();
+        if (image.isEmpty()) throw new Error('Empty native Files capture');
+        const bitmap = image.toBitmap(); const first = bitmap.readUInt32LE(0); let varied = false;
+        for (let offset = 4; offset < bitmap.length; offset += 4) if (bitmap.readUInt32LE(offset) !== first) { varied = true; break; }
+        return { png: image.toPNG().toString('base64'), varied };
+      });
+      assert(evidence.varied, 'Native Files evidence was blank');
+      fs.writeFileSync(path.join(root, `${backend}-files-${appearance}-${width}.png`), Buffer.from(evidence.png, 'base64'));
     }
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(2));
+    await until('Files actual native 200 percent zoom', () => page.evaluate(() => innerWidth === 640 && innerHeight === 400));
+    await click('Read selected details');
+    const zoomImage = await app.evaluate(async ({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const image = await window.webContents.capturePage();
+      if (image.isEmpty()) throw new Error('Empty native200 Files capture');
+      const bitmap = image.toBitmap(); const first = bitmap.readUInt32LE(0); let varied = false;
+      for (let offset = 4; offset < bitmap.length; offset += 4) if (bitmap.readUInt32LE(offset) !== first) { varied = true; break; }
+      return { zoom: window.webContents.getZoomFactor(), png: image.toPNG().toString('base64'), varied };
+    });
+    assert.equal(zoomImage.zoom, 2);
+    assert(zoomImage.varied, 'Native200 Files capture was blank');
+    fs.writeFileSync(path.join(root, `${backend}-files-${appearance}-native200.png`), Buffer.from(zoomImage.png, 'base64'));
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Files overflow at 200% zoom');
     assert.deepEqual((await external('snapshot')).accounts.find(a => a.identity.id === 'bob'), bobBefore, 'Alice Files actions changed Bob');
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));
+    }
     const aliceBeforeBob = (await external('snapshot')).accounts.find(a => a.identity.id === 'alice');
     await click('All accounts');
     await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).click(); await click('Files'); await click('Refresh folder');

@@ -70,7 +70,7 @@ let app;
         await click('Read selected details');
         await until('pin detail focus ' + name, () => detail.locator('h3').evaluate(node => document.activeElement === node));
         const content = await detail.innerText();
-        assert.match(content, /alice@example\.test/); assert.match(content, /pin-exceptions/);
+        assert.match(content, /alice@example\.test/);
         assert.match(content, /Offline pin · failed/); assert.match(content, /0\/2 ordinary files available/);
         assert.match(content, /Not fully available offline/);
         assert(await exceptions.locator('p strong').count() <= 40, 'Unbounded constrained exceptions');
@@ -80,11 +80,20 @@ let app;
           assert(await button.isVisible(), 'Pin action hidden at ' + name + ': ' + action);
           assert(await button.evaluate(node => {
             const rect = node.getBoundingClientRect();
-            return rect.width >= 24 && rect.height >= 24 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+            return rect.width >= 40 && rect.height >= 40 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
           }), 'Pin action clipped at ' + name + ': ' + action);
         }
         await detail.locator('h3').scrollIntoViewIfNeeded();
-        await page.screenshot({ path: path.join(root, `${backend}-pins-${name}.png`), fullPage: true });
+        const evidence = await app.evaluate(async ({ BrowserWindow }) => {
+          const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage();
+          if (image.isEmpty()) throw new Error('Empty native pin capture');
+          const bitmap = image.toBitmap(); const first = bitmap.readUInt32LE(0); let varied = false;
+          for (let offset = 4; offset < bitmap.length; offset += 4) if (bitmap.readUInt32LE(offset) !== first) { varied = true; break; }
+          return { png: image.toPNG().toString('base64'), varied };
+        });
+        assert(evidence.varied, 'Native pin capture was blank');
+        const appearance = await page.evaluate(() => document.documentElement.dataset.appearance);
+        fs.writeFileSync(path.join(root, `${backend}-pins-${appearance}-${name}.png`), Buffer.from(evidence.png, 'base64'));
       };
       for (const [width, height] of [[360, 640], [640, 480], [1280, 800]]) {
         await app.evaluate(({ BrowserWindow }, size) => {
@@ -194,7 +203,7 @@ let app;
     // Same-account inaccessible target must not borrow Bob's credentials.
     await make('pin-broken');
     await until('inaccessible shortcut exception', async () => (await pin('pin-broken'))?.progress?.exceptions.length > 0);
-    await text('Offline pin · failed'); await text('Only this account');
+    await text('Offline pin · failed'); await text('Offline exceptions');
     assert(!(await external('network')).includes('bob download bob-only'));
     await unpin('pin-broken');
     await make('pin-exceptions');
@@ -217,12 +226,19 @@ let app;
     await click('Previous offline exceptions');
     assert(!((await pin('pin-exceptions')).state.Available), 'Exceptional tree advertised offline readiness');
     await until('first exception page restored', async () => (await exceptions.innerText()).includes('1–40 of'));
-    await constrainedDetails();
+    for (const appearance of ['Light', 'Dark']) {
+      await click('App preferences');
+      await page.getByRole('radiogroup', { name: 'Appearance', exact: true }).getByRole('radio', { name: appearance, exact: true }).check();
+      await until('saved pin appearance', () => page.getByText('Preferences saved.', { exact: true }).isVisible());
+      await click('Files'); await select('pin-exceptions'); await click('Refresh offline exceptions');
+      await constrainedDetails();
+    }
     await unpin('pin-exceptions');
 
     await external('low-space', { value: true }); await make('pin-space');
     await until('low-space pin failed', async () => { const p = await pin('pin-space'); return p && typeof p.state === 'object' && 'Error' in p.state; });
-    await text('Offline pin · failed'); await text('Low space');
+    await text('Offline pin · failed');
+    await page.locator('sj-files mat-card[aria-label="Selected item detail"] .failure-banner').filter({ hasText: /Low disk space/i }).waitFor();
     await policy('Work offline'); await read('read-only.bin', bytes('pin-readonly'));
     await external('low-space', { value: false }); await policy('Work offline');
     await make('pin-space'); await available('pin-space'); await read('space.bin', bytes('pin-space'));

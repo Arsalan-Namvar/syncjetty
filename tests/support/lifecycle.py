@@ -203,14 +203,15 @@ try:
 
     absent = command("quit", "--wait")
     assert absent.returncode == 0 and status() is None
-    installed = root / "home/.local/bin/syncjetty"
+    # Graphical installation is verified by installed desktop acceptance.
+    # Keep daemon/TUI/service lifecycle runnable with only the Rust engine.
+    installed = Path(binary)
     packaging = Path(__file__).resolve().parents[2] / "packaging"
-    subprocess.run(["sh", str(packaging / "install-user-service.sh"), binary], env=env, check=True, capture_output=True, timeout=5)
     assert subprocess.run([str(installed), "status"], env=env, capture_output=True, timeout=5).returncode != 0
     if os.environ.get("SYNCJETTY_TEST_USER_SERVICE") == "1":
         # Never enable/start/stop the installed service or modify the user's
         # manager environment. Only this unique transient unit is controlled.
-        unit = (root / "config/systemd/user/syncjetty.service").read_text()
+        unit = (packaging / "syncjetty.service").read_text()
         service = unit.split("[Service]", 1)[1].split("[Install]", 1)[0]
         properties = []
         for line in service.splitlines():

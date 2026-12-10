@@ -16,7 +16,6 @@ import settings as fixture
 ROOT = fixture.BASE
 ROOT.mkdir(parents=True, exist_ok=True)
 (ROOT / "runtime").mkdir(mode=0o700)
-(ROOT / "captures").mkdir(mode=0o700)
 (ROOT / "conflict-fixture").touch()
 log = (ROOT / "fixture.log").open("wb")
 daemon = None
@@ -116,14 +115,10 @@ def lifecycle_services(value):
     unit.write_text('[Unit]\nDescription=Private acceptance unit\n[Service]\nExecStart=/never-start-this-fixture\n[Install]\nWantedBy=default.target\n')
     unrelated = unit.parent / "unrelated.service"
     unrelated.write_text("private isolation sentinel\n")
-    shutil.copyfile(value["lifecycle_engine"], binary / "syncjetty")
-    (binary / "syncjetty").chmod(0o700)
-    bundle = binary / "syncjetty-workspace"
-    bundle.mkdir()
-    launcher = bundle / "syncjetty-workspace"
-    import shlex
-    launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(value["electron"]) + ' ' + shlex.quote(value["graphical"]) + ' --force-renderer-accessibility --ozone-platform=' + os.environ.get("SYNCJETTY_WORKSPACE_BACKEND", "wayland") + ' "$@"\n')
-    launcher.chmod(0o700)
+    program = fixture.stage_graphical(ROOT, value["lifecycle_engine"], env)
+    (binary / "syncjetty").symlink_to(program)
+    (binary / "syncjetty-workspace").symlink_to(program.parent / "syncjetty-workspace", target_is_directory=True)
+    env["SYNCJETTY_GRAPHICAL_PROGRAM"] = str(program)
     # systemctl normally talks directly to $XDG_RUNTIME_DIR/systemd/private;
     # use its supported bus route to reach this owned manager, not the desktop.
     env["SYSTEMCTL_FORCE_BUS"] = "1"
@@ -287,7 +282,7 @@ unmounter.write_text("#!" + sys.executable + "\nimport os,pathlib,sys\n"
 unmounter.chmod(0o700)
 env = dict(os.environ, XDG_RUNTIME_DIR=str(ROOT / "runtime"),
            XDG_STATE_HOME=str(ROOT / "state"), XDG_CONFIG_HOME=str(ROOT / "config"),
-           SYNCJETTY_SETTINGS_ROOT=str(ROOT), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(ROOT / "captures"),
+           SYNCJETTY_SETTINGS_ROOT=str(ROOT),
            PATH=str(binary) + os.pathsep + os.environ["PATH"])
 if os.environ.get("WAYLAND_DISPLAY"):
     display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
@@ -365,6 +360,66 @@ def command(value):
     global daemon, held_cache_file, service_mode, tray_host_control, tray_host_process
     action = value["action"]
     identity = value.get("id", "alice")
+    if action == "install-graphical":
+        program = fixture.stage_graphical(ROOT, value["engine"], env)
+        (binary / 'syncjetty').symlink_to(program)
+        env["SYNCJETTY_GRAPHICAL_PROGRAM"] = str(program)
+        return {"program": str(program), "desktop": str(ROOT / 'installation/usr/share/applications/syncjetty-settings.desktop')}
+    if action == "cutover-native":
+        native = fixture.Window(target_launches[value['launch']][0], ROOT)
+        windows.append(native)
+        try:
+            if value.get('desktop'): native.select_account(identity)
+            native.contains(identity + '@example.test')
+            for destination in ('Files', 'Pending work', 'Account settings', 'Overview'):
+                native.click(destination)
+                native.contains(identity + '@example.test')
+                native.contains('ID: ' + identity)
+                if destination == 'Pending work':
+                    native.click_containing('conflict', 'file')
+                    native.click('Refresh conflict versions')
+                    native.find('Keep Drive')
+                if destination == 'Account settings':
+                    native.contains('Cache and protected storage')
+                    native.click('Clean cache…')
+                    native.find('Remove eligible local copies')
+                    native.click('Cancel cleanup')
+            native.click('Review disconnect')
+            native.contains(identity + '@example.test')
+            native.click('Cancel disconnect')
+            native.click('All accounts')
+            native.click('Review activation for carol@example.test')
+            native.click('Use this identity')
+            native.fill('Mount location', ROOT / 'carol-drive')
+            native.click('Review activation')
+            native.find('I understand permanent deletion and approve activation for this exact account and location')
+            native.click('Cancel setup')
+            assert not any('legacy' in (node.get_name() or '').lower() for node in fixture.walk(native.root)), 'Obsolete controls remain visible'
+            native.close()
+            return None
+        except BaseException:
+            native.dump_tree()
+            raise
+    if action == "removed-command":
+        result = subprocess.run([str(binary / 'syncjetty'), 'workspace'], env=env, capture_output=True, text=True, timeout=5)
+        assert result.returncode != 0 and 'unknown' in result.stderr.lower(), result
+        return {"code": result.returncode, "error": result.stderr}
+    if action == "invalid-backend":
+        result = subprocess.run([str(binary / 'syncjetty'), 'settings'], env=dict(env, SYNCJETTY_WORKSPACE_BACKEND='invalid'), capture_output=True, text=True, timeout=20)
+        assert result.returncode != 0 and 'Unsupported SYNCJETTY_WORKSPACE_BACKEND' in result.stderr, result
+        return {"code": result.returncode, "error": result.stderr}
+    if action == "desktop-launch":
+        desktop = ROOT / 'installation/usr/share/applications/syncjetty-settings.desktop'
+        keyfile = fixture.GLib.KeyFile()
+        keyfile.load_from_file(str(desktop), fixture.GLib.KeyFileFlags.NONE)
+        assert keyfile.get_string('Desktop Entry', 'Exec') == 'syncjetty settings'
+        os.environ['PATH'] = env['PATH']
+        info = fixture.Gio.DesktopAppInfo.new_from_filename(str(desktop))
+        assert info, 'Installed desktop entry is not launchable'
+        context = fixture.Gio.AppLaunchContext()
+        for name, setting in env.items(): context.setenv(name, setting)
+        assert info.launch([], context), 'Desktop launch refused'
+        return None
     if action == "start":
         if "lifecycle_engine" in value: lifecycle_services(value)
         if "engine" in value:
@@ -415,7 +470,10 @@ def command(value):
     if action == "launch-target":
         evidence = ROOT / f'target-launch-{len(target_launches)}.log'
         with evidence.open('wb') as output:
-            process = subprocess.Popen([str(binary / "syncjetty"), 'workspace', '--account', identity, '--problem', value.get('problem', 'account')], env=env, stdout=output, stderr=output)
+            arguments = [str(binary / "syncjetty"), 'settings']
+            if identity: arguments += ['--account', identity, '--problem', value.get('problem', 'account')]
+            if value.get('entry'): arguments += ['--entry', value['entry']]
+            process = subprocess.Popen(arguments, env=env, stdout=output, stderr=output)
         lifecycle_processes.append(process)
         target_launches.append((process, evidence))
         return len(target_launches) - 1
@@ -740,19 +798,15 @@ def command(value):
         fixture.time.sleep(0.2)
         assert not (ROOT / "cancel-response-observed").exists(), "Engine acknowledged setup cancellation before credential publication settled"
         return None
-    if action == "native-connect":
-        process = fixture.launch(env, "window", log)
-        native = fixture.Window(process, ROOT / "captures")
-        windows.append(native)
-        native.click("Connect Google")
-        snapshot = fixture.request(ROOT)
-        assert snapshot["authorization_operation"], "Native Connect did not start sign-in"
+    if action == "external-connect":
+        reserved = fixture.request(ROOT, {"ReserveAuthorization": {"reconnect": None}})
+        operation = reserved["authorization_reservation"]["id"]
+        snapshot = fixture.request(ROOT, {"ConnectAuthorization": {"operation_id": operation, "reconnect": None}})
+        assert snapshot["authorization_operation"], "Public IPC Connect did not start sign-in"
         return snapshot["authorization_operation"]
-    if action == "native-cancel":
-        native = windows.pop()
-        native.click("Cancel sign-in")
-        native.close()
-        return fixture.request(ROOT)
+    if action == "external-cancel":
+        operation = fixture.request(ROOT)["authorization_operation"]
+        return fixture.request(ROOT, {"CancelAuthorizationAttempt": {"operation_id": operation["id"], "reconnect": None}})
     if action == "setup-paths":
         populated = ROOT / "populated"
         populated.mkdir(exist_ok=True)
@@ -808,14 +862,6 @@ def command(value):
                 return account if settled else None
             return fixture.until("new provider upload settles as " + kind, settled_upload)
         return fixture.wait_account(ROOT, identity, lambda account: not account["checking"])
-    if action == "legacy-conflict":
-        root = fixture.until("targeted GTK conflict window", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0)) if n.get_name() == "Syncjetty Settings" and n.get_role() != fixture.Atspi.Role.APPLICATION), None))
-        review = fixture.until("functional targeted conflict review", lambda: next((n for n in fixture.walk(root) if n.get_name() == "Review versions — file" and n.get_action_iface()), None))
-        assert review.get_action_iface().do_action(0)
-        fixture.until("engine-reviewed local and Drive metadata", lambda: next((n for n in fixture.walk(root) if n.get_description() == "Reviewed versions — file" and "LOCAL" in fixture.text(n) and "DRIVE" in fixture.text(n)), None))
-        close = next(n for n in fixture.walk(root) if n.get_name() == "Close settings")
-        assert close.get_action_iface().do_action(0)
-        return None
     if action == "pending-records":
         path = ROOT / f"remote-{identity}.json"
         records = json.loads(path.read_text())
@@ -1208,18 +1254,6 @@ def command(value):
                     if n.get_name() == "All accounts" and n.get_action_iface()), None))
         assert node.get_action_iface().do_action(0)
         return None
-    if action == "legacy":
-        # Host launch must expose an actual GTK window targeting the selected ID.
-        def locate():
-            for app in fixture.walk(fixture.Atspi.get_desktop(0)):
-                if app.get_name() == "Syncjetty Settings" and app.get_role() != fixture.Atspi.Role.APPLICATION:
-                    return app
-        root = fixture.until("legacy settings real accessible window", locate)
-        fixture.until("legacy selected identity", lambda: any(identity + "@example.test" in fixture.text(node)
-                      for node in fixture.walk(root) if node.get_name() == "Selected account" or node.get_description() == "Selected account"))
-        close = next(n for n in fixture.walk(root) if n.get_name() == "Close settings")
-        assert close.get_action_iface().do_action(0)
-        return None
     if action == "authorization-input":
         (ROOT / "next-identity").write_text(value["identity"])
         return None
@@ -1312,7 +1346,7 @@ finally:
     (ROOT / "hold-credential-save").unlink(missing_ok=True)
     (ROOT / "hold-connect-response").unlink(missing_ok=True)
     for native in windows:
-        if native.process.poll() is None:
+        if native.root.get_state_set().contains(fixture.Atspi.StateType.SHOWING):
             native.close()
     if daemon and daemon.poll() is None:
         daemon.send_signal(signal.SIGCONT)

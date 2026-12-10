@@ -9,7 +9,7 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { A11yModule } from '@angular/cdk/a11y';
 import { MatDialog, MatDialogModule, MatDialogRef, MAT_DIALOG_DATA } from '@angular/material/dialog';
 import { MatRadioModule } from '@angular/material/radio';
-import { ConflictChoice, ConflictReview, Identity, PendingItem, PendingPage, PendingTarget, Recovery } from './bridge';
+import { ConflictChoice, ConflictReview, Identity, PendingItem, PendingPage, PendingTarget, Recovery, WorkspaceDestination } from './bridge';
 
 const conflictLabels: Record<ConflictChoice, string> = { KeepLocal: 'Keep local', KeepDrive: 'Keep Drive', KeepBoth: 'Keep both' };
 const conflictConsequences: Record<ConflictChoice, string> = {
@@ -96,7 +96,7 @@ export class PendingWorkComponent {
   readonly identity = input.required<Identity>();
   readonly initialTarget = input<PendingTarget | null>(null);
   readonly navigationId = input<number | null>(null);
-  readonly openConflict = output<void>();
+  readonly openDestination = output<WorkspaceDestination>();
   readonly reviewReady = output<string | null>();
   readonly page = signal<PendingPage | null>(null);
   readonly selected = signal<PendingItem | null>(null);

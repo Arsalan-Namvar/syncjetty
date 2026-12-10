@@ -70,8 +70,8 @@
   <div class="file-actions">
     @if (stack().length > 1) { <button mat-button (click)="back()">Back to parent folder</button> }
     <button mat-button (click)="load(true)" [attr.aria-busy]="busy()">Refresh folder</button>
-    <button mat-button (click)="openLegacy.emit('scope')">Storage recovery in legacy settings</button>
-    <button mat-button (click)="openLegacy.emit('name')">Naming recovery in legacy settings</button>
+    <button mat-button (click)="openDestination.emit('pending')">Review storage recovery</button>
+    <button mat-button (click)="openDestination.emit('pending')">Review naming recovery</button>
   </div>
   <p role="status" aria-live="polite">{{ stateLabel() }}</p>
   @if (busy()) { <mat-progress-bar mode="indeterminate" aria-label="Loading Files inventory" /> }
@@ -83,7 +83,7 @@
     <p class="account-id">Folder ID: {{ files.folder_id }}</p>
     @if (files.work_offline) { <p>Work offline — last-known metadata. Uncached contents and browser documents cannot be opened offline.</p> }
     @if (!files.mounted) { <p>Unmounted — Open and Show in folder will refuse. No backing directory will be opened.</p> }
-    @if (files.needs_reconnect) { <p>Reconnect required; metadata may be stale.</p><button mat-button (click)="openLegacy.emit('authentication')">Reconnect in legacy settings</button> }
+    @if (files.needs_reconnect) { <p>Reconnect required; metadata may be stale.</p><button mat-button (click)="openDestination.emit('authentication')">Reconnect on Overview</button> }
     @if (files.hold) { <p class="failure-banner">{{ files.hold }} Last-known items are retained.</p> }
     @if (files.last_success) { <p>Last successful folder discovery: {{ files.last_success * 1000 | date:'medium' }}. Not an upload-complete signal.</p> }
     @if (files.notice) { <p role="status">{{ files.notice }}</p> }

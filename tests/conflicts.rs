@@ -22,6 +22,7 @@ const BEFORE_UPDATE: usize = 2;
 const CREATED: usize = 3;
 const UPDATED: usize = 4;
 const FOLDER_REFRESH: usize = 6;
+const ROOT_REFRESH: usize = 7;
 
 struct Vault;
 impl CredentialStore for Vault {
@@ -213,6 +214,7 @@ impl Drive for Cloud {
     async fn refresh(&self, value: &Credentials) -> Result<Credentials, ProviderError> { Ok(value.clone()) }
     async fn verify_scope(&self, c: &Credentials, folder: &str) -> Result<(), ProviderError> {
         if folder == "folder" { self.pause(FOLDER_REFRESH).await; }
+        if folder == "root" { self.pause(ROOT_REFRESH).await; }
         if self.inspect(c, folder).await?.entry.is_folder() { Ok(()) } else { Err(ProviderError::InvalidResponse) }
     }
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> {
@@ -667,6 +669,11 @@ async fn provider_failure_before_or_after_mutation_retains_work_and_retries_with
         assert_eq!(read(mount.join("existing.bin")).await, LOCAL);
         assert!(cloud.items("alice").iter().any(|i| i.bytes == DRIVE));
         if !ambiguous { assert_eq!(cloud.items("alice").len(), 3); }
+        // Shutdown can interrupt an automatic discovery refresh. Force that
+        // ordering instead of depending on the background worker's timing.
+        cloud.gate.store(ROOT_REFRESH, Ordering::SeqCst);
+        engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), cloud.entered.notified()).await.unwrap();
         assert!(engine.shutdown().await);
         drop(engine);
         cloud.fail_upload.store(false, Ordering::SeqCst);
@@ -674,6 +681,12 @@ async fn provider_failure_before_or_after_mutation_retains_work_and_retries_with
         let restarted = open(&database, &cloud);
         restarted.resume_mounts().await.unwrap();
         mounted(&restarted, "alice").await;
+        let held = restarted.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: "existing".into() }).await.unwrap_err();
+        assert!(held.to_string().contains("Discovery or access uncertainty"));
+        restarted.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
+        let recovered = support::settled(&restarted).await;
+        assert!(!account(&recovered, "alice").discovery_holds.contains_key("root"));
+        assert_eq!(account(&recovered, "alice").listings.iter().find(|listing| listing.folder_id == "root").unwrap().state, Discovery::Complete);
         let token = review(&restarted, "alice").await;
         choose(&restarted, "alice", token, ConflictChoice::KeepBoth).await;
         assert_both(&restarted, &cloud, &mount, LOCAL).await;

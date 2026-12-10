@@ -1,7 +1,7 @@
 """Explicit-opt-in ordinary Dolphin folder acceptance; never native Devices proof.
 
 Requires both live Wayland and X11 displays, Dolphin with its Qt AT-SPI bridge
-and both Qt platform plugins, GTK4 accessibility, python-gobject, dbus-daemon,
+and both Qt platform plugins, Electron accessibility, python-gobject, dbus-daemon,
 at-spi2-registryd and usable fuse3. Missing prerequisites fail an opted-in run.
 Only the provider/credential adapters in dolphin.rs are controlled. No bookmarks,
 MIME defaults, desktop settings, mount relocation, or native Dolphin rows are used.
@@ -136,7 +136,7 @@ def exercise(backend):
         env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
             XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
             XDG_CACHE_HOME=str(root / "cache"), XDG_RUNTIME_DIR=str(root / "runtime"),
-            DBUS_SESSION_BUS_ADDRESS=bus.address, GDK_BACKEND=backend,
+            DBUS_SESSION_BUS_ADDRESS=bus.address, GDK_BACKEND=backend, SYNCJETTY_WORKSPACE_BACKEND=backend,
             QT_QPA_PLATFORM="wayland" if backend == "wayland" else "xcb",
             QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", QT_ACCESSIBILITY="1",
             GTK_A11Y="atspi", NO_AT_BRIDGE="0", LC_ALL="C.UTF-8", LANGUAGE="en",
@@ -168,14 +168,14 @@ while (root/"opener-gate").exists():
         # environment (which can contain secrets).
         recovery_keys = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
             "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-            "AT_SPI_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND",
+            "AT_SPI_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND", "SYNCJETTY_WORKSPACE_BACKEND",
             "QT_QPA_PLATFORM", "SYNCJETTY_DOLPHIN_ROOT", "SYNCJETTY_SETTINGS_ROOT", "PATH")
         (root / "owned-environment.json").write_text(json.dumps(
             {key: env[key] for key in recovery_keys if key in env}, indent=2))
         source = pathlib.Path(os.environ["SYNCJETTY_DOLPHIN_SOURCE_PROGRAM"]).resolve()
         with (root / "installation.log").open("wb") as install_log:
-            subprocess.run(["sh", "packaging/install-user-service.sh", str(source)],
-                env=env, stdout=install_log, stderr=install_log, check=True, timeout=15)
+            subprocess.run(["sh", "packaging/install-user-service.sh", str(source), os.environ["SYNCJETTY_GRAPHICAL_BUNDLE"]],
+                env=env, stdout=install_log, stderr=install_log, check=True, timeout=30)
         installed = root / "home/.local/bin/syncjetty"
         env["SYNCJETTY_DOLPHIN_INSTALLED_PROGRAM"] = str(installed)
         assert installed.is_file() and os.access(installed, os.X_OK)
@@ -219,11 +219,11 @@ while (root/"opener-gate").exists():
                     held = (mount / "file.bin").open("rb") if blocker == "file" else subprocess.Popen(
                         ["sleep", "60"], cwd=mount, stdin=subprocess.DEVNULL)
                     try:
-                        settings.click("Safely unmount")
+                        settings.click("Safe unmount")
                         refused = until("public actionable busy refusal", lambda:
                             (s if s.get("drive_unmount_errors", {}).get("alice") else None) if (s := request(root)) else None)
                         assert "retry" in refused["drive_unmount_errors"]["alice"].lower()
-                        settings.label_contains("Notice", "Cannot unmount account alice")
+                        settings.contains("Cannot unmount account alice")
                         assert account(root)["mount"] == "Mounted" and os.path.ismount(mount)
                         assert (mount / "file.bin").read_bytes() == SAVED
                         (root / f"{blocker}-refusal.json").write_text(json.dumps(refused, indent=2))
@@ -234,14 +234,14 @@ while (root/"opener-gate").exists():
                         else:
                             held.terminate()
                             held.wait(timeout=3)
-                    settings.click("Safely unmount")
+                    settings.click("Safe unmount")
                     state(root, "alice", "Unmounted")
                     assert not os.path.ismount(mount)
                     assert "alice" not in request(root).get("drive_unmount_errors", {})
                     assert account(root)["uploads"] == pending
                     assert account(root, "bob")["mount"] == "Mounted"
                     assert (root / "bob/file.bin").read_bytes() == ORIGINAL
-                    settings.click("Mount drive")
+                    settings.click("Mount streamed storage")
                     state(root, "alice", "Mounted")
                     assert (mount / "file.bin").read_bytes() == SAVED
                     action(backend, f"released {blocker}; Settings safe retry succeeded, pending bytes retained and Bob unaffected; remounted approved root")
@@ -253,11 +253,11 @@ while (root/"opener-gate").exists():
                 opened = OwnedOpenerProcess(pid)
                 assert json.loads((root / "opened-paths.jsonl").read_text().splitlines()[-1]) == [str(mount)]
                 record_view(root, backend, opened, mount, "open-storage")
-                settings.click("Safely unmount")
+                settings.click("Safe unmount")
                 refusal = until("engine opener-guard refusal", lambda:
                     request(root).get("drive_unmount_errors", {}).get("alice"))
                 assert "opener" in refusal.lower() and "retry" in refusal.lower()
-                settings.label_contains("Notice", "opener")
+                settings.contains("opener")
                 assert account(root)["mount"] == "Mounted" and os.path.ismount(mount)
                 assert (mount / "file.bin").read_bytes() == SAVED
                 action(backend, "Settings Open streamed storage launched actual Dolphin through isolated xdg-open; actual file UI/bytes observed; Settings safe removal refused active opener")
@@ -265,11 +265,11 @@ while (root/"opener-gate").exists():
                 until("actual opener completion acknowledged", lambda:
                     "Open storage requested" in (request(root).get("notice") or ""))
                 stop_ui(opened)
-                settings.click("Safely unmount")
+                settings.click("Safe unmount")
                 state(root, "alice", "Unmounted")
                 assert not os.path.ismount(mount)
-                until("Settings disables Open streamed storage after removal", lambda:
-                    not settings.find("Open streamed storage").get_state_set().contains(Atspi.StateType.SENSITIVE))
+                settings.click("Open streamed storage")
+                settings.contains("mount")
                 calls = (root / "opened-paths.jsonl").read_bytes()
                 sentinel = mount / "backing-directory-sentinel.txt"
                 sentinel.write_bytes(b"not streamed storage\0\xff")

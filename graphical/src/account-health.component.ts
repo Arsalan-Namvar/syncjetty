@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { HealthAccount, LegacyProblem, mountFailure, mountLabel, syncSummary } from './bridge';
+import { HealthAccount, WorkspaceDestination, mountFailure, mountLabel, syncSummary } from './bridge';
 
 @Component({
   selector: 'sj-account-health',
@@ -13,13 +13,13 @@ import { HealthAccount, LegacyProblem, mountFailure, mountLabel, syncSummary } f
       <p class="eyebrow">Sync status</p>
       <h3>{{ summary(account()) }}</h3>
       <div class="work-counts" aria-label="Pending work counts">
-        <button mat-stroked-button class="upload-count" data-focus-action="uploads" (click)="openLegacy.emit('conflict')">
+        <button mat-stroked-button class="upload-count" data-focus-action="uploads" (click)="openDestination.emit('pending')">
           {{ account().pending_uploads }} uploads waiting
         </button>
-        <button mat-stroked-button class="conflict-count" data-focus-action="conflicts" (click)="openLegacy.emit('conflict')">
+        <button mat-stroked-button class="conflict-count" data-focus-action="conflicts" (click)="openDestination.emit('pending')">
           {{ account().pending_conflicts }} conflicts
         </button>
-        <button mat-stroked-button class="held-count" data-focus-action="held" (click)="openLegacy.emit('conflict')">
+        <button mat-stroked-button class="held-count" data-focus-action="held" (click)="openDestination.emit('pending')">
           {{ account().held_operations }} held operations
         </button>
       </div>
@@ -52,7 +52,7 @@ import { HealthAccount, LegacyProblem, mountFailure, mountLabel, syncSummary } f
     @if (account().needs_reconnect) {
       <div class="problem-line">
         @if (details()) { <p>Reconnect this same Google identity to restore account access.</p> }
-        <button mat-flat-button data-focus-action="authentication" (click)="openLegacy.emit('authentication')">Reconnect in legacy settings</button>
+        <button mat-flat-button data-focus-action="authentication" (click)="openDestination.emit('authentication')">Reconnect on Overview</button>
       </div>
     }
     @if (details()) {
@@ -80,7 +80,8 @@ import { HealthAccount, LegacyProblem, mountFailure, mountLabel, syncSummary } f
             <div><dt>Protected storage</dt><dd>{{ cache.protected_bytes | number }} bytes</dd></div>
             <div><dt>Reclaimable cache</dt><dd>{{ cache.reclaimable_bytes | number }} bytes</dd></div>
           </dl>
-          <p class="supporting">Protected storage is separate from the evictable cache budget. Review cleanup in legacy account controls.</p>
+          <p class="supporting">Protected storage is separate from the evictable cache budget. Cleanup preserves pinned, pending and in-use contents.</p>
+          <button mat-stroked-button (click)="openDestination.emit('account-settings')">Manage cache and storage</button>
         </section>
       }
     }
@@ -89,7 +90,7 @@ import { HealthAccount, LegacyProblem, mountFailure, mountLabel, syncSummary } f
 export class AccountHealthComponent {
   readonly account = input.required<HealthAccount>();
   readonly details = input(false);
-  readonly openLegacy = output<LegacyProblem>();
+  readonly openDestination = output<WorkspaceDestination>();
   readonly mountLabel = mountLabel;
   readonly mountFailure = mountFailure;
   readonly summary = syncSummary;

@@ -2,8 +2,8 @@
 use crate::{Account, AuthorizationOperation, AuthorizationOutcome, CacheUsage, Command, ContentState, Identity, MountState, PinState, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{os::unix::process::CommandExt, process::Stdio};
-use gtk::{gio, glib::{self, variant::ToVariant}};
+use std::process::Stdio;
+use glib::{self, variant::ToVariant};
 use std::{collections::HashMap, io::Write, path::PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -23,7 +23,6 @@ enum Request {
     ResolveTypedConflict { account_id: String, entry_id: String, review: TypedReview, choice: String },
     ReviewConflict { account_id: String, entry_id: String },
     ResolveConflict { account_id: String, entry_id: String, review: crate::ConflictReview, choice: crate::ConflictChoice },
-    Legacy { account_id: Option<String>, problem: LegacyProblem },
     ReviewDisconnect { account_id: String },
     ExportDisconnect { account_id: String, review: String, destination: std::path::PathBuf },
     Disconnect { account_id: String, review: String },
@@ -286,20 +285,6 @@ impl CacheUnit {
     }
 }
 
-// These are the explicit targets implemented by settings::run_targeted. Other
-// notification kinds merely fall through to status; they are not deep links.
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LegacyProblem { Account, Authentication, Conflict, Scope, Name }
-
-impl LegacyProblem {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Account => "account", Self::Authentication => "authentication",
-            Self::Conflict => "conflict", Self::Scope => "scope", Self::Name => "name",
-        }
-    }
-}
 
 #[derive(Serialize)]
 struct Health<'a> {
@@ -308,6 +293,7 @@ struct Health<'a> {
     authorization_operation: &'a Option<AuthorizationOperation>,
     authorization_outcomes: &'a [AuthorizationOutcome],
     notice: &'a Option<String>,
+    notification_status: &'a str,
 }
 
 #[derive(Serialize)]
@@ -347,6 +333,7 @@ impl<'a> Health<'a> {
             authorization_operation: &snapshot.authorization_operation,
             authorization_outcomes: &snapshot.authorization_outcomes,
             notice: &snapshot.notice,
+            notification_status: &snapshot.notifications.status,
         }
     }
 }
@@ -558,7 +545,9 @@ fn pending_item<'a>(account: &'a Account, work: Work<'a>, exception_offset: usiz
                         .filter(|choice| (*choice == crate::ConflictChoice::KeepDrive || review.remote.can_edit)
                             && conflict.journal.as_ref().is_none_or(|journal| journal.choice == *choice)).collect();
                 }
-            } else { item.actions.push("conflict"); }
+            } else {
+                item.explanation.push_str("\nNo supported resolution is available for this retained state. Refresh pending work after reconnecting or retrying discovery; local work remains protected and no choice has been applied.");
+            }
         }
         Work::Upload(upload) => {
             item.requested = "Upload local contents".into();
@@ -1050,21 +1039,6 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             let snapshot = client.request(command).await?;
             Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
         }
-        Request::Legacy { account_id, problem } => {
-            ensure!(account_id.is_some() || matches!(problem, LegacyProblem::Account), "An account target is required for this legacy problem");
-            if let Some(id) = &account_id {
-                let snapshot = client.request(Command::Snapshot).await?;
-                ensure!(snapshot.accounts.iter().any(|account| account.identity.id == *id), "Account is no longer connected; no account was changed");
-            }
-            let mut command = std::process::Command::new(std::env::current_exe()?);
-            command.arg("settings");
-            if let Some(id) = account_id { command.arg("--account").arg(id).arg("--problem").arg(problem.as_str()); }
-            let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit())
-                .process_group(0).spawn().context("Launch legacy graphical settings")?;
-            // Settings is a separate lifetime owner, never a bridge-owned child.
-            std::thread::spawn(move || { let _ = child.wait(); });
-            Ok(serde_json::to_vec(&Success { ok: () })?)
-        }
         Request::ReviewDisconnect { account_id } => {
             let snapshot = client.request(Command::ReviewDisconnect { account_id: account_id.clone() }).await?;
             let review = snapshot.disconnect_reviews.iter().find(|review| review.identity.id == account_id).context("Disconnect review unavailable; no account was removed")?;
@@ -1138,11 +1112,6 @@ pub async fn bridge(client: Client) -> Result<()> {
     }
 }
 
-/// Explicit staged graphical entry. Normal settings remains a separate route
-/// until coordinated cutover; tray/notification review uses this workspace.
-pub fn launch() -> Result<()> {
-    launch_targeted(None, "account".into(), None)
-}
 
 pub fn launch_targeted(account: Option<String>, problem: String, entry: Option<String>) -> Result<()> {
     use std::{io::Read, os::unix::{fs::MetadataExt, net::UnixListener}, time::{Duration, Instant}};
@@ -1158,6 +1127,13 @@ pub fn launch_targeted(account: Option<String>, problem: String, entry: Option<S
     listener.set_nonblocking(true)?;
     let result = (|| -> Result<()> {
         let mut command = std::process::Command::new(&bundle);
+        // Ozone initializes before the JavaScript host runs. Selecting it in
+        // main.cjs alone can leave X11 with an accessibility tree but no window.
+        if let Some(backend) = std::env::var_os("SYNCJETTY_WORKSPACE_BACKEND") {
+            ensure!(backend == "wayland" || backend == "x11",
+                "Unsupported SYNCJETTY_WORKSPACE_BACKEND. Choose wayland or x11, or unset it for automatic desktop selection.");
+            command.arg(format!("--ozone-platform={}", backend.to_string_lossy()));
+        }
         command.arg("--engine").arg(&engine).arg("--route-receipt").arg(&receipt).arg("--problem").arg(&problem);
         if let Some(account) = account { command.arg("--account").arg(account); }
         if let Some(entry) = entry { command.arg("--entry").arg(entry); }

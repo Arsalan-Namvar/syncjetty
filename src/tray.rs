@@ -2,7 +2,7 @@
 //! exclusively to the daemon. GIO needs a session bus, not a GTK/X11 window.
 use crate::{Account, Command, ContentState, MountState, PinState, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
-use gtk::{gio, glib, prelude::*};
+use gio::prelude::*;
 use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, os::unix::process::CommandExt, process::{Command as Process, Stdio}, rc::Rc, sync::mpsc, time::Duration};
 
 const ITEM: &str = "/StatusNotifierItem";
@@ -162,7 +162,7 @@ fn account_state(a: &Account) -> String {
 
 fn launch(mode: &'static str, account_id: Option<String>, problem: &'static str, activation: Activation, failures: mpsc::Sender<Update>) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut process = if mode == "workspace" {
+    let mut process = if mode == "settings" {
         let mut p = Process::new(&exe); p.arg(mode).arg("--problem").arg(problem);
         if let Some(account_id) = account_id { p.arg("--account").arg(account_id); }
         p
@@ -179,9 +179,9 @@ fn launch(mode: &'static str, account_id: Option<String>, problem: &'static str,
     // Forward only the host's one-shot activation token to the real launcher.
     process.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
     if let Some(token) = activation.token { process.env("XDG_ACTIVATION_TOKEN", token); }
-    if mode == "workspace" { process.env("SYNCJETTY_ACTIVATION_TIMESTAMP", activation.timestamp.to_string()); }
+    if mode == "settings" { process.env("SYNCJETTY_ACTIVATION_TIMESTAMP", activation.timestamp.to_string()); }
     let mut child = process.stdin(Stdio::null()).process_group(0).spawn().with_context(|| format!("Launch actual {mode} interface"))?;
-    if mode == "workspace" {
+    if mode == "settings" {
         // The launcher exits only after the actual renderer acknowledges its
         // selected review. Keep failure visible; spawning is not navigation.
         let status = child.wait()?;
@@ -240,7 +240,7 @@ pub fn run(client: Client) -> Result<()> {
                     None => break,
                     Some((Action::Control(command), _)) => { let quit = matches!(command, Command::Quit); Update::Action(client.request(command).await, quit) },
                     Some((Action::Retry, _)) => Update::Action(client.ensure_running().await, false),
-                    Some((Action::Settings(account_id, problem), activation)) => Update::Launch(launch("workspace", account_id, problem, activation, updates.clone())),
+                    Some((Action::Settings(account_id, problem), activation)) => Update::Launch(launch("settings", account_id, problem, activation, updates.clone())),
                     Some((Action::Tui, activation)) => Update::Launch(launch("tui", None, "account", activation, updates.clone())),
                 }
             };

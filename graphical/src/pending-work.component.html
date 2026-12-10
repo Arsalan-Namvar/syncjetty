@@ -78,7 +78,7 @@
               <button mat-stroked-button (click)="reviewTyped(item)" [disabled]="!!stale() || missing() || busy()">Refresh conflict review</button>
               @if (typedReview(); as review) {
                 <h3>Reviewed local and Drive states</h3>
-                <pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedSummary(review) }}</pre>
+                <sj-typed-conflict-metadata [review]="review" />
                 <details class="support-disclosure"><summary>Conflict support details</summary><pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre></details>
                 <fieldset style="min-width:0; overflow-wrap:anywhere" [disabled]="busy() || !!stale() || missing()"><legend>Choose a supported resolution — nothing preselected</legend>
                   @for (choice of choices(review); track choice) {
@@ -87,13 +87,18 @@
                 </fieldset>
                 <p>{{ consequence(review, conflictChoice()) }}</p>
                 <button mat-flat-button (click)="showConflictConfirmation()" [disabled]="!conflictChoice() || busy() || !!stale() || missing()">Review conflict confirmation</button>
-                <dialog id="typed-conflict-dialog" aria-labelledby="typed-conflict-title" (cancel)="$event.preventDefault(); cancelConflict()" style="box-sizing:border-box; width:calc(100vw - 24px); max-width:680px; max-height:85vh; overflow:auto; overflow-wrap:anywhere">
+                <dialog id="typed-conflict-dialog" class="typed-confirmation" aria-labelledby="typed-conflict-title" (cancel)="$event.preventDefault(); cancelConflict()">
                   <h2 id="typed-conflict-title">Confirm conflict resolution</h2>
-                  <p>Account: {{ identity().email }} · {{ identity().id }} · Item: {{ item.target.id }} · Path: {{ item.path }}</p>
-                  <pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre>
+                  <p>Account: {{ identity().name }} · {{ identity().email }}</p>
+                  <p>Path: {{ item.path }}</p>
+                  <sj-typed-conflict-metadata [review]="review" />
                   <h3>{{ choiceLabel(conflictChoice()) }}</h3><p>{{ consequence(review, conflictChoice()) }}</p>
-                  <button mat-stroked-button id="cancel-typed-conflict" autofocus (click)="cancelConflict()" [disabled]="busy()">Cancel</button>
-                  <button mat-flat-button (click)="resolveTyped()" [disabled]="!conflictChoice() || busy() || !!stale() || missing()">Confirm reviewed conflict choice</button>
+                  <p>The engine revalidates local and Drive state before applying this choice. Changed state requires refresh and a fresh choice. Cancel changes nothing.</p>
+                  <details class="support-disclosure"><summary>Confirmation support details</summary><p>Account ID: {{ identity().id }} · Item ID: {{ item.target.id }}</p><pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre></details>
+                  <div class="typed-confirmation-actions">
+                    <button mat-stroked-button id="cancel-typed-conflict" autofocus (click)="cancelConflict()" [disabled]="busy()">Cancel</button>
+                    <button mat-flat-button (click)="resolveTyped()" [disabled]="!conflictChoice() || busy() || !!stale() || missing()">Confirm reviewed conflict choice</button>
+                  </div>
                 </dialog>
               }
             }

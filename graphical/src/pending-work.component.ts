@@ -94,10 +94,54 @@ class ContentConfirmationComponent {
 import type { TypedConflictReview, ReviewedEntry } from './bridge';
 
 @Component({
+  selector: 'sj-typed-conflict-metadata', standalone: true,
+  template: `
+    <div class="version-comparison">
+      @for (side of sides(); track side.label) {
+        <section [attr.aria-label]="side.label + ' reviewed state'">
+          <h3>{{ side.label }} reviewed state</h3>
+          <dl>
+            <dt>State</dt><dd>{{ side.state }}</dd>
+            <dt>Name</dt><dd>{{ side.entry.name }}</dd>
+            <dt>Type</dt><dd>{{ side.entry.mime_type }}</dd>
+            <dt>Size in bytes</dt><dd>{{ side.entry.size ?? 'Unavailable' }}</dd>
+            <dt>Metadata version</dt><dd>{{ side.entry.version ?? 'Unavailable' }}</dd>
+            <dt>Content revision</dt><dd>{{ side.entry.content_revision ?? 'Unavailable' }}</dd>
+            <dt>Modified time (saved metadata)</dt><dd>{{ side.entry.modified_time ?? 'Unavailable' }}</dd>
+            <dt>Parent identities / placement</dt><dd>{{ side.entry.parents.join(', ') || 'Unavailable' }}</dd>
+            @if (side.entry.shortcut) {
+              <dt>Shortcut target identity (not the item being resolved)</dt><dd>{{ shortcutDetail(side.entry, 'targetId') }}</dd>
+              <dt>Shortcut target type</dt><dd>{{ shortcutDetail(side.entry, 'targetMimeType') }}</dd>
+            }
+          </dl>
+        </section>
+      }
+    </div>
+    @if (review().kind === 'namespace') { <p>Only name and placement are being resolved. Contents remain unchanged.</p> }
+    @if (restored(); as entry) {
+      <p>Restoration already started · {{ entry.name }} · replacement Drive identity: {{ entry.id }} · metadata version: {{ entry.version ?? 'Unavailable' }}.</p>
+    }
+    <p>Saved metadata only · no content preview. Shortcut choices affect the shortcut, never its target or target contents.</p>`,
+  styles: [`:host { display:block; min-width:0; overflow-wrap:anywhere; } .version-comparison { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } section { min-width:0; } dt { font-weight:600; } dd { margin:4px 0 12px; white-space:pre-wrap; user-select:text; } @media(max-width:520px) { .version-comparison { grid-template-columns:minmax(0,1fr); } }`],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+class TypedConflictMetadataComponent {
+  readonly review = input.required<TypedConflictReview>();
+  readonly sides = computed(() => {
+    const review = this.review();
+    return review.kind === 'namespace'
+      ? [{ label: 'Local', entry: review.local, state: 'Requested name and placement' }, { label: 'Drive', entry: review.remote.entry, state: 'Current name and placement' }]
+      : [{ label: 'Local', entry: review.review.local, state: review.review.local_deleted ? 'Deleted locally' : 'Surviving local edit' }, { label: 'Drive', entry: review.review.remote.file.entry, state: review.review.remote.trashed ? 'Deleted / trashed on Drive' : review.review.local_deleted ? 'Surviving Drive edit' : 'Present on Drive' }];
+  });
+  readonly restored = computed(() => { const review = this.review(); return review.kind === 'deletion' ? review.review.restored?.entry : null; });
+  shortcutDetail(entry: ReviewedEntry, key: string): string { return String((entry.shortcut as Record<string, unknown>)[key] ?? 'Unavailable'); }
+}
+
+@Component({
   selector: 'sj-pending-work', standalone: true,
-  imports: [DatePipe, FormsModule, MatButtonModule, MatCardModule, MatFormFieldModule, MatInputModule, MatProgressBarModule, MatRadioModule, MatDialogModule, ConflictMetadataComponent],
+  imports: [DatePipe, FormsModule, MatButtonModule, MatCardModule, MatFormFieldModule, MatInputModule, MatProgressBarModule, MatRadioModule, MatDialogModule, ConflictMetadataComponent, TypedConflictMetadataComponent],
   templateUrl: './pending-work.component.html',
-  styles: [`:host { display:block; min-width:0; } .pending-details-jump { display:none; } @media(max-width:849px) { .pending-details-jump { display:inline-flex; } }`],
+  styles: [`:host { display:block; min-width:0; } .pending-details-jump { display:none; } .typed-confirmation { box-sizing:border-box; width:calc(100vw - 24px); max-width:880px; max-height:85dvh; padding:24px; overflow:auto; overflow-wrap:anywhere; color:var(--mat-sys-on-surface); background:var(--mat-sys-surface-container-high); border:1px solid var(--mat-sys-outline); border-radius:20px; } .typed-confirmation::backdrop { background:rgb(0 0 0 / 45%); } .typed-confirmation-actions { display:flex; flex-wrap:wrap; gap:12px; margin-top:20px; } @media(max-width:849px) { .pending-details-jump { display:inline-flex; } }`],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class PendingWorkComponent {
@@ -124,12 +168,6 @@ export class PendingWorkComponent {
   readonly confirmation = signal<{ item: PendingItem; operation: Recovery; value: string | null } | null>(null);
   readonly typedReview = signal<TypedConflictReview | null>(null);
   readonly conflictChoice = signal('');
-  reviewedSummary(review: TypedConflictReview): string {
-    const describe = (entry: ReviewedEntry) => `${entry.name} · ${entry.mime_type} · ${entry.size ?? 'Unavailable'} bytes · version ${entry.version ?? 'Unavailable'}`;
-    if (review.kind === 'namespace') return `LOCAL placement: ${describe(review.local)}\nDRIVE placement: ${describe(review.remote.entry)}\nContents unchanged by placement resolution.`;
-    const state = review.review;
-    return `LOCAL: ${state.local_deleted ? 'Deleted' : 'Surviving edit'} · ${describe(state.local)}\nDRIVE: ${state.remote.trashed ? 'Deleted / trashed' : 'Present'} · ${describe(state.remote.file.entry)}${state.restored ? '\nRestoration already started · ' + describe(state.restored.entry) : ''}`;
-  }
   private conflictOrigin: HTMLElement | null = null;
   reviewedText(review: TypedConflictReview): string {
     const describe = (entry: ReviewedEntry) => `${entry.name} · Item ID: ${entry.id} · parents: ${entry.parents.join(', ')} · version: ${entry.version ?? 'unavailable'} · content revision: ${entry.content_revision ?? 'unavailable'} · size: ${entry.size ?? 'unavailable'} · shortcut target identity: ${JSON.stringify(entry.shortcut ?? null)}`;
@@ -158,16 +196,22 @@ export class PendingWorkComponent {
   }
   async reviewTyped(item: PendingItem): Promise<void> {
     if (this.busy() || this.stale() || this.missing()) return;
-    this.busy.set(true); this.typedReview.set(null); this.conflictChoice.set(''); this.error.set(null);
+    this.busy.set(true); this.typedReview.set(null); this.conflictChoice.set(''); this.reviewExpired.set(false); this.error.set(null); this.message.set(null);
     const account = this.identity().id;
     try {
       const review = await window.syncjetty.reviewTypedConflict(account, item.target.id);
       if (!this.disposed && account === this.identity().id && this.target()?.id === item.target.id) this.typedReview.set(review);
-    } catch (error) { this.error.set('Review unavailable; retained work remains protected. ' + String(error)); }
+    } catch (error) {
+      if (!this.disposed && account === this.identity().id) {
+        this.error.set(this.identity().email + ' · ' + item.path + ': Review unavailable; retained work remains protected. Refresh conflict review to try again. ' + String(error));
+        requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#pending-error')?.focus(); });
+      }
+    }
     finally { this.busy.set(false); }
   }
   showConflictConfirmation(): void {
-    if (!this.typedReview() || !this.conflictChoice()) return;
+    const review = this.typedReview();
+    if (!review || !this.choices(review).includes(this.conflictChoice()) || this.busy() || this.stale() || this.missing()) return;
     this.conflictOrigin = document.activeElement as HTMLElement;
     this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.showModal();
     this.host.nativeElement.querySelector<HTMLElement>('#cancel-typed-conflict')?.focus();
@@ -192,7 +236,7 @@ export class PendingWorkComponent {
       completed = true;
       this.message.set(notice || 'Engine request finished. Inspect current pending work; held operations are not completed deletions.');
     } catch (error) {
-      if (!this.disposed && this.identity().id === id) this.error.set('Review expired or resolution failed. Refresh reviewed states and choose again. Acknowledged work remains retained; no automatic retry. ' + String(error));
+      if (!this.disposed && this.identity().id === id) this.error.set(this.identity().email + ' · ' + item.path + ': Review expired or resolution failed. Refresh reviewed states and choose again. Acknowledged work remains retained; no automatic retry. ' + String(error));
     } finally {
       if (!this.disposed && this.identity().id === id) {
         this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.close();
@@ -325,8 +369,7 @@ export class PendingWorkComponent {
       if (!resolveCategory && this.target()) {
         this.missing.set(page.selected === null);
         if (reviewed && this.typedReview() === reviewed && JSON.stringify(page.selected?.typed_review ?? null) !== JSON.stringify(reviewed)) {
-          this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set('');
-          this.error.set('Review expired: pending identity or reviewed local/Drive states changed. Refresh conflict review and choose again.');
+          this.expireTypedReview('Review expired: pending identity or reviewed local/Drive states changed. Refresh conflict review and choose again.');
         }
         if (page.selected) this.selected.set(page.selected);
         const contentReviewed = this.contentReview();
@@ -337,7 +380,7 @@ export class PendingWorkComponent {
       if (!this.disposed && serial === this.serial) {
         this.stale.set(String(error));
         this.reviewReady.emit('Pending review unavailable: ' + String(error) + '. Refresh connection and retry; no resolution was executed.');
-        if (this.typedReview()) { this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set(''); }
+        if (this.typedReview()) this.expireTypedReview('Review expired: connection unavailable. Refresh pending work, then refresh conflict review and choose again.');
         if (this.contentReview()) this.expireContentReview();
       }
     } finally {
@@ -380,6 +423,14 @@ export class PendingWorkComponent {
   }
   exceptions(delta: number): void { this.exceptionOffset.set(Math.max(0, this.exceptionOffset() + delta * 40)); void this.refresh(); }
 
+  private expireTypedReview(message: string): void {
+    this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.close();
+    this.typedReview.set(null); this.conflictChoice.set(''); this.error.set(message);
+    requestAnimationFrame(() => {
+      if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>(this.stale() ? '#pending-stale-heading' : '#pending-error')?.focus();
+    });
+  }
+
   private clearContentReview(): void {
     this.contentDialog?.close(false); this.contentDialog = null;
     this.contentReview.set(null); this.contentChoice.set(null); this.reviewExpired.set(false);
@@ -399,7 +450,10 @@ export class PendingWorkComponent {
       const review = await window.syncjetty.reviewConflict(id, item.target.id);
       if (!this.disposed && this.identity().id === id && this.target()?.id === item.target.id) this.contentReview.set(review);
     } catch (error) {
-      if (!this.disposed && this.identity().id === id) this.error.set('Could not review versions; pending contents remain retained. ' + String(error));
+      if (!this.disposed && this.identity().id === id) {
+        this.error.set(this.identity().email + ' · ' + item.path + ': Could not review versions; pending contents remain retained. Refresh conflict versions to try again. ' + String(error));
+        requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#pending-error')?.focus(); });
+      }
     } finally {
       if (!this.disposed && this.identity().id === id) { this.busy.set(false); await this.refresh(); }
     }
@@ -435,7 +489,7 @@ export class PendingWorkComponent {
         if (!this.disposed && this.identity().id === context.identity.id) {
           if (/changed|stale|expired|refreshed/i.test(String(error))) this.expireContentReview();
           else this.clearContentReview();
-          this.error.set('Resolution failed; pending work and protected versions remain retained. Refresh versions and make a new explicit choice; no automatic retry. ' + String(error));
+          this.error.set('Resolution failed; pending work and protected versions remain retained. ' + this.identity().email + ' · ' + item.path + ': Refresh versions and make a new explicit choice; no automatic retry. ' + String(error));
           if (!this.reviewExpired()) requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#pending-error')?.focus(); });
         }
       } finally {

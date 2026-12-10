@@ -1138,9 +1138,17 @@ async fn overlapping_folder_file_and_shortcut_pins_release_only_their_own_retent
     pin(&engine, "alice", "project", true).await;
     wait(&engine, |snapshot| account(snapshot, "alice").listings.iter().any(|listing| listing.folder_id == "project" && listing.entries.iter().any(|entry| entry.id == "alpha"))).await;
     pin(&engine, "alice", "alpha", true).await;
+    wait(&engine, |snapshot| ["project", "alpha"].iter().all(|id| matches!(pin_state(snapshot, "alice", id), Some(PinState::Available { .. })))).await;
+    // Overlapping pins already prove availability before the shortcut worker's
+    // refresh finishes. Pause that in-flight worker before its next provider phase.
+    let pin_refresh_entered = Arc::new(tokio::sync::Notify::new());
+    let pin_refresh_release = Arc::new(tokio::sync::Notify::new());
+    *cloud.refresh_gate.lock().unwrap() = Some((pin_refresh_entered.clone(), pin_refresh_release.clone()));
     tokio::time::timeout(Duration::from_secs(2), engine.command(Command::PinShortcut { account_id: "alice".into(), entry_id: "keep-link".into(), pinned: true })).await.expect("shortcut pin controls must not wait for downloads").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), pin_refresh_entered.notified()).await.unwrap();
     wait(&engine, |snapshot| ["project", "alpha", "keep-link"].iter().all(|id| matches!(pin_state(snapshot, "alice", id), Some(PinState::Available { .. })))).await;
     engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    pin_refresh_release.notify_one();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     *cloud.refresh_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
@@ -1156,7 +1164,7 @@ async fn overlapping_folder_file_and_shortcut_pins_release_only_their_own_retent
     let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
     assert!(pin_state(&snapshot, "alice", "project").is_none());
     assert!(matches!(pin_state(&snapshot, "alice", "alpha"), Some(PinState::Available { .. })));
-    assert!(matches!(pin_state(&snapshot, "alice", "keep-link"), Some(PinState::Available { .. })));
+    assert!(matches!(pin_state(&snapshot, "alice", "keep-link"), Some(PinState::Available { .. })), "shortcut pin lost availability: {:?}; errors: {:?}", pin_state(&snapshot, "alice", "keep-link"), account(&snapshot, "alice").shortcut_errors);
     assert!(!account(&snapshot, "alice").shortcut_errors.contains_key("keep-link"), "an offline policy refusal must not invalidate a previously resolved shortcut");
     assert_eq!(read(mount.join("project/alpha.bin")).await.unwrap(), ALPHA);
     assert_eq!(read(mount.join("project/nested/beta.bin")).await.unwrap(), BETA);

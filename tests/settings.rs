@@ -32,7 +32,7 @@ impl CredentialStore for Vault {
 }
 
 // Only the external Google/credential adapters are controlled. IPC, persistence,
-// GTK accessibility, mount lifecycle, and reads/writes use their real surfaces.
+// native accessibility, mount lifecycle, and reads/writes use their real surfaces.
 struct DesktopDrive(PathBuf, std::sync::Mutex<()>);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -435,45 +435,6 @@ impl Drive for DesktopDrive {
 }
 
 
-// Render only this controlled child's existing GTK widgets. No screen pixels,
-// compositor geometry, synthetic UI, or arbitrary filesystem destinations.
-fn install_window_capture() {
-    use gtk::prelude::*;
-    let Some(directory) = std::env::var_os("SYNCJETTY_SETTINGS_CAPTURE_DIR") else { return; };
-    let directory = std::fs::canonicalize(directory).unwrap();
-    let root = std::fs::canonicalize(std::env::var_os("SYNCJETTY_SETTINGS_ROOT").unwrap()).unwrap();
-    assert!(directory.starts_with(&root) && directory != root, "Capture directory must be a private fixture subdirectory");
-    gtk::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-        let request = directory.join("request");
-        let Ok(name) = std::fs::read_to_string(&request) else { return gtk::glib::ControlFlow::Continue; };
-        let _ = std::fs::remove_file(request);
-        let capture = || -> anyhow::Result<()> {
-            let name = name.trim();
-            let mut components = Path::new(name).components();
-            anyhow::ensure!(matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none() && name.ends_with(".png"), "Capture requires one PNG filename");
-            let destination = directory.join(name);
-            anyhow::ensure!(!destination.symlink_metadata().is_ok(), "Capture destination already exists");
-            let window = gtk::Window::list_toplevels().into_iter().filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-                .find(|window| window.title().as_deref() == Some("Syncjetty Settings")).ok_or_else(|| anyhow::anyhow!("Fixture window unavailable"))?;
-            anyhow::ensure!(window.width() > 0 && window.height() > 0, "Fixture window has no rendered extent");
-            let contents = window.child().ok_or_else(|| anyhow::anyhow!("Fixture window contents unavailable"))?;
-            let snapshot = gtk::Snapshot::new();
-            window.snapshot_child(&contents, &snapshot);
-            let node = snapshot.to_node().ok_or_else(|| anyhow::anyhow!("Fixture window snapshot is empty"))?;
-            let renderer = window.renderer().ok_or_else(|| anyhow::anyhow!("Fixture renderer unavailable"))?;
-            let temporary = directory.join(".capture-pending.png");
-            anyhow::ensure!(!temporary.symlink_metadata().is_ok(), "Capture temporary file already exists");
-            renderer.render_texture(&node, None).save_to_png(&temporary)?;
-            std::fs::rename(temporary, destination)?;
-            Ok(())
-        };
-        if let Err(error) = capture() {
-            eprintln!("Fixture widget capture failed: {error:#}");
-            let _ = std::fs::write(directory.join("error"), format!("{error:#}"));
-        }
-        gtk::glib::ControlFlow::Continue
-    });
-}
 
 #[test]
 fn graphical_settings_on_real_desktop() {
@@ -491,19 +452,20 @@ fn graphical_settings_on_real_desktop() {
                 let program = if program.exists() { program } else { PathBuf::from(env!("CARGO_BIN_EXE_syncjetty")) };
                 daemon.serve_with_settings_program(engine, program).await.unwrap();
             }),
-            "window" => { install_window_capture(); settings::run_targeted(ipc::Client::new().unwrap(), None).unwrap(); }
             "tui" => runtime.block_on(tui::run(ipc::Client::new().unwrap())).unwrap(),
             role => panic!("unknown settings acceptance child: {role}"),
         }
         return;
     }
     if std::env::var("SYNCJETTY_TEST_DESKTOP").as_deref() != Ok("1") {
-        eprintln!("SKIPPED GTK desktop acceptance: opt in with SYNCJETTY_TEST_DESKTOP=1 (requires real desktop accessibility and FUSE)");
+        eprintln!("SKIPPED graphical desktop acceptance: opt in with SYNCJETTY_TEST_DESKTOP=1 (requires real desktop accessibility, installed graphical bundle and FUSE)");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let output = Process::new("python3").arg("tests/support/settings.py")
-        .arg(std::env::current_exe().unwrap()).arg(temp.path()).output().unwrap();
+    let output = Process::new("node").arg("graphical/acceptance.cjs").arg("--cutover")
+        .env("SYNCJETTY_ENGINE", env!("CARGO_BIN_EXE_syncjetty"))
+        .env("SYNCJETTY_ACCEPTANCE_ROOT", temp.path())
+        .env("SYNCJETTY_SETTINGS_FIXTURE", std::env::current_exe().unwrap()).output().unwrap();
     if !output.status.success() {
         let evidence = temp.keep();
         panic!("Desktop acceptance failed; private child evidence retained at {}\n{}\n{}",

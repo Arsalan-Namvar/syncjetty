@@ -12,7 +12,7 @@ import { DisconnectComponent } from './disconnect.component';
 import { AccountCacheComponent } from './account-cache.component';
 import { FilesComponent } from './files.component';
 import { AccountActivityComponent } from './account-activity.component';
-import { Health, HealthAccount, Identity, LegacyProblem, NavigationTarget, PendingTarget, Startup, needsAttention } from './bridge';
+import { Health, HealthAccount, Identity, WorkspaceDestination, NavigationTarget, PendingTarget, Startup, needsAttention } from './bridge';
 import { PendingWorkComponent } from './pending-work.component';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
@@ -31,6 +31,7 @@ export class WorkspaceComponent {
   private readonly dialogs = inject(MatDialog);
   readonly heading = viewChild<ElementRef<HTMLHeadingElement>>('workspaceHeading');
   readonly disconnectAction = viewChild('disconnectAction', { read: ElementRef<HTMLButtonElement> });
+  readonly activity = viewChild(AccountActivityComponent);
   readonly health = signal<Health | null>(null);
   readonly refreshing = signal(false);
   readonly statusError = signal<string | null>(null);
@@ -46,6 +47,7 @@ export class WorkspaceComponent {
   readonly startupBusy = signal(false);
   readonly startupMessage = signal<string | null>(null);
   readonly pendingTarget = signal<PendingTarget | null>(null);
+  readonly recoveryContext = signal<{ kind: 'download' | 'shared-drives'; entryId: string | null } | null>(null);
   readonly navigationId = signal<number | null>(null);
   readonly preferences = inject(AppearancePreferences);
   readonly accounts = computed(() => this.health()?.accounts ?? []);
@@ -109,12 +111,13 @@ export class WorkspaceComponent {
     }
   }
 
-  navigate(route: Route): void {
+  navigate(route: Route, focusAction?: 'reconnect'): void {
+    this.recoveryContext.set(null);
     this.route.set(route);
     if (route === 'overview') void this.refresh();
     if (route === 'preferences') void this.refreshStartup();
     if (route !== 'pending') this.pendingTarget.set(null);
-    this.focusWorkspace();
+    this.focusWorkspace(focusAction);
   }
 
   select(account: HealthAccount): void {
@@ -122,9 +125,10 @@ export class WorkspaceComponent {
     this.navigate('overview');
   }
 
-  focusWorkspace(): void {
+  focusWorkspace(focusAction?: 'reconnect'): void {
     if (this.focusFrame !== undefined) cancelAnimationFrame(this.focusFrame);
     this.focusFrame = requestAnimationFrame(() => {
+      if (focusAction === 'reconnect' && this.activity()?.focusReconnect()) return;
       this.heading()?.nativeElement.focus();
       this.heading()?.nativeElement.scrollIntoView({ block: 'start' });
     });
@@ -158,19 +162,12 @@ export class WorkspaceComponent {
     });
   }
 
-  async legacy(accountId: string | null, problem: LegacyProblem): Promise<void> {
-    if (this.actionBusy()) return;
-    this.actionBusy.set(true);
+  openDestination(identity: Identity, destination: WorkspaceDestination): void {
+    this.selection.set(identity);
     this.actionError.set(null);
     this.actionMessage.set(null);
-    try {
-      await window.syncjetty.legacy(accountId, problem);
-      this.actionMessage.set('Opened legacy settings. Complete the selected task there; this workspace stays open.');
-    } catch (error: unknown) {
-      this.actionError.set('Could not open legacy settings: ' + this.errorMessage(error));
-    } finally {
-      this.actionBusy.set(false);
-    }
+    if (destination === 'pending') this.pendingTarget.set(null);
+    this.navigate(destination === 'authentication' ? 'overview' : destination, destination === 'authentication' ? 'reconnect' : undefined);
   }
   async refreshStartup(enabled?: boolean): Promise<void> {
     if (this.startupBusy()) return;
@@ -212,7 +209,10 @@ export class WorkspaceComponent {
           this.pendingTarget.set(item);
         }
         if (pending) { this.navigationReview = target.id; this.navigationId.set(target.id); }
-        this.navigate(pending ? 'pending' : target.problem === 'settings' ? 'account-settings' : 'overview');
+        this.navigate(pending ? 'pending' : target.problem === 'settings' ? 'account-settings' : 'overview', target.problem === 'authentication' ? 'reconnect' : undefined);
+        if (target.problem === 'download' || target.problem === 'shared-drives') {
+          this.recoveryContext.set({ kind: target.problem, entryId: target.entryId });
+        }
       }
       if (this.navigationReview === null) afterNextRender(() => { void window.syncjetty.navigationDone(target.id, null); }, { injector: this.injector });
     } catch (error) {
@@ -242,6 +242,11 @@ export class WorkspaceComponent {
       this.actionMessage.set(null);
       this.actionError.set('Google sign-in cancellation was not acknowledged. Refresh health and retry: ' + this.errorMessage(error));
     } finally { this.actionBusy.set(false); }
+  }
+
+  async closeWindow(): Promise<void> {
+    try { await window.syncjetty.closeWindow(); }
+    catch (error) { this.actionError.set('Could not close the window: ' + this.errorMessage(error)); }
   }
 
   async quit(): Promise<void> {

@@ -1,4 +1,4 @@
-"""Real IPC/FUSE/GTK plus notification D-Bus acceptance, no Google credentials.
+"""Real Electron/IPC/FUSE plus notification D-Bus acceptance, no Google credentials.
 
 Default: private notification bus, controlled native GTK notification daemon.
 --native: existing desktop daemon, human observes/clicks the actual notification.
@@ -42,11 +42,16 @@ if action := os.environ.get("SYNCJETTY_NOTIFICATION_ACTION"):
                 if app is None or app.get_process_id() != target["pid"]:
                     continue
                 app.set_cache_mask(s.Atspi.Cache.NONE)
-                for node in s.walk(app):
-                    if node.get_name() == target["title"]:
+                # Only descend into this notification. Other GTK top-levels
+                # may already be closed and must not stall targeted review.
+                for index in range(app.get_child_count()):
+                    node = app.get_child_at_index(index)
+                    if node is not None and node.get_name() == target["title"]:
                         return next((child for child in s.walk(node)
-                            if (child.get_name() == target["label"] or child.get_description() == target["label"])
-                            and child.get_action_iface()), None)
+                            if child.get_role() == s.Atspi.Role.PUSH_BUTTON
+                            and (child.get_name() == target["label"] or
+                                 (target["label"] == 'Open notification' and child.get_description() == target["label"]))
+                            and child.get_action_iface() and child.get_action_iface().get_n_actions()), None)
         button = s.until("rendered notification action", find_button)
         assert button.get_action_iface().do_action(0), "Rendered notification rejected its accessible action"
     finally:
@@ -172,8 +177,6 @@ def exercise(backend):
     root = s.BASE / backend
     root.mkdir()
     (root / "runtime").mkdir(mode=0o700)
-    captures = root / "captures"
-    captures.mkdir()
     (root / "conflict-fixture").touch()
     shutdown_files = {f"shutdown-{index:02}": f"durable shutdown save {index}".encode() for index in range(24)}
     for identity in ("alice", "bob"):
@@ -181,7 +184,7 @@ def exercise(backend):
         if identity == "alice":
             records.update((entry, record(entry)) for entry in shutdown_files)
         (root / f"remote-{identity}.json").write_text(json.dumps(records))
-    env = dict(os.environ, GDK_BACKEND=backend, XDG_RUNTIME_DIR=str(root / "runtime"), XDG_STATE_HOME=str(root / "state"), SYNCJETTY_SETTINGS_ROOT=str(root), SYNCJETTY_SETTINGS_CAPTURE_DIR=str(captures))
+    env = dict(os.environ, GDK_BACKEND=backend, SYNCJETTY_WORKSPACE_BACKEND=backend, XDG_RUNTIME_DIR=str(root / "runtime"), XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "config"), SYNCJETTY_SETTINGS_ROOT=str(root))
     if backend == "wayland":
         display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])
         env["WAYLAND_DISPLAY"] = str(display if display.is_absolute() else pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / display)
@@ -191,10 +194,15 @@ def exercise(backend):
     else:
         capabilities = real_bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "GetCapabilities", None, None, Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()[0]
         assert "actions" in capabilities, "Native action acceptance requires desktop action support"
+    window = None
     processes = []
     daemons = []
     routed_pid = None
     log = (root / "desktop.log").open("wb")
+    program = s.stage_graphical(root, os.environ["SYNCJETTY_ENGINE"], env)
+    env["SYNCJETTY_GRAPHICAL_PROGRAM"] = str(program)
+    (root / 'bin').mkdir()
+    (root / 'bin/syncjetty').symlink_to(program)
     def launch_daemon():
         process = s.launch(env, "daemon", log)
         daemons.append(process)
@@ -227,7 +235,7 @@ def exercise(backend):
             observer = subprocess.Popen([sys.executable, __file__, *sys.argv[1:]],
                 env=action_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             try:
-                s.until("rendered notification action observer", lambda: observer.poll() is not None)
+                s.until("rendered notification action observer", lambda: observer.poll() is not None, timeout=15)
                 assert observer.returncode == 0, "Actual notification action failed; inspect " + str(root / "desktop.log")
             finally:
                 if observer.poll() is None:
@@ -240,15 +248,19 @@ def exercise(backend):
         daemon = launch_daemon()
         s.until("controlled engine daemon", lambda: s.request(root))
         process = s.launch(env, "window", log); processes.append(process)
-        window = s.Window(process, captures)
+        window = s.Window(process, root)
         for identity in ("alice", "bob"):
             (root / "next-identity").write_text(identity)
+            window.click("All accounts")
+            window.click("Connect Google")
+            window.contains('Connecting does not activate or mount a streamed drive.')
             window.click("Connect Google")
             s.until("connected account", lambda: any(a["identity"]["id"] == identity for a in s.request(root)["accounts"]))
-            window.select_account(identity)
+            window.click("Use this identity")
             window.fill("Mount location", root / (identity + "-drive"))
-            window.check("I understand permanent automatic deletion", True)
-            window.click("Activate account")
+            window.click("Review activation")
+            window.check("I understand permanent deletion and approve activation for this exact account and location", True)
+            window.click("Activate streamed drive")
             s.wait_account(root, identity, lambda a: a["mount"] == "Mounted")
             s.wait_account(root, identity, lambda a: any(l["folder_id"] == "root" and l["state"] == "Complete" for l in a["listings"]))
         mount = root / "alice-drive"
@@ -278,28 +290,27 @@ def exercise(backend):
         if notification:
             s.until("mount after restart", lambda: s.account(root, "alice")["mount"] == "Mounted")
             assert len(notification.calls) == count
-        # This engine-only fixture has no installed graphical bundle. The real
-        # notification action must report that missing prerequisite, never fall
-        # back to an untargeted GTK window. Actual Material navigation and
-        # non-resolving review are covered by strict graphical --lifecycle.
+        # Actual notification launches the installed selected frontend; review
+        # preserves bytes and requires explicit same-account recovery.
         (root / "revoked-bob").touch()
         control("SetPaused", account_id="bob", paused=False)
         auth = notify("authentication", "bob")
         native_action(auth, "Open notification")
-        s.until("missing graphical launcher actionable", lambda: "could not open" in s.request(root)["notifications"]["status"])
-        process = s.launch(env, "window", log); processes.append(process)
-        window = s.Window(process, captures)
-        window.select_account("bob")
+        window = s.Window(process, root)
+        window.contains("bob@example.test")
         assert s.account(root, "bob")["needs_reconnect"]
         (root / "next-identity").write_text("bob")
-        window.click("Reconnect Google")
+        window.reconnect()
         s.wait_account(root, "bob", lambda a: not a["needs_reconnect"])
         s.until("real auth recovery removes problem", lambda: not problem("authentication", "bob"))
         # Conflict resolution uses the actual account panel and reviewed state.
         window.select_account("alice")
-        window.click("Review versions — file")
-        window.click("Keep Drive — file")
-        window.click("Apply reviewed choice")
+        window.click("Pending work")
+        window.click_containing("file.txt", "conflict")
+        window.click("Refresh conflict versions")
+        window.check("Keep Drive", True)
+        window.click("Review conflict confirmation")
+        window.click("Confirm Keep Drive")
         s.until("actual conflict resolved", lambda: not problem("conflict"))
         assert (mount / "file.txt").read_bytes() == b"DRIVE concurrent bytes"
         (root / "deny-upload").touch()
@@ -308,7 +319,8 @@ def exercise(backend):
         window.select_account("bob")
         blocked = notify("upload")
         native_action(blocked)
-        s.until("blocked upload notification route failure retained", lambda: "could not open" in s.request(root)["notifications"]["status"])
+        window.contains("alice@example.test")
+        window.contains("permission")
         window.select_account("alice")
         assert (mount / "permission.txt").read_bytes() == b"permission-held save"
         assert bytes(json.loads(remote.read_text())["permission"]["bytes"]) == b"original bytes"
@@ -321,26 +333,29 @@ def exercise(backend):
             (root / "revoked-bob").touch()
             control("SetPaused", account_id="bob", paused=False)
             s.until("unavailable desktop visible in snapshot", lambda: "unavailable" in s.request(root)["notifications"]["status"])
-            window.label_contains("Desktop notification delivery", "unavailable")
+            window.click("All accounts")
+            window.contains("unavailable")
             assert problem("authentication", "bob") and s.account(root, "bob")["needs_reconnect"]
             notification.actions = False
             notification.start()
             no_actions = notify("authentication", "bob")
             assert notification.calls[no_actions["native_id"] - 1][5] == []
-            window.label_contains("Desktop notification delivery", "no actions")
+            window.click("All accounts")
+            window.contains("no actions")
             window.select_account("bob")
             (root / "next-identity").write_text("bob")
-            window.click("Reconnect Google")
+            window.reconnect()
             s.until("recovered no-actions problem", lambda: not problem("authentication", "bob"))
             notification.actions = True
             notification.fail = True
             (root / "revoked-bob").touch()
             control("SetPaused", account_id="bob", paused=False)
             s.until("explicit notification delivery failure", lambda: problem("authentication", "bob") and problem("authentication", "bob")["outcome"] == "Uncertain")
-            window.label_contains("Desktop notification delivery", "uncertain")
+            window.click("All accounts")
+            window.contains("uncertain")
             assert s.account(root, "bob")["needs_reconnect"]
         # Close only this fixture's settings; daemon/mount remain active.
-        window.click("Close settings")
+        window.close()
         assert daemon.poll() is None
         assert (mount / "permission.txt").read_bytes() == b"permission-held save"
         if notification:
@@ -401,6 +416,15 @@ def exercise(backend):
         (root / "observed.json").write_text(json.dumps({"backend": backend, "mode": "native-human" if native else "controlled-native-gtk", "notifications": notification.calls if notification else "human-observed", "result": "completed"}, indent=2))
         print(f"Observed {backend}: {'native human' if native else 'controlled native GTK'} notification surface/actions, mounted conflict bytes, dismissal/restart, auth recovery, blocked upload recovery and closed windows" + ("; unavailable/no-actions/failure delivery; bounded blocked-native Quit and durable conflict restart" if notification else "; unavailable/no-actions/failure and blocked-native shutdown belong to controlled run"))
     finally:
+        if window:
+            try:
+                if window.root.get_state_set().contains(s.Atspi.StateType.SHOWING):
+                    window.close()
+            except (AssertionError, GLib.Error, subprocess.TimeoutExpired) as error:
+                # Retain native evidence and still reach public safe Quit; a
+                # modal dialog must not bypass daemon/mount cleanup.
+                window.dump_tree()
+                print('Owned window cleanup failed: ' + str(error), file=sys.stderr, flush=True)
         if routed_pid:
             try: os.kill(routed_pid, signal.SIGTERM)
             except ProcessLookupError: pass
@@ -453,7 +477,25 @@ for backend in backends:
         if not native:
             bus = stack.enter_context(s.PrivateBus(s.BASE / (backend + "-session")))
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = bus.address
-        stack.enter_context(s.desktop_accessibility(s.BASE / (backend + "-accessibility")))
+        if native:
+            # Electron and the observer must discover the same real desktop
+            # registry. Never replace the user's org.a11y.Bus owner.
+            assert s.Atspi.init() == 0, 'Native notification acceptance requires desktop accessibility'
+            stack.callback(s.Atspi.exit)
+            s.Atspi.set_timeout(1000, 3000)
+        else:
+            accessibility = stack.enter_context(s.desktop_accessibility(s.BASE / (backend + "-accessibility")))
+        if not native:
+            # Chromium discovers accessibility through the session bus, not
+            # AT_SPI_BUS_ADDRESS alone. Publish only this fixture's registry.
+            info = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.a11y.Bus"><method name="GetAddress"><arg type="s" direction="out"/></method></interface></node>')
+            def address(connection, sender, path, interface, method, parameters, invocation):
+                invocation.return_value(GLib.Variant('(s)', (accessibility.address,)))
+            bus.connection.register_object('/org/a11y/bus', info.interfaces[0], address, None, None)
+            Gio.bus_own_name_on_connection(bus.connection, 'org.a11y.Bus', Gio.BusNameOwnerFlags.NONE, None, None)
+            status = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.a11y.Status"><property name="IsEnabled" type="b" access="read"/><property name="ScreenReaderEnabled" type="b" access="read"/></interface></node>')
+            bus.connection.register_object('/org/a11y/bus', status.interfaces[0], None, lambda *args: GLib.Variant('b', True), None)
+            os.environ['ACCESSIBILITY_ENABLED'] = '1'
         # PyGObject may run Gtk.init_check() while importing Gtk. Import only
         # after both owned buses and the selected display backend are ready.
         from gi.repository import Gtk

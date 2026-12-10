@@ -6,7 +6,7 @@ import { MatDialog, MatDialogModule, MAT_DIALOG_DATA } from '@angular/material/d
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
-import { DisconnectReview, mountLabel } from './bridge';
+import { DisconnectReview, Identity, mountLabel } from './bridge';
 
 @Component({
   selector: 'sj-disconnect-confirmation', standalone: true,
@@ -51,7 +51,7 @@ class DisconnectConfirmationComponent {
           @if (current.removing) { <p>Safe unmount completed, but removal was interrupted. Confirm again to retry the engine’s retained removal intent. Other accounts remain usable.</p> }
           @if (dirty(current)) {
             <p>Saved locally, not cloud-complete. Resolve supported work in recovery controls, or explicitly export recoverable real contents and identity/intent metadata before disconnect.</p>
-            <button mat-stroked-button (click)="resolve()" [disabled]="busy()">Resolve pending work in legacy settings</button>
+            <button mat-stroked-button (click)="resolve()" [disabled]="busy()">Resolve pending work</button>
           }
           @if (current.export) {
             <p role="status">Recovery export validated at {{ current.export.destination }}. Nothing was uploaded to Drive. The engine rechecks the manifest and real bytes before removal.</p>
@@ -77,6 +77,7 @@ class DisconnectConfirmationComponent {
 })
 export class DisconnectComponent {
   readonly accountId = input.required<string>();
+  readonly openPending = output<Identity>();
   readonly closed = output<boolean>();
   readonly review = signal<DisconnectReview | null>(null);
   readonly destination = signal('');
@@ -109,13 +110,11 @@ export class DisconnectComponent {
     finally { this.busy.set(false); }
   }
 
-  async resolve(): Promise<void> {
-    if (this.busy()) return;
+  resolve(): void {
+    const review = this.review();
+    if (this.busy() || !review) return;
     this.expired.set(true);
-    try {
-      await window.syncjetty.legacy(this.accountId(), 'conflict');
-      this.message.set('Recovery controls opened for this account. Refresh disconnect review after resolving work; no removal was requested.');
-    } catch (error) { this.fail(error); }
+    this.openPending.emit(review.identity);
   }
 
   async exportWork(): Promise<void> {

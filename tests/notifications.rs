@@ -209,7 +209,8 @@ fn actual_notification_desktop_acceptance() {
     let fixture = std::env::var_os("SYNCJETTY_SETTINGS_TEST_EXE").expect("Set SYNCJETTY_SETTINGS_TEST_EXE to the compiled tests/settings executable");
     let temp = tempfile::tempdir().unwrap();
     let output = std::process::Command::new("/usr/bin/python3").arg("tests/support/notifications.py")
-        .arg(fixture).arg(temp.path()).output().unwrap();
+        .arg(fixture).arg(temp.path())
+        .env("SYNCJETTY_ENGINE", env!("CARGO_BIN_EXE_syncjetty")).output().unwrap();
     if !output.status.success() {
         let evidence = temp.keep();
         panic!("Notification acceptance failed; evidence retained at {}\n{}\n{}", evidence.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));

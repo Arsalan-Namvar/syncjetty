@@ -4,7 +4,6 @@ pub mod google;
 pub mod ipc;
 pub mod notifications;
 pub mod drives;
-pub mod settings;
 pub mod tray;
 pub mod tui;
 pub mod workspace;

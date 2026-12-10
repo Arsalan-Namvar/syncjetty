@@ -27,7 +27,7 @@ fixture.on('exit', code => { if (waiting) { clearTimeout(waiting.timer); waiting
 function external(action, values = {}) {
   assert(!waiting, 'External fixture requests must be serialized');
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { waiting = undefined; reject(new Error('External fixture timeout: ' + action)); }, 15000);
+    const timer = setTimeout(() => { waiting = undefined; reject(new Error('External fixture timeout: ' + action)); }, ['install-graphical', 'cutover-native'].includes(action) ? 60000 : action === 'invalid-backend' ? 25000 : 15000);
     waiting = { resolve, reject, timer };
     fixture.stdin.write(JSON.stringify({ action, ...values }) + '\n');
   });
@@ -47,6 +47,11 @@ let appProcess;
     const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND || 'wayland';
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
+    if (process.argv.includes('--cutover')) {
+      assert(!unmounted, 'Graphical cutover acceptance requires real mounted FUSE');
+      await require('./cutover-acceptance.cjs')({ external, until, root, backend, engine });
+      return;
+    }
     if (process.argv.includes('--cache')) {
       await require('./cache-acceptance.cjs')({ external, until, visible, button, launch, backend, root, resize: async size => { await app.evaluate(({ BrowserWindow }, dimensions) => BrowserWindow.getAllWindows()[0].setContentSize(...dimensions), size); } });
       return;
@@ -122,7 +127,7 @@ let appProcess;
     await external('revoke', { id: 'carol' });
     // Refresh without moving keyboard focus away from the account.
     await page.getByRole('button', { name: 'Refresh health', exact: true }).evaluate(node => node.click());
-    await changingCard.getByRole('button', { name: 'Reconnect in legacy settings' }).waitFor();
+    await changingCard.getByRole('button', { name: 'Reconnect on Overview' }).waitFor();
     assert(await changingCard.getByRole('button', { name: /Open Overview/ }).evaluate(node => node === document.activeElement), 'Health regrouping lost keyboard focus');
     await external(unmounted ? 'activate-refused' : 'activate', { id: 'alice' });
     await external(unmounted ? 'activate-refused' : 'activate', { id: 'bob' });
@@ -143,8 +148,10 @@ let appProcess;
     await visible(page, 'Last successful');
     await external('offline', { id: 'alice', value: true });
     const before = await external('snapshot');
-    await page.getByRole('button', { name: 'Account settings — open legacy controls', exact: true }).click();
-    await external('legacy', { id: 'bob' });
+    await button(page, 'Account settings');
+    await page.getByRole('heading', { name: 'Account settings', exact: true }).waitFor();
+    assert.equal(await page.locator('[data-selected-account-id]').getAttribute('data-selected-account-id'), 'bob');
+    await button(page, 'Overview');
     const after = await external('snapshot');
     assert.deepEqual(after.accounts, before.accounts, 'Opening targeted controls changed engine state');
     await external('offline', { id: 'alice', value: false });
@@ -181,7 +188,8 @@ let appProcess;
     await page.getByRole('button', { name: 'App preferences', exact: true }).focus();
     await page.keyboard.press('Enter');
     await page.getByRole('heading', { name: 'App preferences', exact: true }).waitFor();
-    await visible(page, 'systemctl --user enable --now syncjetty.service');
+    await visible(page, 'Login startup');
+    await page.getByRole('button', { name: 'Refresh login startup', exact: true }).waitFor();
     await page.getByRole('button', { name: 'All accounts', exact: true }).click();
     await page.getByRole('button', { name: /Open Overview.*bob@example.test/ }).click();
     // Responsive reflow through the actual native BrowserWindow, not a browser mock.
@@ -214,7 +222,7 @@ let appProcess;
     if (!unmounted) assert(restored.accounts.find(a => a.identity.id === 'bob').conflicts.length > 0, 'Restart lost durable conflict');
     else assert(restored.accounts.find(a => a.identity.id === 'bob').paused, 'Restart lost account preference');
     await app.close(); app = undefined;
-    console.log(`${unmounted ? 'DIAGNOSTIC ONLY — mounted acceptance NOT PASSED' : 'PASS'} ${backend}: zero/single/four accounts; duplicate-name identity; keyboard navigation; legacy target isolation; changing accounts; checking/auth/offline/paused; native AT-SPI; light/dark; constrained native windows and zoom; stale/reconnect/restart; close preserves daemon.${unmounted ? ' Mount prerequisite refused; no pending-upload/conflict/mounted-byte coverage.' : ' Real pending upload/conflict and mounted durable save verified.'}`);
+    console.log(`${unmounted ? 'DIAGNOSTIC ONLY — mounted acceptance NOT PASSED' : 'PASS'} ${backend}: zero/single/four accounts; duplicate-name identity; keyboard navigation; same-account settings navigation; changing accounts; checking/auth/offline/paused; native AT-SPI; light/dark; constrained native windows and zoom; stale/reconnect/restart; close preserves daemon.${unmounted ? ' Mount prerequisite refused; no pending-upload/conflict/mounted-byte coverage.' : ' Real pending upload/conflict and mounted durable save verified.'}`);
   } catch (error) {
     if (app && appProcess?.exitCode === null) {
       try {

@@ -2,6 +2,7 @@
 <header class="app-header">
   <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><strong>Syncjetty</strong></div>
   <span class="header-note">Your drives, at a glance</span>
+  <button mat-button (click)="closeWindow()">Close window</button>
   <button mat-button (click)="quit()" [attr.aria-busy]="actionBusy()">Quit Syncjetty</button>
 </header>
 <div class="app-layout">
@@ -61,7 +62,7 @@
     }
 
     @if (route() === 'disconnect') {
-      @if (selectedIdentity(); as identity) { <sj-disconnect [accountId]="identity.id" (closed)="disconnectClosed($event)" /> }
+      @if (selectedIdentity(); as identity) { <sj-disconnect [accountId]="identity.id" (closed)="disconnectClosed($event)" (openPending)="openDestination($event, 'pending')" /> }
     } @else if (route() === 'preferences') {
       <mat-card appearance="outlined" class="preferences-card">
         <mat-card-content>
@@ -81,9 +82,14 @@
         </mat-card-content>
       </mat-card>
     } @else if (route() === 'pending' && selectedIdentity()) {
-      <sj-pending-work [identity]="selectedIdentity()!" [initialTarget]="pendingTarget()" [navigationId]="navigationId()" (reviewReady)="pendingReviewReady($event)" (openConflict)="legacy(selectedIdentity()!.id, 'conflict')" />
+      <sj-pending-work [identity]="selectedIdentity()!" [initialTarget]="pendingTarget()" [navigationId]="navigationId()" (reviewReady)="pendingReviewReady($event)" (openDestination)="openDestination(selectedIdentity()!, $event)" />
     } @else if (health() !== null) {
       @if (route() === 'accounts') {
+          <section aria-labelledby="notification-delivery-heading">
+            <h2 id="notification-delivery-heading">Desktop notification delivery</h2>
+            <p>{{ health()?.notification_status }}</p>
+            <p class="supporting">Delivery status does not mean pending work was resolved or uploaded.</p>
+          </section>
         @if (accounts().length > 0) {
           <button mat-flat-button (click)="setup()" [disabled]="accounts().length >= 4 || health()?.authorizing">Connect Google</button>
           @if (accounts().length >= 4) { <p role="status">Four-account limit reached. Up to four Google accounts can be connected.</p> }
@@ -109,7 +115,7 @@
                 @if (index === attentionAccounts().length && routineAccounts().length > 0) {
                   <h2 class="group-heading">{{ attentionAccounts().length ? 'Other accounts' : 'Connected accounts' }}</h2>
                 }
-                <sj-account-card [account]="account" (selectAccount)="select(account)" (openLegacy)="legacy(account.identity.id, $event)" />
+                <sj-account-card [account]="account" (selectAccount)="select(account)" (openDestination)="openDestination(account.identity, $event)" />
               }
             </div>
           </section>
@@ -123,7 +129,7 @@
         }
       } @else if (route() === 'files') {
         @if (selected(); as account) {
-          <sj-files [account]="account" (openLegacy)="legacy(account.identity.id, $event)" />
+          <sj-files [account]="account" (openDestination)="openDestination(account.identity, $event)" />
         } @else {
           <p role="alert">Selected account is no longer connected. No other account was selected in its place.</p>
         }
@@ -133,19 +139,29 @@
             <h2>{{ account.identity.name || account.identity.email }}</h2>
             <p>{{ account.identity.email }}</p><p class="account-id">ID: {{ account.identity.id }}</p>
           </div>
+          @if (route() === 'overview' && recoveryContext(); as context) {
+            <section class="state-note" aria-label="Requested account recovery">
+              <p>{{ context.kind === 'download' ? 'Download recovery' : 'Shared Drive discovery recovery' }} · {{ account.identity.email }} · Account ID: {{ account.identity.id }}</p>
+              @if (context.entryId) { <p>Requested item ID: {{ context.entryId }}</p> }
+              <p>Review the account errors below. {{ context.kind === 'download' ? 'Open Files, find this item identity and explicitly open it again to retry. Partial contents are not available.' : 'Open Files and refresh Shared Drives to retry discovery. Unavailable storage is not an empty drive or permission to delete.' }} Navigation alone retries nothing and resolves no pending work.</p>
+              <button mat-stroked-button (click)="navigate('files')">Open Files for recovery</button>
+            </section>
+          }
           @if (route() === 'account-settings') {
-            <sj-account-health [account]="account" [details]="false" (openLegacy)="legacy(account.identity.id, $event)" />
+            <sj-account-health [account]="account" [details]="false" (openDestination)="openDestination(account.identity, $event)" />
             @for (cacheAccount of [account]; track cacheAccount.identity.id) {
               <sj-account-cache [account]="cacheAccount" [stale]="statusError() !== null" (refresh)="refresh()" />
             }
-            <p class="supporting">Mount, authentication, and reviewed disconnect are available on Overview. Legacy settings remain available for other account controls.</p>
-            <button mat-stroked-button (click)="legacy(account.identity.id, 'account')">Open legacy account controls</button>
+            <p class="supporting">Mount, authentication, and reviewed disconnect are available on Overview. Pending work contains supported storage, naming, permissions and offline-pin recovery.</p>
+            <button mat-stroked-button (click)="navigate('overview')">Account activity on Overview</button>
+            <button mat-stroked-button (click)="navigate('pending')">Review pending work</button>
+            @if (!account.activated) { <button mat-stroked-button (click)="setup(account)">Review activation</button> }
           } @else {
           <mat-card appearance="outlined"><mat-card-content>
-            <sj-account-health [account]="account" [details]="true" (openLegacy)="legacy(account.identity.id, $event)" />
+            <sj-account-health [account]="account" [details]="true" (openDestination)="openDestination(account.identity, $event)" />
             <p class="supporting">A successful metadata check does not mean uploads are cloud-complete.</p>
           </mat-card-content></mat-card>
-          <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" />
+          <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" (activationRequested)="setup(account)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
             <p>Browse Files, inspect pending work, manage cache and protected storage, and review disconnect here. Account activity and streamed storage controls above act only on the identified account.</p>
@@ -161,7 +177,6 @@
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Account settings</h3><p>Manage this account’s cache budget and protected storage, or review disconnect.</p>
                 <button mat-stroked-button (click)="navigate('account-settings')">Manage cache and storage</button>
-                <button mat-stroked-button (click)="legacy(account.identity.id, 'account')" [attr.aria-busy]="actionBusy()">Account settings — open legacy controls</button>
                 <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
               </mat-card-content></mat-card>
             </div>

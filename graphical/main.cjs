@@ -5,12 +5,28 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const readline = require('node:readline');
 
+// Keep Linux's native accessibility tree available to assistive technology.
+app.commandLine.appendSwitch('force-renderer-accessibility');
+// Electron defaults to automatic Ozone selection. An explicit deployment
+// override also permits independent native Wayland and XWayland acceptance.
+const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND;
+if (backend !== undefined) {
+  if (!['wayland', 'x11'].includes(backend)) {
+    console.error('Unsupported SYNCJETTY_WORKSPACE_BACKEND. Choose wayland or x11, or unset it for automatic desktop selection.');
+    app.exit(1);
+    return;
+  }
+  app.commandLine.appendSwitch('ozone-platform', backend);
+}
+
 // Host configuration, never renderer input. Installed assets accompany engine.
 const index = process.argv.indexOf('--engine');
 const engine = index < 0 ? path.join(process.resourcesPath, 'syncjetty') : process.argv[index + 1];
 if (!engine || !path.isAbsolute(engine)) throw new Error('An absolute engine path is required');
 const entry = path.join(__dirname, 'dist', 'browser', 'index.html');
 const entryURL = pathToFileURL(entry).href;
+// Source and installed launchers share one per-user workspace instance.
+app.setPath('userData', path.join(app.getPath('appData'), 'syncjetty-workspace'));
 // Electron may reorder second-instance argv; forward the parsed launch payload
 // through its structured additionalData instead of pairing reordered switches.
 const initialNavigation = readNavigation(process.argv);
@@ -290,12 +306,6 @@ app.whenReady().then(async () => {
     if (typeof operation_id !== 'string' || !operation_id || operation_id.length > 4096) throw new Error('Invalid authorization operation');
     return request({ action: 'cancel_reconnect', account_id, operation_id });
   });
-  ipcMain.handle('workspace:legacy', (event, account_id, problem) => {
-    trusted(event);
-    if (account_id !== null && (typeof account_id !== 'string' || account_id.length > 4096)) throw new Error('Invalid account identity');
-    if (typeof problem !== 'string' || problem.length > 64) throw new Error('Invalid destination');
-    return request({ action: 'legacy', account_id, problem });
-  });
   for (const [channel, action] of [['reviewDisconnect', 'review_disconnect'], ['exportDisconnect', 'export_disconnect'], ['disconnect', 'disconnect']]) {
     ipcMain.handle('workspace:' + channel, (event, account_id, review, destination) => {
       trusted(event);
@@ -305,6 +315,7 @@ app.whenReady().then(async () => {
       return request({ action, account_id, ...(action !== 'review_disconnect' ? { review } : {}), ...(action === 'export_disconnect' ? { destination } : {}) });
     });
   }
+  ipcMain.handle('workspace:close-window', event => { trusted(event); window.close(); });
   ipcMain.handle('workspace:quit', async event => {
     trusted(event);
     await request({ action: 'quit' });
@@ -317,7 +328,7 @@ app.whenReady().then(async () => {
     title: 'Syncjetty', width: 1180, height: 800, minWidth: 360, minHeight: 480,
     autoHideMenuBar: true, backgroundColor: '#f8f8fa',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false,
-      contextIsolation: true, sandbox: true, webSecurity: true, spellcheck: false },
+      contextIsolation: true, sandbox: true, webSecurity: true, spellcheck: false, devTools: false },
   });
   // Closing controls never cancels daemon-owned authorization or work. The
   // explicit setup Cancel button still waits for credential publication.

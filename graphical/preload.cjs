@@ -45,9 +45,9 @@ contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   mount: accountId => ipcRenderer.invoke('workspace:mount', accountId),
   unmount: accountId => ipcRenderer.invoke('workspace:unmount', accountId),
   openStorage: accountId => ipcRenderer.invoke('workspace:open-storage', accountId),
-  legacy: (accountId, problem) => ipcRenderer.invoke('workspace:legacy', accountId, problem),
   reviewDisconnect: accountId => ipcRenderer.invoke('workspace:reviewDisconnect', accountId),
   exportDisconnect: (accountId, review, destination) => ipcRenderer.invoke('workspace:exportDisconnect', accountId, review, destination),
   disconnect: (accountId, review) => ipcRenderer.invoke('workspace:disconnect', accountId, review),
+  closeWindow: () => ipcRenderer.invoke('workspace:close-window'),
   quit: () => ipcRenderer.invoke('workspace:quit'),
 }));

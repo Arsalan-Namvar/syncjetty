@@ -48,9 +48,12 @@ export class ReconnectReviewComponent {
           </div>
           <p>Sync now requests a metadata check under the current policy. It does not resume paused uploads or mean all pending work is complete.</p>
           <p>Streamed storage: {{ account().mount_path }}</p>
-          @if (!account().activated) { <p>Review and activate this account in legacy settings before mounting.</p> }
+          @if (!account().activated) {
+            <p>Review this account’s identity, mount location, cache budget and deletion policy before activation.</p>
+            <button mat-stroked-button (click)="activationRequested.emit()" [disabled]="busy() !== null">Review activation</button>
+          }
           <div class="activity-controls">
-            <button mat-stroked-button data-focus-action="mount" [attr.aria-disabled]="busy() !== null" (click)="mount()">{{ failedMount() ? 'Retry mount' : 'Mount streamed storage' }}</button>
+            @if (account().activated) { <button mat-stroked-button data-focus-action="mount" [attr.aria-disabled]="busy() !== null" (click)="mount()">{{ failedMount() ? 'Retry mount' : 'Mount streamed storage' }}</button> }
             <button mat-stroked-button data-focus-action="unmount" [attr.aria-disabled]="busy() !== null" (click)="unmount()">Safe unmount</button>
             <button mat-flat-button data-focus-action="open" [attr.aria-disabled]="busy() !== null" (click)="open()">Open streamed storage</button>
           </div>
@@ -69,6 +72,7 @@ export class AccountActivityComponent {
   readonly authorizing = input.required<boolean>();
   readonly authorizationOperation = input<AuthorizationOperation | null>(null);
   readonly healthChange = output<Health>();
+  readonly activationRequested = output<void>();
   readonly busy = signal<string | null>(null);
   readonly message = signal<string | null>(null);
   readonly error = signal<string | null>(null);
@@ -81,6 +85,13 @@ export class AccountActivityComponent {
   private readonly injector = inject(Injector);
 
   failedMount(): boolean { return typeof this.account().mount !== 'string'; }
+  focusReconnect(): boolean {
+    const control = this.element.nativeElement.querySelector<HTMLElement>('[data-focus-action="reconnect"]');
+    control?.focus();
+    control?.scrollIntoView({ block: 'nearest' });
+    return control !== null;
+  }
+
   pause(): void {
     const account = this.account();
     void this.run(account.paused ? 'Resume' : 'Pause', () => window.syncjetty.setPaused(account.identity.id, !account.paused),

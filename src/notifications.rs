@@ -1,6 +1,5 @@
 //! Daemon-owned desktop delivery. The journal tracks delivery, never resolution.
 use crate::{Command, Engine, Snapshot, UploadState, PinState, ContentState, MountState};
-use gtk::{gio, glib};
 use glib::variant::ToVariant;
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, process::Stdio, time::{Duration, Instant}};
@@ -156,7 +155,7 @@ impl Service {
                                     }
                                     if open_settings(bus, &problem, &settings_program, &stop).is_err() && !stop.is_cancelled() {
                                         action_failure.set(true);
-                                        let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, "Notification action could not open the selected review. Install the graphical bundle, check display access, then run syncjetty workspace and select the affected account. Pending work is retained."));
+                                        let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, "Notification action could not open the selected review. Install the graphical bundle, check display access, then run syncjetty settings and select the affected account. Pending work is retained."));
                                     } else { action_failure.set(false); }
                                 }
                             }));
@@ -205,7 +204,7 @@ impl Service {
                                 }
                         }
                     }
-                    if action_failure.get() { status.push_str(" Notification action could not open the selected review, or it is no longer available. Install the graphical bundle, check the display/connection, then run syncjetty workspace and select the affected account. No resolution was executed."); }
+                    if action_failure.get() { status.push_str(" Notification action could not open the selected review, or it is no longer available. Install the graphical bundle, check the display/connection, then run syncjetty settings and select the affected account. No resolution was executed."); }
                     if !stop.is_cancelled() && status != last_status { let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, &status)); last_status = status; }
                     if !stop.is_cancelled() { std::thread::sleep(Duration::from_millis(500)); }
                 }
@@ -234,9 +233,9 @@ pub(crate) fn surface_name() -> String {
 fn open_settings(_bus: &gio::DBusConnection, problem: &Problem, program: &std::path::Path, cancel: &gio::Cancellable) -> anyhow::Result<()> {
     anyhow::ensure!(!cancel.is_cancelled(), "Notification worker is stopping");
     // The Rust launcher acknowledges the actual selected renderer review, not
-    // process creation. No Gtk surface fallback can silently lose the target.
+    // process creation. No alternate surface can silently lose the target.
     let mut command = std::process::Command::new(program);
-    command.args(["workspace", "--account", &problem.account_id, "--problem", &problem.kind]);
+    command.args(["settings", "--account", &problem.account_id, "--problem", &problem.kind]);
     if let Some(entry) = &problem.entry_id { command.arg("--entry").arg(entry); }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(18);

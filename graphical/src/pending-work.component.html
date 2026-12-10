@@ -15,7 +15,7 @@
     </section>
   }
   @if (page()?.offline) { <p class="state-note">Work offline: durable local state remains inspectable. Networking and retry are governed by the engine; an accepted request does not mean upload completed.</p> }
-  @if (page()?.needs_reconnect) { <p class="state-note">Reconnect this same account in Account settings. Authorization repair does not restore item-owner permissions.</p> }
+  @if (page()?.needs_reconnect) { <p class="state-note">Reconnect this same account on Overview. Authorization repair does not restore item-owner permissions.</p><button mat-stroked-button (click)="openDestination.emit('authentication')">Reconnect on Overview</button> }
   @if (error()) { <p id="pending-error" role="alert" tabindex="-1" class="failure-banner">{{ error() }}</p> }
   @if (message()) { <p role="status" class="action-notice">{{ message() }}</p> }
   @if (page()?.notice) { <p class="state-note">{{ page()?.notice }}</p> }
@@ -96,10 +96,6 @@
                 <p>No choice is preselected. Interrupted resolution may permit only its already-saved choice; other work remains eligible to synchronize.</p>
                 <button mat-flat-button (click)="confirmContent(item)" [disabled]="!contentChoice() || busy() || !!stale() || missing() || reviewExpired()">Review conflict confirmation</button>
               } @else { <p>Refresh engine-reviewed local and Drive metadata before choosing. Inspection, selection and cancellation apply no resolution.</p> }
-            }
-            @if (has(item, 'conflict')) {
-              <p>Conflict resolution remains in the functional existing GTK review while its replacement is staged. Review there compares engine-reviewed versions and requires separate confirmation. Opening it makes no resolution choice.</p>
-              <button mat-flat-button (click)="openConflict.emit()" [disabled]="!!stale() || missing() || busy()">Review conflict in existing settings</button>
             }
             @if (has(item, 'retry')) {
               <p>Ask the owner to restore item permissions before retrying. Revalidation uses Sync now for this account, may process other eligible work, and never bypasses conflict or folder-deletion holds. Pause and Work offline are unchanged.</p>

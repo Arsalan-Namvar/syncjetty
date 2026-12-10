@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use std::{os::unix::process::CommandExt, sync::Arc};
-use syncjetty::{Command, Dependencies, Engine, google::{Google, SecretService}, ipc::{Client, Daemon}, settings, tray, tui, workspace};
+use syncjetty::{Command, Dependencies, Engine, google::{Google, SecretService}, ipc::{Client, Daemon}, tray, tui, workspace};
 
 #[tokio::main]
 async fn main() {
@@ -40,18 +40,6 @@ async fn run() -> Result<()> {
     if mode == "settings" {
         let mut account = None;
         let mut problem = "account".to_owned();
-        while let Some(flag) = args.next() {
-            match flag.as_str() {
-                "--account" => account = Some(args.next().ok_or_else(|| anyhow::anyhow!("--account needs an account ID"))?),
-                "--problem" => problem = args.next().ok_or_else(|| anyhow::anyhow!("--problem needs a category"))?,
-                _ => bail!("Usage: syncjetty settings [--account ID] [--problem CATEGORY]"),
-            }
-        }
-        return settings::run_targeted(Client::new()?, account.map(|account| (account, problem)));
-    }
-    if mode == "workspace" {
-        let mut account = None;
-        let mut problem = "account".to_owned();
         let mut entry = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))?;
@@ -59,12 +47,12 @@ async fn run() -> Result<()> {
                 "--account" => account = Some(value),
                 "--problem" => problem = value,
                 "--entry" => entry = Some(value),
-                _ => bail!("Usage: syncjetty workspace [--account ID] [--problem CATEGORY] [--entry ID]"),
+                _ => bail!("Usage: syncjetty settings [--account ID] [--problem CATEGORY] [--entry ID]"),
             }
         }
         return workspace::launch_targeted(account, problem, entry);
     }
-    if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|workspace|workspace-bridge|tray|daemon|status|quit]"); }
+    if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|workspace-bridge|tray|daemon|status|quit]"); }
     match mode.as_str() {
         "workspace-bridge" => workspace::bridge(Client::new()?).await,
         "daemon" => {
@@ -95,12 +83,11 @@ async fn run() -> Result<()> {
             Ok(())
         }
         "--help" | "-h" => {
-            println!("Staged Material workspace: syncjetty workspace (requires the installed sibling graphical bundle). GTK settings/tray/notification routes remain unchanged until coordinated cutover.");
-            println!("Graphical settings: syncjetty settings (native GTK4; Wayland or X11). Closing settings leaves the engine running.");
+            println!("Graphical controls: syncjetty settings (Electron + Angular Material M3; Wayland or X11; installed sibling graphical bundle required). Closing controls leaves the engine running.");
             println!("Tray: syncjetty tray (StatusNotifierItem/dbusmenu; requires a session bus and desktop tray host). Starts/attaches to the same daemon. Daemon login startup also attaches a tray when the session bus is available.");
-            println!("Usage: syncjetty [tui|settings|workspace|tray|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  GTK graphical controls; closing them leaves drives running\n  workspace Staged Material account-health workspace (installed bundle)\n  tray      Native desktop status menu\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing control interfaces leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
+            println!("Usage: syncjetty [tui|settings|tray|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  Material graphical workspace; closing it leaves drives running\n  tray      Native desktop status menu\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing control interfaces leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
             Ok(())
         }
-        _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|workspace|workspace-bridge|tray|daemon|status|quit]"),
+        _ => bail!("Unknown command {mode:?}. Usage: syncjetty [tui|settings|workspace-bridge|tray|daemon|status|quit]"),
     }
 }

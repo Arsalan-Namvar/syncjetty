@@ -1,5 +1,5 @@
 export type MountState = 'Unmounted' | 'Mounting' | 'Mounted' | { Failed: string };
-export type LegacyProblem = 'account' | 'authentication' | 'conflict' | 'scope' | 'name';
+export type WorkspaceDestination = 'authentication' | 'pending' | 'account-settings';
 
 export interface Identity {
   id: string;
@@ -54,6 +54,7 @@ export interface Health {
   authorization_operation: AuthorizationOperation | null;
   authorization_outcomes: AuthorizationOutcome[];
   notice: string | null;
+  notification_status: string;
 }
 
 export interface DisconnectReview {
@@ -201,7 +202,7 @@ export interface WorkspaceBridge {
   mount(accountId: string): Promise<Health>;
   unmount(accountId: string): Promise<Health>;
   openStorage(accountId: string): Promise<Health>;
-  legacy(accountId: string | null, problem: LegacyProblem): Promise<void>;
+  closeWindow(): Promise<void>;
   quit(): Promise<void>;
   reviewDisconnect(accountId: string): Promise<DisconnectReview>;
   exportDisconnect(accountId: string, review: string, destination: string): Promise<DisconnectReview>;

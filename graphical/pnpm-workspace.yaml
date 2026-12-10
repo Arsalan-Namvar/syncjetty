@@ -1,3 +1,4 @@
+nodeLinker: hoisted
 minimumReleaseAgeExclude:
   - electron@45.6.2
 allowBuilds:

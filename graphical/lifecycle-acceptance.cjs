@@ -12,6 +12,25 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   const text = value => page.getByText(value, { exact: false }).first().waitFor();
   const snapshot = () => external('snapshot');
   const account = (state, id) => state.accounts.find(account => account.identity.id === id);
+  // Background metadata checks may refresh timestamps and reorder remote rows.
+  // Compare lifecycle safety, not discovery scheduling or cache-access recency.
+  function preservedAccount(state) {
+    const { identity, mount_path, cache_bytes, activated, needs_reconnect,
+      work_offline, paused, mount, mount_identity, uploads, conflicts,
+      pending_deletions, namespace_changes, pins, pinned_shortcuts } = state;
+    return { identity, mount_path, cache_bytes, activated, needs_reconnect,
+      work_offline, paused, mount, mount_identity, uploads, conflicts,
+      pending_deletions, namespace_changes, pins, pinned_shortcuts,
+      remote_files: [...state.remote_files].sort((a, b) => a.entry.id.localeCompare(b.entry.id)) };
+  }
+  function preservedAccounts(state) {
+    return state.accounts.map(preservedAccount).sort((a, b) => a.identity.id.localeCompare(b.identity.id));
+  }
+  function retainedBytes(state) {
+    return state.accounts.map(account => ({ id: account.identity.id,
+      bytes: fs.readFileSync(path.join(account.mount_path, 'file.bin')) }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  }
   async function selected(id, destination = 'Overview') {
     await button('All accounts').click(); await button('Refresh health').click();
     await page.getByRole('button', { name: new RegExp('Open Overview.*' + id + '@example.test') }).click();
@@ -47,14 +66,18 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await external('offline', { id: 'alice', value: true }); await external('save', { id: 'alice' });
   await external('conflict', { id: 'alice' }); await external('offline', { id: 'alice', value: true });
   const before = await snapshot();
+  const beforeAccounts = preservedAccounts(before);
+  const beforeBytes = retainedBytes(before);
   // Preferences are app-wide and startup changes only persistent enablement.
   await nativeAction('App preferences'); await text('Login startup: Disabled');
   await nativeAction('Enable login startup'); await text('Login startup: Enabled');
   assert.equal((await external('service-evidence')).enabled, true);
-  assert.deepEqual((await snapshot()).accounts, before.accounts, 'Startup opt-in started/stopped/changed account work');
+  assert.deepEqual(preservedAccounts(await snapshot()), beforeAccounts, 'Startup opt-in started/stopped/changed account work');
+  assert.deepEqual(retainedBytes(before), beforeBytes, 'Startup opt-in changed retained mounted bytes');
   await button('Disable login startup').click(); await text('Login startup: Disabled');
   assert.equal((await external('service-evidence')).enabled, false, 'Startup disable left persistent enablement installed');
-  assert.deepEqual((await snapshot()).accounts, before.accounts, 'Startup disable started/stopped/changed account work');
+  assert.deepEqual(preservedAccounts(await snapshot()), beforeAccounts, 'Startup disable started/stopped/changed account work');
+  assert.deepEqual(retainedBytes(before), beforeBytes, 'Startup disable changed retained mounted bytes');
   await external('service-mode', { value: 'permission' });
   await button('Enable login startup').click(); await text('Failed to enable unit: Access denied');
   assert.equal((await external('service-evidence')).enabled, false);
@@ -94,20 +117,21 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await nativeClose();
   const closed = await snapshot();
   assert.equal(closed.authorization_operation.id, pending.authorization_operation.id);
-  assert.deepEqual(closed.accounts, before.accounts);
+  assert.deepEqual(preservedAccounts(closed), beforeAccounts, 'Close changed account work, mounts or policy');
+  assert.deepEqual(retainedBytes(closed), beforeBytes, 'Close changed retained mounted bytes');
   assert((await layout())[2].length > 0, 'Close removed tray');
   page = await launch();
   await button('App preferences').click(); await text('Login startup: Enabled');
   await button('Disable login startup').click(); await text('Login startup: Disabled');
   assert.equal((await external('service-evidence')).enabled, false, 'Startup disable after relaunch left persistent enablement installed');
   // Account-targeted tray actions, including same-name account identities.
-  const alice = account(await snapshot(), 'alice');
+  const alice = preservedAccount(account(await snapshot(), 'alice'));
   await external('paused', { id: 'bob', value: false });
   await tray('bob', 'Pause background work');
   await until('Bob paused', async () => account(await snapshot(), 'bob').paused);
   await tray('bob', 'Work offline');
   await until('Bob Work offline', async () => account(await snapshot(), 'bob').work_offline);
-  assert.deepEqual(account(await snapshot(), 'alice'), alice);
+  assert.deepEqual(preservedAccount(account(await snapshot(), 'alice')), alice, 'Bob tray actions changed Alice work, mount or policy');
   await tray('bob', 'Resume background work');
   assert.equal(account(await snapshot(), 'bob').work_offline, true, 'Resume disabled Work offline');
   await tray('bob', 'Go online');

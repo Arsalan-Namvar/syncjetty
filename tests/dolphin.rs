@@ -3,7 +3,7 @@ mod controls;
 use controls::*;
 use syncjetty::*;
 
-// Only Google and credential adapters are controlled. Dolphin, GTK controls,
+// Only Google and credential adapters are controlled. Dolphin, Electron controls,
 // public IPC, persistence and FUSE all run as installed, isolated processes.
 #[test]
 fn dolphin_folder_access_on_wayland_and_x11() {
@@ -33,7 +33,7 @@ fn dolphin_folder_access_on_wayland_and_x11() {
         return;
     }
     if std::env::var("SYNCJETTY_TEST_DOLPHIN").as_deref() != Ok("1") {
-        eprintln!("SKIPPED ordinary Dolphin folder acceptance (not native Devices proof): set SYNCJETTY_TEST_DOLPHIN=1; both real Wayland and X11 displays, Dolphin Qt accessibility, GTK AT-SPI, and usable FUSE are required. A skip is not acceptance.");
+        eprintln!("SKIPPED ordinary Dolphin folder acceptance (not native Devices proof): set SYNCJETTY_TEST_DOLPHIN=1; both real Wayland and X11 displays, Dolphin Qt accessibility, Electron AT-SPI, and usable FUSE are required. A skip is not acceptance.");
         return;
     }
     assert!(std::env::var_os("SYNCJETTY_SKIP_FUSE").is_none(), "Dolphin acceptance requires real FUSE");

@@ -289,7 +289,9 @@ def acknowledge_refusal(pid, manager):
 
 
 def close_interfaces(root, env, log):
-    process = subprocess.Popen([BINARY, "settings"], env=env, stdout=log, stderr=log)
+    program = native.stage_graphical(root, BINARY, env)
+    env["SYNCJETTY_SETTINGS_ROOT"] = str(root)
+    process = subprocess.Popen([str(program), "settings"], env=env, stdout=log, stderr=log)
     try:
         native.Window(process, root).close()
     finally:
@@ -334,7 +336,7 @@ def exercise(manager, backend, accessibility):
         env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
             XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
             XDG_RUNTIME_DIR=str(root / "runtime"), DBUS_SESSION_BUS_ADDRESS=bus.address,
-            GDK_BACKEND=backend, GIO_EXTRA_MODULES=str(owned_modules), GTK_A11Y="atspi", NO_AT_BRIDGE="0",
+            GDK_BACKEND=backend, SYNCJETTY_WORKSPACE_BACKEND=backend, GIO_EXTRA_MODULES=str(owned_modules), GTK_A11Y="atspi", NO_AT_BRIDGE="0",
             SYNCJETTY_DEVICES_ROOT=str(root), SYNCJETTY_DEVICES_CHILD="daemon", TERM="xterm-256color")
         if backend == "wayland":
             display = pathlib.Path(os.environ["WAYLAND_DISPLAY"])

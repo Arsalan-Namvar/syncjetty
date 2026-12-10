@@ -1737,7 +1737,7 @@ impl CredentialStore for SecretService {
     }
 
     fn remove(&self, account: &str) -> anyhow::Result<()> {
-        use gtk::{gio, glib::{self, variant::ToVariant}};
+        use glib::{self, variant::ToVariant};
         validate_account(account)?;
         // SearchItems distinguishes an already-removed credential from a locked
         // or unavailable service; secret-tool's exit status cannot do that.

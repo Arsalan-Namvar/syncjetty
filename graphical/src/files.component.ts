@@ -6,7 +6,7 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectModule } from '@angular/material/select';
-import { FileItem, FileOperation, Files, HealthAccount, LegacyProblem, SearchItem, SearchPage } from './bridge';
+import { FileItem, FileOperation, Files, HealthAccount, WorkspaceDestination, SearchItem, SearchPage } from './bridge';
 
 @Component({
   selector: 'sj-files', standalone: true,
@@ -16,7 +16,7 @@ import { FileItem, FileOperation, Files, HealthAccount, LegacyProblem, SearchIte
 })
 export class FilesComponent {
   readonly account = input.required<HealthAccount>();
-  readonly openLegacy = output<LegacyProblem>();
+  readonly openDestination = output<WorkspaceDestination>();
   readonly inventory = signal<Files | null>(null);
   readonly stack = signal<string[]>([]);
   readonly offset = signal(0);

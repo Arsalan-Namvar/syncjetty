@@ -1,6 +1,5 @@
 //! Desktop adapters consume live engine mounts, never a second account store.
 use crate::Engine;
-use gtk::{gio, glib};
 use gio::prelude::*;
 use glib::variant::ToVariant;
 use std::{path::PathBuf, time::{Duration, Instant}};

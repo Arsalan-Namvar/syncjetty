@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-module.exports = async ({ page, app, external, until, root, backend, captureEvidence }) => {
+module.exports = async ({ page, app, external, until, root, backend, resize, zoom, captureEvidence }) => {
   const button = name => page.getByRole('button', { name, exact: true });
   const click = async name => { await button(name).click(); };
   const detail = page.getByRole('region', { name: 'Selected pending work detail', exact: true });
@@ -37,10 +37,31 @@ module.exports = async ({ page, app, external, until, root, backend, captureEvid
   }
   async function propose(choice) {
     await detail.getByRole('radio', { name: choice, exact: true }).check();
+    const consequences = {
+      'Keep local': /Replace the reviewed Drive contents/,
+      'Keep Drive': /replacing the local file contents/,
+      'Keep both': /separate file on Drive and locally[\s\S]*No existing sibling is overwritten/,
+    };
+    assert.match(await detail.innerText(), consequences[choice], 'Choice did not explain replacement/preservation before confirmation');
     await click('Review conflict confirmation'); await dialog.waitFor();
     await until('modal initially focuses Cancel', () => focused(dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true })));
+    assert.match(await dialog.innerText(), consequences[choice], 'Confirmation lost selected consequence');
     for (const summary of await dialog.getByText('Version support details', { exact: true }).all()) await summary.click();
+    const contrast = await dialog.getByRole('heading', { name: choice, exact: true }).evaluate(element => {
+      const rgb = color => color.match(/[\d.]+/g).map(Number);
+      let background = [0, 0, 0], remaining = 1;
+      for (let node = element; node && remaining > 0; node = node.parentElement) {
+        const channels = rgb(getComputedStyle(node).backgroundColor), alpha = channels[3] ?? 1;
+        background = background.map((value, i) => value + channels[i] * alpha * remaining); remaining *= 1 - alpha;
+      }
+      const luminance = color => color.map(value => { value /= 255; return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4; }).reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
+      const foreground = luminance(rgb(getComputedStyle(element).color).slice(0, 3)), surface = luminance(background);
+      return (Math.max(foreground, surface) + 0.05) / (Math.min(foreground, surface) + 0.05);
+    });
+    assert(contrast >= 4.5, 'Conflict consequence heading unreadable against actual composed surface');
     await dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true }).focus();
+    await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab');
+    assert.equal(await dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true }).evaluate(element => getComputedStyle(element).outlineWidth), '3px', 'Keyboard confirmation lost visible focus');
   }
   async function cancel(escape = false) {
     if (escape) await page.keyboard.press('Escape'); else await dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true }).click();
@@ -101,6 +122,8 @@ module.exports = async ({ page, app, external, until, root, backend, captureEvid
   assert.deepEqual((await pending('local')).review, reviewed, 'Cancel renewed or changed engine-reviewed versions');
   await propose('Keep Drive'); await cancel();
   assert.deepEqual(await external('remote'), before, 'Cancel mutated provider');
+  await propose('Keep both'); await cancel();
+  assert.deepEqual(await external('remote'), before, 'Keep-both cancellation changed provider state');
   await confirm('Keep local', 'local', 'LOCAL local');
   await review('drive'); await confirm('Keep Drive', 'drive', 'DRIVE drive');
 
@@ -113,11 +136,15 @@ module.exports = async ({ page, app, external, until, root, backend, captureEvid
   const failed = await pending('both');
   assert.equal(failed.journal.choice, 'KeepBoth', 'Failure discarded durable resolution journal');
   assert.deepEqual(await external('versions-bytes', { name: 'both.bin' }), bytes('LOCAL both'));
+  await until('failed resolution focuses actionable error', () => focused(page.locator('#pending-error')));
+  assert.match(await page.locator('#pending-error').innerText(), /alice@example\.test[\s\S]*both\.bin[\s\S]*Refresh versions/);
   let records = await external('remote');
   assert.deepEqual(records.both.bytes, bytes('DRIVE both'), 'Failed original upload overwrote provider');
   let copies = Object.values(records).filter(record => Buffer.from(record.bytes).toString() === 'DRIVE both' && record.file.entry.id !== 'both');
   assert.equal(copies.length, 1, 'Interrupted keep-both did not retain precisely one Drive copy');
   const copyName = copies[0].file.entry.name;
+  assert.notEqual(copyName, 'both.bin', 'Keep both reused the original local name');
+  assert.notEqual(copyName, collisionName, 'Keep both reused an occupied sibling name');
   assert.match(copyName, /^both\.bin \(Drive conflict \d{4}-\d{2}-\d{2} 2\)$/, 'Existing sibling collision was not given the engine numeric suffix');
   assert.deepEqual(records.collision.bytes, bytes('existing sibling must survive'));
   await external('versions-unrelated');
@@ -209,24 +236,31 @@ module.exports = async ({ page, app, external, until, root, backend, captureEvid
 
   await review('blocked-local');
   await external('a11y', { required: ['Local version', 'Drive version', 'Keep local', 'Keep Drive', 'Keep both', 'Review conflict confirmation'] });
-  for (const size of [[360, 640], [640, 480], [1280, 800]]) {
-    await app.evaluate(({ BrowserWindow }, dimensions) => {
-      const window = BrowserWindow.getAllWindows()[0]; window.setMinimumSize(0, 0); window.setMaximumSize(...dimensions); window.setContentSize(...dimensions); window.setResizable(false); window.hide();
-    }, size);
-    await app.evaluate(({ BrowserWindow }, dimensions) => { const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(...dimensions); window.show(); }, size);
-    await until('native conflict size', () => page.evaluate(([width, height]) => innerWidth === width && innerHeight === height, size));
-    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Comparison overflow');
-    const localBounds = await detail.getByRole('region', { name: 'Local version metadata', exact: true }).boundingBox();
-    const driveBounds = await detail.getByRole('region', { name: 'Drive version metadata', exact: true }).boundingBox();
-    assert(localBounds && driveBounds, 'Comparison side disappeared');
-    if (size[0] <= 520) assert(driveBounds.y >= localBounds.y + localBounds.height, 'Narrow comparison did not stack with explicit labels');
-    else assert(Math.abs(driveBounds.y - localBounds.y) <= 1, 'Wide comparison is not side by side');
-    await propose('Keep both');
-    assert(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), 'Confirmation overflow');
-    await cancelButton.scrollIntoViewIfNeeded();
-    await captureEvidence(page, `conflicts-${backend}-${size[0]}`, size);
-    await cancel(true);
+  for (const mode of ['light', 'dark']) {
+    await external('desktop', { appearance: mode === 'dark' ? 1 : 2, accent: null });
+    await until('conflict appearance applied', () => page.evaluate(expected => getComputedStyle(document.documentElement).colorScheme === expected, mode));
+    for (const [width, height, factor] of [[1280, 800, 1], [360, 640, 1], [640, 480, 1], [1280, 800, 2]]) {
+      await zoom(1); await resize([width, height]); await zoom(factor);
+      await until('native conflict size and zoom', () => page.evaluate(([w, h]) => Math.abs(innerWidth - w) <= 1 && Math.abs(innerHeight - h) <= 1, [width / factor, height / factor]));
+      assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.getZoomFactor()), factor, 'Zoom was not native Electron zoom');
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Comparison overflow');
+      const localBounds = await detail.getByRole('region', { name: 'Local version metadata', exact: true }).boundingBox();
+      const driveBounds = await detail.getByRole('region', { name: 'Drive version metadata', exact: true }).boundingBox();
+      assert(localBounds && driveBounds, 'Comparison side disappeared');
+      if (width / factor <= 520) assert(driveBounds.y >= localBounds.y + localBounds.height, 'Narrow comparison did not stack with explicit labels');
+      else assert(Math.abs(driveBounds.y - localBounds.y) <= 1, 'Wide comparison is not side by side');
+      await propose('Keep both');
+      assert(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), 'Confirmation overflow');
+      for (const action of [dialog.getByRole('button', { name: 'Confirm Keep both', exact: true }), cancelButton]) {
+        await action.focus();
+        await until('final action reachable', () => action.evaluate(element => { const r = element.getBoundingClientRect(); return document.activeElement === element && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; }));
+        assert(await action.evaluate(element => element.getBoundingClientRect().height >= 40), 'Confirmation action below minimum target');
+      }
+      await captureEvidence(page, `conflicts-${backend}-${mode}-${width}x${height}-${factor}x`, [width / factor, height / factor]);
+      await cancel(true);
+    }
   }
+  await zoom(1); await resize([1280, 800]);
   // Discovery can turn the content conflict into deletion/namespace review
   // while its confirmation is open. Expiry feedback must survive that change.
   for (const [entry, change] of [['transition-deleted', { deleted: true }], ['transition-outside', { outside: true }]]) {
@@ -250,6 +284,7 @@ module.exports = async ({ page, app, external, until, root, backend, captureEvid
   await detail.getByText(/Remote folder deletion is unsupported/).first().waitFor();
   assert.equal(await detail.getByRole('radio').count(), 0, 'Folder deletion inherited content choices');
   assert.equal(await detail.getByRole('button', { name: 'Refresh conflict versions' }).count(), 0);
+  assert.equal(await detail.getByRole('button', { name: /Retry|Review conflict confirmation|Confirm/ }).count(), 0, 'Folder hold exposed a bypass');
   assert((await external('remote')).archive, 'Folder hold deleted provider folder');
   assert.deepEqual(await account('bob'), bob, 'Conflict action affected another account');
   assert.deepEqual(await external('remote', { id: 'bob' }), bobProvider, 'Conflict action crossed provider identity');

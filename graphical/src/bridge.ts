@@ -95,7 +95,7 @@ export interface PendingPage {
   total: number; offset: number; rows: PendingItem[]; selected: PendingItem | null; notice: string | null;
 }
 export type Recovery = 'retry' | 'permissions' | 'refresh_folder' | 'rename' | 'inspect' | 'retry_pin' | 'unpin';
-export interface ReviewedEntry { id: string; name: string; parents: string[]; version: string | null; content_revision: string | null; size: string | null; mime_type: string; shortcut?: unknown }
+export interface ReviewedEntry { id: string; name: string; parents: string[]; version: string | null; content_revision: string | null; size: string | null; modified_time: string | null; mime_type: string; shortcut?: unknown }
 export interface ReviewedRemote { entry: ReviewedEntry; revision: string }
 export type TypedConflictReview = { kind: 'namespace'; local: ReviewedEntry; remote: ReviewedRemote } | { kind: 'deletion'; review: { account_id: string; local: ReviewedEntry; local_generation: number; local_digest: string | null; remote: { file: ReviewedRemote; trashed: boolean }; restored?: ReviewedRemote | null; local_deleted: boolean }; choice: 'KeepEdited' | 'DeleteBoth' | null };
 

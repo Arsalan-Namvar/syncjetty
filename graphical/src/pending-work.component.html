@@ -59,6 +59,7 @@
             <button mat-button (click)="exceptions(-1)" [disabled]="exceptionOffset() === 0">Previous pin exceptions</button>
             <button mat-button (click)="exceptions(1)" [disabled]="exceptionOffset() + 40 >= item.exception_count">Next pin exceptions</button>
           }
+          @if (reviewExpired()) { <p id="content-review-expired" class="failure-banner" role="alert" tabindex="-1">Review expired: local or Drive state changed. Refresh the current conflict review and make a new choice.</p> }
           <div class="pending-actions" [attr.aria-busy]="busy()">
             @if (has(item, 'typed_conflict')) {
               <button mat-stroked-button (click)="reviewTyped(item)" [disabled]="!!stale() || missing() || busy()">Refresh conflict review</button>
@@ -83,7 +84,6 @@
               }
             }
             @if (has(item, 'content_review')) {
-              @if (reviewExpired()) { <p id="content-review-expired" class="failure-banner" role="alert" tabindex="-1">Review expired: local or Drive state changed. Refresh versions and make a new choice.</p> }
               <button mat-stroked-button (click)="reviewContent(item)" [disabled]="!!stale() || missing() || busy()">Refresh conflict versions</button>
               @if (contentReview(); as reviewed) {
                 <sj-conflict-metadata [review]="reviewed" />

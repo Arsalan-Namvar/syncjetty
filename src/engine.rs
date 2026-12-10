@@ -95,6 +95,7 @@ struct Shared {
 }
 struct MountedSession {
     session: fuser::BackgroundSession,
+    fuse_connection: std::os::fd::OwnedFd,
     namespace: Arc<StdMutex<crate::filesystem::Namespace>>,
     root_identity: (u64, u64),
     mount_id: u64,

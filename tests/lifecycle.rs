@@ -61,6 +61,11 @@ async fn independent_unmount_recovers_retained_work_with_and_without_snapshot_re
     for reconcile_first in [true, false] {
         let output = tokio::process::Command::new("fusermount3").arg("-u").arg("--").arg(&mount).output().await.unwrap();
         assert!(output.status.success(), "independent unmount: {}", String::from_utf8_lossy(&output.stderr));
+        // A different engine can immediately receive the detached mount's kernel
+        // ID. Its live filesystem must not make Alice's retired session live.
+        let unrelated_cloud = Cloud::new();
+        let unrelated = open(&root.path().join(format!("unrelated-{reconcile_first}.sqlite")), &unrelated_cloud);
+        connect(&unrelated, "alice", &root.path().join(format!("unrelated-{reconcile_first}"))).await;
         if reconcile_first {
             let detached = engine.command(Command::Snapshot).await.unwrap();
             assert_eq!(account(&detached, "alice").mount, MountState::Unmounted);
@@ -88,6 +93,7 @@ async fn independent_unmount_recovers_retained_work_with_and_without_snapshot_re
         assert_eq!([cloud.effects("alice"), cloud.effects("bob")], effects);
         assert_eq!(cloud.bytes("alice", "file"), REMOTE);
         assert_eq!(cloud.bytes("alice", "cold"), ORIGINAL);
+        unrelated.command(Command::Quit).await.unwrap();
     }
     engine.command(Command::Quit).await.unwrap();
 }

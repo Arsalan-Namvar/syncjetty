@@ -94,7 +94,10 @@ import type { TypedConflictReview, ReviewedEntry } from './bridge';
 })
 export class PendingWorkComponent {
   readonly identity = input.required<Identity>();
+  readonly initialTarget = input<PendingTarget | null>(null);
+  readonly navigationId = input<number | null>(null);
   readonly openConflict = output<void>();
+  readonly reviewReady = output<string | null>();
   readonly page = signal<PendingPage | null>(null);
   readonly selected = signal<PendingItem | null>(null);
   readonly target = signal<PendingTarget | null>(null);
@@ -204,6 +207,8 @@ export class PendingWorkComponent {
   private serial = 0;
   private disposed = false;
   private activeAccount = '';
+  private activeTarget: PendingTarget | null = null;
+  private activeNavigation: number | null = null;
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private recoveryOrigin: HTMLElement | null = null;
 
@@ -222,11 +227,13 @@ export class PendingWorkComponent {
   constructor() {
     effect(() => {
       const id = this.identity().id;
-      if (id === this.activeAccount) return;
-      this.activeAccount = id;
+      const target = this.initialTarget();
+      const navigation = this.navigationId();
+      if (id === this.activeAccount && target === this.activeTarget && navigation === this.activeNavigation) return;
+      this.activeAccount = id; this.activeTarget = target; this.activeNavigation = navigation;
       untracked(() => {
         ++this.serial;
-        this.page.set(null); this.selected.set(null); this.target.set(null);
+        this.page.set(null); this.selected.set(null); this.target.set(target);
         this.offset.set(0); this.exceptionOffset.set(0); this.confirmation.set(null);
         this.typedReview.set(null); this.conflictChoice.set('');
         this.clearContentReview();
@@ -260,9 +267,11 @@ export class PendingWorkComponent {
         const contentReviewed = this.contentReview();
         if (contentReviewed && JSON.stringify(page.selected?.conflict_review) !== JSON.stringify(contentReviewed)) this.expireContentReview();
       }
+      this.reviewReady.emit(this.target() && !page.selected ? 'Requested pending review changed; refresh Pending work. No resolution was executed.' : null);
     } catch (error: unknown) {
       if (!this.disposed && serial === this.serial) {
         this.stale.set(String(error));
+        this.reviewReady.emit('Pending review unavailable: ' + String(error) + '. Refresh connection and retry; no resolution was executed.');
         if (this.typedReview()) { this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set(''); }
         if (this.contentReview()) this.expireContentReview();
       }

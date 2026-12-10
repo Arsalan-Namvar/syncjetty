@@ -75,8 +75,8 @@ let app;
       assert.deepEqual(snapshot.accounts.find(a => a.identity.id === 'alice'), alice, 'Cancellation changed existing Alice');
       return snapshot;
     }
-    // A real helper pipe loses an accepted Connect response. Neither Cancel nor
-    // native close may acknowledge while the credential adapter is publishing.
+    // A real helper pipe loses an accepted Connect response. Explicit Cancel
+    // still fences publication; native Close leaves daemon-owned sign-in alive.
     await external('credential-hold', { value: true });
     await external('helper-response-hold', { value: true });
     dialog = await begin('alice');
@@ -101,15 +101,23 @@ let app;
     dialog = await begin('alice');
     await external('helper-response-entered'); await external('credential-entered');
     await external('helper-drop'); await text(dialog, 'Google connection unavailable:');
+    const closingOperation = (await external('snapshot')).authorization_operation;
+    const closingProcess = app.process();
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
-    await external('cancel-request-entered');
-    assert(await dialog.isVisible(), 'Lost Connect response let native close bypass publication settlement');
-    await external('credential-hold', { value: false });
-    await until('lost-response close settled', async () => !(await external('snapshot')).authorizing);
-    await app.close(); app = undefined;
+    await until('lost-response window closed independently', () => closingProcess.exitCode !== null);
+    app = undefined;
+    assert.equal((await external('snapshot')).authorization_operation.id, closingOperation.id, 'Native close cancelled sign-in after lost response');
     await external('helper-response-hold', { value: false });
-    assert.deepEqual((await external('snapshot')).accounts.find(a => a.identity.id === 'alice'), alice);
     page = await launch();
+    await click(page, 'Cancel pending Google sign-in');
+    await text(page, 'Waiting for Google sign-in cancellation');
+    await external('cancel-request-entered');
+    assert.equal((await external('snapshot')).authorization_operation.id, closingOperation.id, 'Reopened cancellation acknowledged before credential publication settled');
+    assert.equal(await page.getByText('Google sign-in cancellation acknowledged.', { exact: false }).count(), 0);
+    await external('credential-hold', { value: false });
+    await text(page, 'Google sign-in cancellation acknowledged.');
+    assert.equal((await external('snapshot')).authorizing, false);
+    assert.deepEqual((await external('snapshot')).accounts.find(a => a.identity.id === 'alice'), alice);
     // A completed setup receipt cannot cancel sign-in subsequently started by
     // real GTK controls, including when a duplicate setup Connect is refused.
     dialog = await begin('unavailable'); await text(dialog, 'Google is unavailable');
@@ -189,7 +197,7 @@ let app;
       assert.deepEqual(afterCancel.mount, bob.mount, 'Cancel changed the failed mount outcome');
       assert.equal(afterCancel.mount_path, corrected); assert.equal(afterCancel.cache_bytes, 3145728);
       fs.writeFileSync(path.join(root, backend + '-activation-mount-failure-public-state.json'), JSON.stringify(snapshot, null, 2));
-      console.log('PASS ' + backend + ': mount-failure context only — real controls/IPC/daemon refusal, retained identity/settings, explicit correction/retry, truthful cancel and account isolation, lost accepted Connect response fenced for Cancel and native close, other-surface sign-in isolation and duplicate-connect refusal. Full mounted activation/read acceptance remains unverified; run without --mount-failure-context on a FUSE-capable host.');
+      console.log('PASS ' + backend + ': mount-failure context only — real controls/IPC/daemon refusal, retained identity/settings, explicit correction/retry, truthful Cancel and account isolation, lost accepted Connect response fenced for Cancel and preserved on native Close, other-surface sign-in isolation and duplicate-connect refusal. Full mounted activation/read acceptance remains unverified; run without --mount-failure-context on a FUSE-capable host.');
       return;
     }
     for (const [id, message] of [['unavailable', 'Google is unavailable'], ['configuration', 'Install a release with Google sign-in enabled'], ['invalid', 'incomplete or invalid']]) {
@@ -212,21 +220,30 @@ let app;
     await external('credential-hold', { value: false });
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual((await external('snapshot')).accounts.find(a => a.identity.id === 'alice'), alice);
-    // Native window close during pending sign-in cancels without stopping daemon.
+    // Native window close preserves pending browser sign-in and the daemon.
     dialog = await begin('cancel'); await text(dialog, 'Waiting for Google authorization');
+    const pendingClose = (await external('snapshot')).authorization_operation;
+    const pendingProcess = app.process();
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
-    await until('pending close settled', async () => !(await external('snapshot')).authorizing);
-    await app.close(); app = undefined;
-    assert.equal((await external('snapshot')).accounts.length, 1);
+    await until('pending controls closed', () => pendingProcess.exitCode !== null);
+    app = undefined;
+    assert.equal((await external('snapshot')).authorization_operation.id, pendingClose.id);
     page = await launch();
-    // Close must wait for a new identity's in-flight credential publication too.
+    await click(page, 'Cancel pending Google sign-in');
+    await text(page, 'Google sign-in cancellation acknowledged.');
+    assert.equal((await external('snapshot')).authorizing, false);
+    assert.equal((await external('snapshot')).accounts.length, 1);
+    // Close also preserves a new identity's in-flight credential publication.
     await external('credential-hold', { value: true });
     dialog = await begin('bob'); await external('credential-entered');
+    const publishing = (await external('snapshot')).authorization_operation;
+    const publishingProcess = app.process();
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
-    assert(await dialog.isVisible(), 'Window disappeared during held publication');
+    await until('publication controls closed', () => publishingProcess.exitCode !== null);
+    app = undefined;
+    assert.equal((await external('snapshot')).authorization_operation.id, publishing.id);
     await external('credential-hold', { value: false });
-    await until('new-identity close settled', async () => !(await external('snapshot')).authorizing);
-    await app.close(); app = undefined;
+    await until('new-identity publication settled', async () => !(await external('snapshot')).authorizing);
     let snapshot = await external('snapshot');
     assert.equal(snapshot.accounts.find(a => a.identity.id === 'bob').activated, false, 'Close activated Bob');
     assert.deepEqual(snapshot.accounts.find(a => a.identity.id === 'alice'), alice);
@@ -354,7 +371,7 @@ let app;
     assert.equal(snapshot.accounts.find(a => a.identity.id === 'bob').cache_bytes, 2097152, 'Activation budget not durable');
     assert.equal(snapshot.accounts.find(a => a.identity.id === 'carol').activated, false, 'Cancelled review activated on restart');
     fs.writeFileSync(path.join(root, backend + '-activation-public-state.json'), JSON.stringify(snapshot, null, 2));
-    console.log('PASS ' + backend + ': guided identity/storage/deletion review, acknowledgment, real FUSE activation/read, all invalid paths/units, preserved context and account isolation, pending/publication cancellation and window close, lost accepted Connect response fenced for Cancel and native close, other-surface sign-in isolation and duplicate-connect refusal, four-account limit, durable settings. Controlled adapters only; no live Google consent.');
+    console.log('PASS ' + backend + ': guided identity/storage/deletion review, acknowledgment, real FUSE activation/read, all invalid paths/units, preserved context and account isolation, explicit pending/publication cancellation, native close retains sign-in/publication, lost accepted Connect response fenced for Cancel and retained on Close, other-surface sign-in isolation and duplicate-connect refusal, four-account limit, durable settings. Controlled adapters only; no live Google consent.');
   } finally {
     await external('credential-hold', { value: false });
     await external('helper-response-hold', { value: false });

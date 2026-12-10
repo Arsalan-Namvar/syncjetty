@@ -149,10 +149,14 @@ impl Service {
                                     if action != "review" && action != "default" { return; }
                                     let Some(problem) = routes.borrow().get(&id).cloned() else { return; };
                                     let current = runtime.block_on(engine.command(Command::Snapshot));
-                                    if !current.is_ok_and(|s| s.notifications.problems.iter().any(|p| p.key == problem.key)) { return; }
+                                    if !current.is_ok_and(|s| s.notifications.problems.iter().any(|p| p.key == problem.key)) {
+                                        action_failure.set(true);
+                                        let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, "Notification review is no longer available or the account is disconnected. Open Syncjetty workspace, refresh All accounts and inspect current pending work. No resolution was executed."));
+                                        return;
+                                    }
                                     if open_settings(bus, &problem, &settings_program, &stop).is_err() && !stop.is_cancelled() {
                                         action_failure.set(true);
-                                        let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, "Notification action could not open settings. Run syncjetty settings and select the affected account."));
+                                        let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, "Notification action could not open the selected review. Install the graphical bundle, check display access, then run syncjetty workspace and select the affected account. Pending work is retained."));
                                     } else { action_failure.set(false); }
                                 }
                             }));
@@ -185,10 +189,10 @@ impl Service {
                                     // must not replay old problems as new notifications.
                                     if runtime.block_on(engine.notification_delivery(Some(&problem.key), Outcome::Attempted, &status)).is_err() { continue; }
                                     if stop.is_cancelled() { break; }
-                                    let buttons: Vec<&str> = if actions { vec!["default", "Review account", "review", "Review account"] } else { vec![] };
+                                    let buttons: Vec<&str> = if actions { vec!["default", "Review pending work", "review", "Review pending work"] } else { vec![] };
                                     let hints = HashMap::<String, glib::Variant>::new();
                                     let summary = format!("Syncjetty — {}", account_label(&problem.account_email));
-                                    let body = format!("{} Open Syncjetty settings to review this account.", problem.reason);
+                                    let body = format!("{} Open Syncjetty workspace to review this account; no recovery choice is executed by opening it.", problem.reason);
                                     let parameters = ("Syncjetty", 0u32, "dialog-warning", summary, body, buttons, hints, -1i32).to_variant();
                                     match call(bus, "Notify", Some(&parameters), &stop).ok().and_then(|v| v.get::<(u32,)>()) {
                                         Some((id,)) => { let mut delivered = problem.clone(); delivered.native_id = Some(id); delivered.server_owner.clone_from(&owner); routes.borrow_mut().insert(id, delivered); let _ = runtime.block_on(engine.notification_accepted(&problem.key, id, owner.clone(), &status)); }
@@ -201,7 +205,7 @@ impl Service {
                                 }
                         }
                     }
-                    if action_failure.get() { status.push_str(" Notification action could not open settings. Run syncjetty settings and select the affected account."); }
+                    if action_failure.get() { status.push_str(" Notification action could not open the selected review, or it is no longer available. Install the graphical bundle, check the display/connection, then run syncjetty workspace and select the affected account. No resolution was executed."); }
                     if !stop.is_cancelled() && status != last_status { let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, &status)); last_status = status; }
                     if !stop.is_cancelled() { std::thread::sleep(Duration::from_millis(500)); }
                 }
@@ -227,27 +231,22 @@ pub(crate) fn surface_name() -> String {
     let digest = hash.finalize();
     format!("io.github.syncjetty.Settings.s{:x}", digest)
 }
-fn open_settings(bus: &gio::DBusConnection, problem: &Problem, program: &std::path::Path, cancel: &gio::Cancellable) -> anyhow::Result<()> {
+fn open_settings(_bus: &gio::DBusConnection, problem: &Problem, program: &std::path::Path, cancel: &gio::Cancellable) -> anyhow::Result<()> {
     anyhow::ensure!(!cancel.is_cancelled(), "Notification worker is stopping");
-    if bus.call_sync(Some(&surface_name()), "/io/github/syncjetty/Settings", "io.github.syncjetty.Settings", "ShowProblem",
-        Some(&(problem.account_id.as_str(), problem.kind.as_str()).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, 1500, Some(cancel)).is_ok() { return Ok(()); }
-    anyhow::ensure!(!cancel.is_cancelled(), "Notification worker is stopping");
-    // The executable is selected by the daemon, never by notification data.
-    let mut child = std::process::Command::new(program).args(["settings", "--account", &problem.account_id, "--problem", &problem.kind])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // The Rust launcher acknowledges the actual selected renderer review, not
+    // process creation. No Gtk surface fallback can silently lose the target.
+    let mut command = std::process::Command::new(program);
+    command.args(["workspace", "--account", &problem.account_id, "--problem", &problem.kind]);
+    if let Some(entry) = &problem.entry_id { command.arg("--entry").arg(entry); }
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(18);
     while !cancel.is_cancelled() && Instant::now() < deadline {
-        // A remote GtkApplication invocation may exit after forwarding while
-        // the primary is still registering its acknowledged routing surface.
         if let Some(status) = child.try_wait()? {
-            if !status.success() { anyhow::bail!("Settings exited before routing: {status}"); }
-        }
-        if bus.call_sync(Some(&surface_name()), "/io/github/syncjetty/Settings", "io.github.syncjetty.Settings", "ShowProblem", Some(&(problem.account_id.as_str(), problem.kind.as_str()).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, 300, Some(cancel)).is_ok() {
-            std::thread::spawn(move || { let _ = child.wait(); });
+            anyhow::ensure!(status.success(), "Workspace did not open the selected review: {status}; install the graphical bundle and check display/connection");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     std::thread::spawn(move || { let _ = child.wait(); });
-    anyhow::bail!("Settings did not expose a working control surface")
+    anyhow::bail!("Workspace did not acknowledge the selected review; pending work is retained")
 }

@@ -250,8 +250,8 @@ impl Drive for DesktopDrive {
     async fn shared_drives(&self, credentials: &Credentials, page: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
         self.record(credentials, "shared-drives", "")?;
         self.available(credentials)?;
+        if self.0.join("fail-drives").exists() { return Err(ProviderError::Unavailable); }
         if self.0.join("files-fixture").exists() {
-            if self.0.join("fail-drives").exists() { return Err(ProviderError::Unavailable); }
             let id = if page.is_some() { "team-two" } else { "team" };
             let drives = if self.0.join("lost-membership").exists() && id == "team" { vec![] } else {
                 vec![SharedDrive { id: id.into(), name: format!("Workspace {id}"), available: true, last_success: None, error: None }]
@@ -486,8 +486,10 @@ fn graphical_settings_on_real_desktop() {
                 let daemon = ipc::Daemon::acquire().unwrap();
                 let engine = Engine::open_with_disk_space(daemon.state_path(), Dependencies {
                     drive: Arc::new(DesktopDrive(root.clone(), std::sync::Mutex::new(()))), credentials: Arc::new(Vault(root.clone())),
-                }, Arc::new(DesktopDisk(root))).unwrap();
-                daemon.serve_with_settings_program(engine, PathBuf::from(env!("CARGO_BIN_EXE_syncjetty"))).await.unwrap();
+                }, Arc::new(DesktopDisk(root.clone()))).unwrap();
+                let program = root.join("bin/syncjetty");
+                let program = if program.exists() { program } else { PathBuf::from(env!("CARGO_BIN_EXE_syncjetty")) };
+                daemon.serve_with_settings_program(engine, program).await.unwrap();
             }),
             "window" => { install_window_capture(); settings::run_targeted(ipc::Client::new().unwrap(), None).unwrap(); }
             "tui" => runtime.block_on(tui::run(ipc::Client::new().unwrap())).unwrap(),

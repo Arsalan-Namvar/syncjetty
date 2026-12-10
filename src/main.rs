@@ -49,9 +49,23 @@ async fn run() -> Result<()> {
         }
         return settings::run_targeted(Client::new()?, account.map(|account| (account, problem)));
     }
+    if mode == "workspace" {
+        let mut account = None;
+        let mut problem = "account".to_owned();
+        let mut entry = None;
+        while let Some(flag) = args.next() {
+            let value = args.next().ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))?;
+            match flag.as_str() {
+                "--account" => account = Some(value),
+                "--problem" => problem = value,
+                "--entry" => entry = Some(value),
+                _ => bail!("Usage: syncjetty workspace [--account ID] [--problem CATEGORY] [--entry ID]"),
+            }
+        }
+        return workspace::launch_targeted(account, problem, entry);
+    }
     if args.next().is_some() { bail!("Usage: syncjetty [tui|settings|workspace|workspace-bridge|tray|daemon|status|quit]"); }
     match mode.as_str() {
-        "workspace" => workspace::launch(),
         "workspace-bridge" => workspace::bridge(Client::new()?).await,
         "daemon" => {
             let daemon = Daemon::acquire()?;

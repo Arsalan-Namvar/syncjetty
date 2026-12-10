@@ -11,10 +11,15 @@ const engine = index < 0 ? path.join(process.resourcesPath, 'syncjetty') : proce
 if (!engine || !path.isAbsolute(engine)) throw new Error('An absolute engine path is required');
 const entry = path.join(__dirname, 'dist', 'browser', 'index.html');
 const entryURL = pathToFileURL(entry).href;
-// One host/bridge owns application preferences, including subsequent launches.
-const ownsPreferences = app.requestSingleInstanceLock();
+// Electron may reorder second-instance argv; forward the parsed launch payload
+// through its structured additionalData instead of pairing reordered switches.
+const initialNavigation = readNavigation(process.argv);
+const ownsPreferences = app.requestSingleInstanceLock(initialNavigation);
 if (!ownsPreferences) app.quit();
-app.on('second-instance', () => { if (window) { window.show(); window.focus(); } });
+app.on('second-instance', (_event, _argv, _workingDirectory, navigation) => {
+  enqueueNavigation(navigation);
+  if (window) { window.show(); window.focus(); }
+});
 let helper;
 let pending;
 let window;
@@ -24,12 +29,42 @@ let setupAttempt;
 let closing = false;
 let connectionPending;
 let cancellationPending;
+const net = require('node:net');
+const navigations = [];
+let navigationSerial = 0;
+let navigationReady = false;
+let navigationInFlight = false;
+function readNavigation(argv) {
+  const flag = name => { const index = argv.indexOf(name); return index < 0 ? null : argv[index + 1]; };
+  return { accountId: flag('--account'), problem: flag('--problem') || 'account', entryId: flag('--entry'), receipt: flag('--route-receipt') };
+}
+function enqueueNavigation(navigation) {
+  if (!navigation || typeof navigation !== 'object' || Array.isArray(navigation) ||
+      !['accountId', 'entryId', 'receipt'].every(key => navigation[key] === null || typeof navigation[key] === 'string') ||
+      typeof navigation.problem !== 'string') throw new Error('Invalid navigation target');
+  const { receipt, accountId, problem, entryId } = navigation;
+  const target = { id: ++navigationSerial, accountId, problem, entryId };
+  if (receipt && (!path.isAbsolute(receipt) || path.dirname(receipt) !== process.env.XDG_RUNTIME_DIR || !path.basename(receipt).startsWith('syncjetty-route-'))) throw new Error('Invalid navigation receipt');
+  navigations.push({ target, receipt });
+  publishNavigation();
+}
+function publishNavigation() {
+  if (!navigationReady || !window || navigationInFlight || !navigations.length) return;
+  navigationInFlight = true;
+  window.webContents.send('workspace:navigation', navigations[0].target);
+}
+enqueueNavigation(initialNavigation);
 
-async function cancelSetup() {
+async function cancelSetup(recoveredOperation) {
   if (cancellationPending) return cancellationPending;
   cancellationPending = (async () => {
     if (connectionPending) await connectionPending.catch(() => {});
-    const operation_id = setupAttempt;
+    let operation_id = setupAttempt;
+    if (recoveredOperation !== undefined) {
+      const current = (await request({ action: 'status' })).authorization_operation;
+      if (!current || current.id !== recoveredOperation || current.reconnect !== null) throw new Error('Pending Google sign-in changed. Refresh health before cancelling; no other authorization was cancelled.');
+      operation_id = current.id;
+    }
     if (!operation_id) return request({ action: 'status' });
     // Keep the receipt on transport loss: only the engine can settle an attempt
     // whose Connect response was lost, including credential publication.
@@ -112,6 +147,24 @@ function trusted(event) {
 app.whenReady().then(async () => {
   if (!ownsPreferences) return;
   ipcMain.handle('workspace:status', event => { trusted(event); return request({ action: 'status' }); });
+  ipcMain.handle('workspace:navigation-ready', event => { trusted(event); navigationReady = true; publishNavigation(); });
+  ipcMain.handle('workspace:navigation-done', (event, id, error) => {
+    trusted(event);
+    if (!navigations.length || navigations[0].target.id !== id || (error !== null && typeof error !== 'string')) throw new Error('Invalid navigation acknowledgement');
+    const navigation = navigations.shift();
+    navigationInFlight = false;
+    if (navigation.receipt) {
+      const connection = net.createConnection(navigation.receipt, () => connection.end(error === null ? 'ok' : error.slice(0, 12000)));
+      connection.on('error', error => console.error('Navigation acknowledgement unavailable:', error.message));
+    }
+    publishNavigation();
+  });
+  ipcMain.handle('workspace:startup', event => { trusted(event); return request({ action: 'startup' }); });
+  ipcMain.handle('workspace:set-startup', (event, enabled) => {
+    trusted(event);
+    if (typeof enabled !== 'boolean') throw new Error('Invalid login-startup choice');
+    return request({ action: 'set_startup', enabled });
+  });
   ipcMain.handle('workspace:cache-budget', (event, account_id, cache_bytes) => {
     trusted(event);
     if (typeof account_id !== 'string' || account_id.length > 4096) throw new Error('Invalid account identity');
@@ -193,7 +246,11 @@ app.whenReady().then(async () => {
     try { return await connectionPending; }
     finally { connectionPending = undefined; }
   });
-  ipcMain.handle('workspace:cancel-setup', event => { trusted(event); return cancelSetup(); });
+  ipcMain.handle('workspace:cancel-setup', (event, operationId) => {
+    trusted(event);
+    if (operationId !== undefined && (typeof operationId !== 'string' || !operationId || operationId.length > 4096)) throw new Error('Invalid authorization operation');
+    return cancelSetup(operationId);
+  });
   ipcMain.handle('workspace:activate', async (event, account_id, mount_path, cache_value, cache_unit, accept_deletion) => {
     trusted(event);
     if ([account_id, mount_path, cache_value].some(value => typeof value !== 'string' || value.length > 4096)
@@ -262,16 +319,8 @@ app.whenReady().then(async () => {
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false,
       contextIsolation: true, sandbox: true, webSecurity: true, spellcheck: false },
   });
-  window.on('close', event => {
-    if (closing || (!setupAttempt && !connectionPending && !cancellationPending)) return;
-    event.preventDefault();
-    if (window.webContents.isDestroyed()) return;
-    cancelSetup().then(() => { closing = true; window.close(); }).catch(error => {
-      // Do not close while publication settlement is unknown. A retry of the
-      // window close retries cancellation; no disconnect is ever synthesized.
-      void dialog.showMessageBox(window, { type: 'error', title: 'Setup cancellation not acknowledged', message: 'Keep this window open and retry closing. No disconnect was requested.', detail: error.message, buttons: ['Keep window open'] });
-    });
-  });
+  // Closing controls never cancels daemon-owned authorization or work. The
+  // explicit setup Cancel button still waits for credential publication.
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event, url) => { if (!localWorkspace(url)) event.preventDefault(); });
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -283,14 +332,7 @@ app.whenReady().then(async () => {
   preferenceTimer = setInterval(pollPreferences, 1000);
 });
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', event => {
-  if (!closing && (setupAttempt || connectionPending || cancellationPending)) {
-    event.preventDefault();
-    cancelSetup().then(() => { closing = true; app.quit(); }).catch(error => {
-      if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { type: 'error', title: 'Setup cancellation not acknowledged', message: 'Keep this window open and retry closing. No disconnect was requested.', detail: error.message, buttons: ['Keep window open'] });
-    });
-    return;
-  }
+app.on('before-quit', () => {
   stopped = true;
   clearInterval(preferenceTimer);
   // Closing controls ends only the helper. The daemon owns its own lifetime.

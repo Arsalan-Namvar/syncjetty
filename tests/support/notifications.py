@@ -214,7 +214,7 @@ def exercise(backend):
             answer = input(f"{backend}: observe actual {kind} notification for {account}@example.test with sanitized reason. Type observed: ")
             assert answer == "observed", "Native rendering was not observed"
         return result
-    def native_action(p, label="Review account"):
+    def native_action(p, label="Review pending work"):
         if notification:
             # A fresh, separate observer avoids both stale children after the
             # first notification closes and synchronous GTK self-deadlock.
@@ -278,40 +278,18 @@ def exercise(backend):
         if notification:
             s.until("mount after restart", lambda: s.account(root, "alice")["mount"] == "Mounted")
             assert len(notification.calls) == count
-        # Open settings by the real notification action with no existing full window.
+        # This engine-only fixture has no installed graphical bundle. The real
+        # notification action must report that missing prerequisite, never fall
+        # back to an untargeted GTK window. Actual Material navigation and
+        # non-resolving review are covered by strict graphical --lifecycle.
         (root / "revoked-bob").touch()
         control("SetPaused", account_id="bob", paused=False)
         auth = notify("authentication", "bob")
         native_action(auth, "Open notification")
-        # Spawned CLI uses the actual app, not the fixture's test executable.
-        def routed_window():
-            desktop = s.Atspi.get_desktop(0)
-            for index in range(desktop.get_child_count()):
-                app = desktop.get_child_at_index(index)
-                if app is None or app.get_process_id() == os.getpid():
-                    continue
-                # This is a new production settings process, not the initial
-                # fixture window whose cache Window.locate() disabled. Read
-                # its live account state while the routed snapshot arrives.
-                # Leave our in-process GTK notification server cached: its
-                # synchronous getters would otherwise block its own loop.
-                app.set_cache_mask(s.Atspi.Cache.NONE)
-                for node in s.walk(app):
-                    if (node.get_name() == "Syncjetty Settings" and node.get_role() != s.Atspi.Role.APPLICATION
-                            and node.get_state_set().contains(s.Atspi.StateType.SHOWING)):
-                        if any(child.get_description() == "Selected account" and "bob@example.test" in s.text(child)
-                               for child in s.walk(node)):
-                            return node
-        routed = s.until("notification opens settings for Bob", routed_window)
-        routed_pid = routed.get_process_id()
-        class ActualProcess:
-            pid = routed.get_process_id()
-            def poll(self): return None
-        window = s.Window.__new__(s.Window)
-        window.root = routed
-        window.process = ActualProcess()
-        window.capture_dir = captures
-        window.label_contains("Selected account", "bob@example.test")
+        s.until("missing graphical launcher actionable", lambda: "could not open" in s.request(root)["notifications"]["status"])
+        process = s.launch(env, "window", log); processes.append(process)
+        window = s.Window(process, captures)
+        window.select_account("bob")
         assert s.account(root, "bob")["needs_reconnect"]
         (root / "next-identity").write_text("bob")
         window.click("Reconnect Google")
@@ -330,7 +308,8 @@ def exercise(backend):
         window.select_account("bob")
         blocked = notify("upload")
         native_action(blocked)
-        window.label_contains("Selected account", "alice@example.test")
+        s.until("blocked upload notification route failure retained", lambda: "could not open" in s.request(root)["notifications"]["status"])
+        window.select_account("alice")
         assert (mount / "permission.txt").read_bytes() == b"permission-held save"
         assert bytes(json.loads(remote.read_text())["permission"]["bytes"]) == b"original bytes"
         (root / "deny-upload").unlink()

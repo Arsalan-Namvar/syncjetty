@@ -794,6 +794,10 @@ async fn ordinary_pin_failures_never_publish_partial_bytes_and_repin_retries() {
         ("beta", "beta.bin", BETA, Some(ProviderError::PermissionDenied("download is forbidden".into()))),
         ("alpha", "alpha.bin", ALPHA, None),
     ] {
+        // Online transitions can still be replaying discovery. Establish the
+        // current scope before injecting a download-only failure.
+        engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+        support::settled(&engine).await;
         if let Some(error) = failure { cloud.failures.lock().unwrap().insert(("alice".into(), id.into()), error); }
         if id == "alpha" { space.0.store(0, Ordering::SeqCst); }
         pin(&engine, "alice", id, true).await;

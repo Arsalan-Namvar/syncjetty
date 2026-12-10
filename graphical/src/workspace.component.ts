@@ -12,7 +12,7 @@ import { DisconnectComponent } from './disconnect.component';
 import { AccountCacheComponent } from './account-cache.component';
 import { FilesComponent } from './files.component';
 import { AccountActivityComponent } from './account-activity.component';
-import { Health, HealthAccount, Identity, LegacyProblem, needsAttention } from './bridge';
+import { Health, HealthAccount, Identity, LegacyProblem, NavigationTarget, PendingTarget, Startup, needsAttention } from './bridge';
 import { PendingWorkComponent } from './pending-work.component';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
@@ -41,6 +41,12 @@ export class WorkspaceComponent {
   readonly route = signal<Route>('accounts');
   readonly selection = signal<Identity | null>(null);
   readonly page = signal(0);
+  readonly startup = signal<Startup | null>(null);
+  readonly startupError = signal<string | null>(null);
+  readonly startupBusy = signal(false);
+  readonly startupMessage = signal<string | null>(null);
+  readonly pendingTarget = signal<PendingTarget | null>(null);
+  readonly navigationId = signal<number | null>(null);
   readonly preferences = inject(AppearancePreferences);
   readonly accounts = computed(() => this.health()?.accounts ?? []);
   readonly selected = computed(() => this.accounts().find(account => account.identity.id === this.selection()?.id) ?? null);
@@ -53,6 +59,7 @@ export class WorkspaceComponent {
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private focusFrame: number | undefined;
   private disposed = false;
+  private navigationReview: number | null = null;
 
   constructor() {
     this.destroyRef.onDestroy(() => {
@@ -60,6 +67,8 @@ export class WorkspaceComponent {
       clearTimeout(this.refreshTimer);
       if (this.focusFrame !== undefined) cancelAnimationFrame(this.focusFrame);
     });
+    const unsubscribe = window.syncjetty.onNavigation(target => { void this.openNavigation(target); });
+    this.destroyRef.onDestroy(unsubscribe);
     void this.refresh();
   }
 
@@ -103,6 +112,8 @@ export class WorkspaceComponent {
   navigate(route: Route): void {
     this.route.set(route);
     if (route === 'overview') void this.refresh();
+    if (route === 'preferences') void this.refreshStartup();
+    if (route !== 'pending') this.pendingTarget.set(null);
     this.focusWorkspace();
   }
 
@@ -161,6 +172,77 @@ export class WorkspaceComponent {
       this.actionBusy.set(false);
     }
   }
+  async refreshStartup(enabled?: boolean): Promise<void> {
+    if (this.startupBusy()) return;
+    this.startupBusy.set(true); this.startupError.set(null); this.startupMessage.set(null);
+    try {
+      const state = enabled === undefined ? await window.syncjetty.startup() : await window.syncjetty.setStartup(enabled);
+      this.startup.set(state);
+      if (enabled !== undefined) this.startupMessage.set('Login startup ' + (state.enabled ? 'enabled' : 'disabled') + '. No engine start or stop was requested.');
+    } catch (error) {
+      this.startup.set(null);
+      this.startupError.set('Login startup could not be confirmed. ' + this.errorMessage(error));
+    } finally { this.startupBusy.set(false); }
+  }
+
+  private async openNavigation(target: NavigationTarget): Promise<void> {
+    this.navigationReview = null;
+    try {
+      if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open setup dialog, then retry this review. Pending Google sign-in was not cancelled.');
+      const health = await window.syncjetty.status();
+      this.health.set(health); this.fetchedAt.set(new Date()); this.statusError.set(null);
+      if (!target.accountId) {
+        this.selection.set(null); this.navigate('accounts');
+      } else {
+        const account = health.accounts.find(account => account.identity.id === target.accountId);
+        if (!account) {
+          this.selection.set(null); this.navigate('accounts');
+          throw new Error('Requested account ' + target.accountId + ' is disconnected. Open All accounts or reconnect it; no other account was selected.');
+        }
+        this.selection.set({ ...account.identity });
+        const pending = ['pending', 'conflict', 'upload', 'namespace', 'scope', 'name', 'pin'].includes(target.problem);
+        this.pendingTarget.set(null);
+        if (pending && target.entryId) {
+          const item = { kind: target.problem, id: target.entryId };
+          const review = await window.syncjetty.pending(account.identity.id, 0, item, 0);
+          if (!review.selected) {
+            this.navigate('pending');
+            throw new Error('Requested pending review is no longer available for ' + account.identity.email + '. Refresh Pending work to inspect current work; no resolution was executed.');
+          }
+          this.pendingTarget.set(item);
+        }
+        if (pending) { this.navigationReview = target.id; this.navigationId.set(target.id); }
+        this.navigate(pending ? 'pending' : target.problem === 'settings' ? 'account-settings' : 'overview');
+      }
+      if (this.navigationReview === null) afterNextRender(() => { void window.syncjetty.navigationDone(target.id, null); }, { injector: this.injector });
+    } catch (error) {
+      const message = 'Could not open requested review: ' + this.errorMessage(error);
+      this.actionError.set(message); this.actionMessage.set(null);
+      await window.syncjetty.navigationDone(target.id, message);
+    }
+  }
+
+  pendingReviewReady(error: string | null): void {
+    const id = this.navigationReview;
+    if (id === null) return;
+    this.navigationReview = null;
+    if (error) this.actionError.set(error);
+    afterNextRender(() => { void window.syncjetty.navigationDone(id, error); }, { injector: this.injector });
+  }
+
+  async cancelPendingAuthorization(): Promise<void> {
+    const operation = this.health()?.authorization_operation;
+    if (this.actionBusy() || !operation || operation.reconnect !== null) return;
+    this.actionBusy.set(true); this.actionError.set(null);
+    this.actionMessage.set('Waiting for Google sign-in cancellation; credential publication must settle before cancellation is acknowledged.');
+    try {
+      this.health.set(await window.syncjetty.cancelSetup(operation.id));
+      this.actionMessage.set('Google sign-in cancellation acknowledged. Existing accounts and pending local work were retained.');
+    } catch (error) {
+      this.actionMessage.set(null);
+      this.actionError.set('Google sign-in cancellation was not acknowledged. Refresh health and retry: ' + this.errorMessage(error));
+    } finally { this.actionBusy.set(false); }
+  }
 
   async quit(): Promise<void> {
     if (this.actionBusy()) return;
@@ -172,7 +254,7 @@ export class WorkspaceComponent {
       this.actionMessage.set('Safe shutdown acknowledged.');
     } catch (error: unknown) {
       this.actionMessage.set(null);
-      this.actionError.set('Quit refused or failed. The window remains open: ' + this.errorMessage(error));
+      this.actionError.set('Quit refused or failed. Close this account’s open files, directories and storage openers, then retry Quit Syncjetty. The window remains open and retained work is not cloud-complete: ' + this.errorMessage(error));
     } finally {
       this.actionBusy.set(false);
     }

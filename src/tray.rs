@@ -44,7 +44,7 @@ const XML: &str = r#"<node>
 
 type Properties = BTreeMap<String, glib::Variant>;
 #[derive(Clone)]
-enum Action { Control(Command), Settings(Option<String>), Tui, Retry }
+enum Action { Control(Command), Settings(Option<String>, &'static str), Tui, Retry }
 struct Node { id: i32, properties: Properties, children: Vec<Node> }
 #[derive(Default)]
 struct Activation { token: Option<String>, timestamp: u32 }
@@ -120,12 +120,21 @@ impl State {
             self.actions.insert(pause_id, Action::Control(Command::SetPaused { account_id: account.identity.id.clone(), paused: !account.paused }));
             item.children.push(Node::new(base + 3, "Open streamed storage", self.connected && !self.busy && account.mount == MountState::Mounted));
             self.actions.insert(base + 3, Action::Control(Command::OpenStorage { account_id: account.identity.id.clone() }));
-            if account.needs_reconnect { item.children.push(Node::new(base + 4, "Reconnect Google in settings", true)); self.actions.insert(base + 4, Action::Settings(Some(account.identity.id.clone()))); }
+            if account.needs_reconnect { item.children.push(Node::new(base + 4, "Reconnect Google — review account", self.connected)); self.actions.insert(base + 4, Action::Settings(Some(account.identity.id.clone()), "authentication")); }
             item.children.push(Node::new(base + 5, "Pause permits explicit opens; Resume does not disable Work offline", false));
+            item.children.push(Node::new(base + 7, "Pending work — review", self.connected));
+            self.actions.insert(base + 7, Action::Settings(Some(account.identity.id.clone()), "pending"));
+            item.children.push(Node::new(base + 8, "Account settings", self.connected));
+            self.actions.insert(base + 8, Action::Settings(Some(account.identity.id.clone()), "settings"));
+            let mut offline = Node::new(base + 9, if account.work_offline { "Go online" } else { "Work offline" }, self.connected && !self.busy && account.activated);
+            offline.properties.insert("toggle-type".into(), "checkmark".to_variant());
+            offline.properties.insert("toggle-state".into(), i32::from(account.work_offline).to_variant());
+            item.children.push(offline);
+            self.actions.insert(base + 9, Action::Control(Command::SetOffline { account_id: account.identity.id.clone(), offline: !account.work_offline }));
             root.children.push(item);
         }
         for (id, label, action, enabled) in [
-            (10, "Open graphical settings", Action::Settings(None), true),
+            (10, "Open Syncjetty workspace", Action::Settings(None, "account"), true),
             (11, "Open keyboard interface", Action::Tui, true),
             (12, "Retry engine connection", Action::Retry, !self.busy),
             (13, "Quit Syncjetty safely", Action::Control(Command::Quit), self.connected && !self.busy),
@@ -151,10 +160,10 @@ fn account_state(a: &Account) -> String {
     parts.join(" · ")
 }
 
-fn launch(mode: &'static str, account_id: Option<String>, activation: Activation, failures: mpsc::Sender<Update>) -> Result<()> {
+fn launch(mode: &'static str, account_id: Option<String>, problem: &'static str, activation: Activation, failures: mpsc::Sender<Update>) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut process = if mode == "settings" {
-        let mut p = Process::new(&exe); p.arg(mode);
+    let mut process = if mode == "workspace" {
+        let mut p = Process::new(&exe); p.arg(mode).arg("--problem").arg(problem);
         if let Some(account_id) = account_id { p.arg("--account").arg(account_id); }
         p
     } else {
@@ -167,12 +176,18 @@ fn launch(mode: &'static str, account_id: Option<String>, activation: Activation
         if terminal == "kitty" { p.args(["--title", "Syncjetty keyboard interface"]); }
         p.arg(flag).arg(&exe).arg("tui"); p
     };
-    // GTK reads the token at process startup and forwards it in GtkApplication
-    // platform data when this invocation attaches to an existing settings app.
+    // Forward only the host's one-shot activation token to the real launcher.
     process.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
     if let Some(token) = activation.token { process.env("XDG_ACTIVATION_TOKEN", token); }
-    if mode == "settings" { process.env("SYNCJETTY_ACTIVATION_TIMESTAMP", activation.timestamp.to_string()); }
+    if mode == "workspace" { process.env("SYNCJETTY_ACTIVATION_TIMESTAMP", activation.timestamp.to_string()); }
     let mut child = process.stdin(Stdio::null()).process_group(0).spawn().with_context(|| format!("Launch actual {mode} interface"))?;
+    if mode == "workspace" {
+        // The launcher exits only after the actual renderer acknowledges its
+        // selected review. Keep failure visible; spawning is not navigation.
+        let status = child.wait()?;
+        if !status.success() { bail!("Workspace review could not open: {status}; check the installed graphical bundle, display and account connection, then retry"); }
+        return Ok(());
+    }
     std::thread::sleep(Duration::from_millis(200));
     if let Some(status) = child.try_wait()? { if !status.success() { bail!("{mode} launcher exited: {status}; inspect display/terminal infrastructure"); } return Ok(()); }
     std::thread::spawn(move || {
@@ -225,8 +240,8 @@ pub fn run(client: Client) -> Result<()> {
                     None => break,
                     Some((Action::Control(command), _)) => { let quit = matches!(command, Command::Quit); Update::Action(client.request(command).await, quit) },
                     Some((Action::Retry, _)) => Update::Action(client.ensure_running().await, false),
-                    Some((Action::Settings(account_id), activation)) => Update::Launch(launch("settings", account_id, activation, updates.clone())),
-                    Some((Action::Tui, activation)) => Update::Launch(launch("tui", None, activation, updates.clone())),
+                    Some((Action::Settings(account_id, problem), activation)) => Update::Launch(launch("workspace", account_id, problem, activation, updates.clone())),
+                    Some((Action::Tui, activation)) => Update::Launch(launch("tui", None, "account", activation, updates.clone())),
                 }
             };
             if updates.send(update).is_err() { break; }
@@ -255,7 +270,7 @@ pub fn run(client: Client) -> Result<()> {
             invocation.return_value(None);
         } else if name == "Activate" || name == "SecondaryActivate" {
             let activation = item_activation.borrow_mut().take(sender, 0);
-            match item_sender.try_send((Action::Settings(None), activation)) { Ok(()) => invocation.return_value(None), Err(error) => invocation.return_dbus_error("org.syncjetty.ActionFailed", &error.to_string()) }
+            match item_sender.try_send((Action::Settings(None, "account"), activation)) { Ok(()) => invocation.return_value(None), Err(error) => invocation.return_dbus_error("org.syncjetty.ActionFailed", &error.to_string()) }
         } else { invocation.return_value(None); }
     }).build()?;
     let menu_state = state.clone(); let menu_sender = sender.clone();

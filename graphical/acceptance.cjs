@@ -40,9 +40,10 @@ async function until(description, predicate) {
 async function visible(page, text) { await page.getByText(text, { exact: false }).first().waitFor(); }
 async function button(page, name) { await page.getByRole('button', { name, exact: true }).click(); }
 let app;
+let appProcess;
 (async () => {
   try {
-    const env = await external('start');
+    const env = await external('start', process.argv.includes('--lifecycle') ? { lifecycle_engine: engine, graphical: __dirname, electron: require('electron') } : {});
     const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND || 'wayland';
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
@@ -55,9 +56,25 @@ let app;
       app = await electron.launch({ args: [__dirname, '--engine', engine, '--ozone-platform=' + backend,
         '--force-renderer-accessibility'], env,
         executablePath: require('electron'), timeout: 15000 });
+      appProcess = app.process();
       const page = await app.firstWindow(); page.setDefaultTimeout(12000);
       page.on('pageerror', error => { throw error; });
       return page;
+    }
+    if (process.argv.includes('--lifecycle')) {
+      assert(!unmounted, 'Lifecycle acceptance requires real mounted FUSE; diagnostics is not a pass');
+      await require('./lifecycle-acceptance.cjs')({ external, launch, until, root, backend,
+        resize: async size => {
+          await app.evaluate(({ BrowserWindow }, dimensions) => {
+            const window = BrowserWindow.getAllWindows()[0]; window.setMinimumSize(0, 0); window.setMaximumSize(...dimensions); window.setContentSize(...dimensions); window.setResizable(false); window.hide();
+          }, size);
+          await app.evaluate(({ BrowserWindow }, dimensions) => { const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(...dimensions); window.show(); }, size);
+        },
+        zoom: factor => app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), factor),
+        nativeAction: label => external('native-workspace-action', { pid: app.process().pid, label }),
+        close: async () => { if (app && appProcess.exitCode === null) await app.close(); app = undefined; },
+        nativeClose: async () => { const process = app.process(); await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close()); await until('native controls process closed', () => process.exitCode !== null); app = undefined; } });
+      return;
     }
     if (process.argv.includes('--disconnect')) {
       await require('./disconnect-acceptance.cjs')({ external, launch, until,
@@ -198,8 +215,19 @@ let app;
     else assert(restored.accounts.find(a => a.identity.id === 'bob').paused, 'Restart lost account preference');
     await app.close(); app = undefined;
     console.log(`${unmounted ? 'DIAGNOSTIC ONLY — mounted acceptance NOT PASSED' : 'PASS'} ${backend}: zero/single/four accounts; duplicate-name identity; keyboard navigation; legacy target isolation; changing accounts; checking/auth/offline/paused; native AT-SPI; light/dark; constrained native windows and zoom; stale/reconnect/restart; close preserves daemon.${unmounted ? ' Mount prerequisite refused; no pending-upload/conflict/mounted-byte coverage.' : ' Real pending upload/conflict and mounted durable save verified.'}`);
+  } catch (error) {
+    if (app && appProcess?.exitCode === null) {
+      try {
+        const page = await app.firstWindow();
+        fs.writeFileSync(path.join(root, 'graphical-failure.html'), await page.content());
+        fs.writeFileSync(path.join(root, 'graphical-failure-visible.txt'), await page.locator('body').innerText());
+        fs.writeFileSync(path.join(root, 'graphical-failure-alerts.json'), JSON.stringify(await page.getByRole('alert').allTextContents(), null, 2));
+        await page.screenshot({ path: path.join(root, 'graphical-failure.png'), fullPage: true });
+      } catch (captureError) { console.error('Failure evidence capture unavailable:', captureError); }
+    }
+    throw error;
   } finally {
-    if (app) await app.close();
+    if (app && appProcess?.exitCode === null) await app.close();
     fixture.stdin.end();
     await new Promise((resolve, reject) => { if (fixture.exitCode !== null) return fixture.exitCode === 0 ? resolve() : reject(new Error('Fixture cleanup failed')); fixture.once('exit', code => code === 0 ? resolve() : reject(new Error('Fixture safe cleanup failed: ' + code))); });
   }

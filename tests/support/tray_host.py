@@ -75,7 +75,7 @@ def control_host(source, condition):
                 # GTK's internal ModelButton is not a Gtk.Actionable; its
                 # rendered text identifies the exported settings item instead.
                 if (widget.__gtype__.name == "GtkModelButton" and widget.get_mapped()
-                        and widget.get_property("text") == "Open graphical settings"):
+                        and widget.get_property("text") == "Open Syncjetty workspace"):
                     assert widget.grab_focus(), "Native settings menu item refused GTK focus"
                     print("Native settings menu item focused for compositor-delivered input", flush=True)
                     break

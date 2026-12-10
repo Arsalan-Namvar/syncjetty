@@ -27,18 +27,11 @@ const conflictConsequences: Record<ConflictChoice, string> = {
           <h3>{{ side.label }} version</h3>
           <dl>
             <dt>Name</dt><dd>{{ side.entry.name }}</dd>
-            <dt>Item identity</dt><dd>{{ side.entry.id }}</dd>
-            <dt>Parent identities</dt><dd>{{ side.entry.parents.join(', ') || 'Unavailable' }}</dd>
             <dt>Type</dt><dd>{{ side.entry.mime_type }}</dd>
             <dt>Size in bytes</dt><dd>{{ side.entry.size ?? 'Unavailable' }}</dd>
             <dt>Modified time (saved metadata)</dt><dd>{{ side.entry.modified_time ?? 'Unavailable' }}</dd>
             <dt>Metadata version</dt><dd>{{ side.entry.version ?? 'Unavailable' }}</dd>
-            <dt>Content revision</dt><dd>{{ side.entry.content_revision ?? 'Unavailable' }}</dd>
-            @if (side.label === 'Local') {
-              <dt>Local generation</dt><dd>{{ review().local_generation }}</dd>
-              <dt>Local SHA-256</dt><dd>{{ review().local_digest }}</dd>
-            } @else {
-              <dt>Drive conditional validator</dt><dd>{{ review().remote.revision }}</dd>
+            @if (side.label === 'Drive') {
               <dt>Drive permits content replacement</dt><dd>{{ review().remote.can_edit ? 'Yes' : 'No' }}</dd>
               <dt>Drive permits adding children</dt><dd>{{ review().remote.can_add_children ? 'Yes' : 'No' }}</dd>
             }
@@ -46,10 +39,24 @@ const conflictConsequences: Record<ConflictChoice, string> = {
             <dt>Shared with me</dt><dd>{{ side.entry.access ? (side.entry.access.shared_with_me ? 'Yes' : 'No') : 'Unavailable' }}</dd>
             <dt>Metadata permits editing / adding children</dt><dd>{{ side.entry.access ? (side.entry.access.can_edit ? 'Yes' : 'No') + ' / ' + (side.entry.access.can_add_children ? 'Yes' : 'No') : 'Unavailable' }}</dd>
           </dl>
+          <details class="support-disclosure">
+            <summary>Version support details</summary>
+            <dl>
+              <dt>Item identity</dt><dd>{{ side.entry.id }}</dd>
+              <dt>Parent identities</dt><dd>{{ side.entry.parents.join(', ') || 'Unavailable' }}</dd>
+              <dt>Content revision</dt><dd>{{ side.entry.content_revision ?? 'Unavailable' }}</dd>
+              @if (side.label === 'Local') {
+                <dt>Local generation</dt><dd>{{ review().local_generation }}</dd>
+                <dt>Local SHA-256</dt><dd>{{ review().local_digest }}</dd>
+              } @else {
+                <dt>Drive conditional validator</dt><dd>{{ review().remote.revision }}</dd>
+              }
+            </dl>
+          </details>
         </section>
       }
     </div>
-    <p>Metadata comparison only. No content preview or content diff is available. Local metadata timestamps are saved provider metadata, not a local save time.</p>`,
+    <p>Saved metadata only · no content preview. Modified time is provider metadata, not a local save time.</p>`,
   styles: [`:host { display:block; min-width:0; overflow-wrap:anywhere; } .version-comparison { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } section { min-width:0; } dt { font-weight:600; } dd { margin:4px 0 12px; white-space:pre-wrap; user-select:text; } @media(max-width:520px) { .version-comparison { grid-template-columns:minmax(0,1fr); } }`],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -90,6 +97,7 @@ import type { TypedConflictReview, ReviewedEntry } from './bridge';
   selector: 'sj-pending-work', standalone: true,
   imports: [DatePipe, FormsModule, MatButtonModule, MatCardModule, MatFormFieldModule, MatInputModule, MatProgressBarModule, MatRadioModule, MatDialogModule, ConflictMetadataComponent],
   templateUrl: './pending-work.component.html',
+  styles: [`:host { display:block; min-width:0; } .pending-details-jump { display:none; } @media(max-width:849px) { .pending-details-jump { display:inline-flex; } }`],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class PendingWorkComponent {
@@ -116,6 +124,12 @@ export class PendingWorkComponent {
   readonly confirmation = signal<{ item: PendingItem; operation: Recovery; value: string | null } | null>(null);
   readonly typedReview = signal<TypedConflictReview | null>(null);
   readonly conflictChoice = signal('');
+  reviewedSummary(review: TypedConflictReview): string {
+    const describe = (entry: ReviewedEntry) => `${entry.name} · ${entry.mime_type} · ${entry.size ?? 'Unavailable'} bytes · version ${entry.version ?? 'Unavailable'}`;
+    if (review.kind === 'namespace') return `LOCAL placement: ${describe(review.local)}\nDRIVE placement: ${describe(review.remote.entry)}\nContents unchanged by placement resolution.`;
+    const state = review.review;
+    return `LOCAL: ${state.local_deleted ? 'Deleted' : 'Surviving edit'} · ${describe(state.local)}\nDRIVE: ${state.remote.trashed ? 'Deleted / trashed' : 'Present'} · ${describe(state.remote.file.entry)}${state.restored ? '\nRestoration already started · ' + describe(state.restored.entry) : ''}`;
+  }
   private conflictOrigin: HTMLElement | null = null;
   reviewedText(review: TypedConflictReview): string {
     const describe = (entry: ReviewedEntry) => `${entry.name} · Item ID: ${entry.id} · parents: ${entry.parents.join(', ')} · version: ${entry.version ?? 'unavailable'} · content revision: ${entry.content_revision ?? 'unavailable'} · size: ${entry.size ?? 'unavailable'} · shortcut target identity: ${JSON.stringify(entry.shortcut ?? null)}`;
@@ -159,8 +173,10 @@ export class PendingWorkComponent {
     this.host.nativeElement.querySelector<HTMLElement>('#cancel-typed-conflict')?.focus();
   }
   cancelConflict(): void {
-    this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.close();
-    this.conflictOrigin?.focus();
+    const dialog = this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog');
+    if (!dialog?.open) return;
+    dialog.close();
+    if (this.conflictOrigin?.isConnected) this.conflictOrigin.focus();
   }
   async resolveTyped(): Promise<void> {
     const review = this.typedReview(); const item = this.selected(); const choice = this.conflictChoice();
@@ -240,6 +256,7 @@ export class PendingWorkComponent {
         ++this.serial;
         this.page.set(null); this.selected.set(null); this.target.set(target);
         this.missing.set(false);
+        this.stale.set(null); this.fetchedAt.set(null);
         this.offset.set(0); this.exceptionOffset.set(0); this.confirmation.set(null);
         this.typedReview.set(null); this.conflictChoice.set('');
         this.clearContentReview();
@@ -261,6 +278,26 @@ export class PendingWorkComponent {
 
   key(target: PendingTarget): string { return target.kind + ':' + target.id; }
   has(item: PendingItem, action: string): boolean { return item.actions.includes(action); }
+
+  title(item: PendingItem): string { return !item.entry && item.title === item.target.id ? 'Retained item' : item.title; }
+  categoryLabel(item: PendingItem): string {
+    return ({ upload: 'Upload', conflict: 'Conflict', namespace: 'Held operation', scope: 'Held discovery', name: 'Naming recovery', pin: 'Offline pin' } as Record<string, string>)[item.target.kind] ?? 'Pending work';
+  }
+  requested(item: PendingItem): string {
+    const suffix = item.target.kind === 'namespace' ? item.requested.lastIndexOf('"; parents:') : -1;
+    return suffix < 0 ? item.requested : item.requested.slice(0, suffix + 1);
+  }
+  retained(item: PendingItem): string {
+    switch (item.target.kind) {
+      case 'upload': return item.state === 'Completed' ? 'This upload completed · other work may still be pending' : 'Saved locally · not yet uploaded';
+      case 'name': return 'Remote contents retained · naming repair required';
+      case 'namespace': return 'Local rename, move or deletion intent retained until completion · not cache eviction';
+      case 'scope': return 'Last-known metadata and local work retained · unavailable discovery is not deletion';
+      case 'conflict': return 'Local work and any saved resolution remain protected until explicit resolution';
+      default: return item.retained;
+    }
+  }
+  actionNotice(notice: string): string { return notice.replace(/\s*\|\s*remote ID: [^|]+/g, ''); }
 
   async refresh(): Promise<void> {
     clearTimeout(this.timer);
@@ -373,6 +410,7 @@ export class PendingWorkComponent {
     if (!review || !choice || this.contentDialog || this.busy() || this.stale() || this.missing() || this.reviewExpired() || !item.conflict_choices.includes(choice)) return;
     const origin = document.activeElement as HTMLElement | null;
     const context: ContentConfirmation = { identity: this.identity(), item, review, choice, consequence: conflictConsequences[choice] };
+    const index = Math.max(0, (this.page()?.rows ?? []).findIndex(row => this.key(row.target) === this.key(item.target)));
     const ref = this.dialog.open(ContentConfirmationComponent, { data: context, autoFocus: 'first-tabbable', restoreFocus: false, maxWidth: 'min(94vw, 880px)', width: '880px' });
     this.contentDialog = ref;
     ref.afterClosed().subscribe(async accepted => {
@@ -387,7 +425,12 @@ export class PendingWorkComponent {
         if (this.disposed || this.identity().id !== context.identity.id) return;
         this.clearContentReview(); this.message.set(notice || 'Conflict resolution completed by the engine. Inspect the refreshed queue.');
         await this.refresh();
-        requestAnimationFrame(() => { if (!this.disposed) (this.host.nativeElement.querySelector<HTMLElement>('[data-pending-row]') ?? this.host.nativeElement.querySelector<HTMLElement>('#pending-empty-heading'))?.focus(); });
+        requestAnimationFrame(() => {
+          if (this.disposed || this.identity().id !== context.identity.id) return;
+          const rows = this.host.nativeElement.querySelectorAll<HTMLButtonElement>('[data-pending-row]');
+          const survives = this.page()?.rows.some(row => this.key(row.target) === this.key(item.target));
+          (rows[Math.min(index + (survives ? 1 : 0), rows.length - 1)] ?? this.host.nativeElement.querySelector<HTMLElement>('#pending-empty-heading'))?.focus();
+        });
       } catch (error) {
         if (!this.disposed && this.identity().id === context.identity.id) {
           if (/changed|stale|expired|refreshed/i.test(String(error))) this.expireContentReview();
@@ -420,14 +463,15 @@ export class PendingWorkComponent {
       if (this.disposed || this.identity().id !== id) return;
       this.confirmation.set(null);
       completed = true;
-      this.message.set(operation === 'permissions' || operation === 'rename' || operation === 'inspect'
-        ? notice || 'Engine action finished. Inspect the current state below.'
-        : 'Request accepted by the engine. Inspect current state below; acceptance is not cloud completion.');
+      this.message.set(operation !== 'retry' && notice ? this.actionNotice(notice) : 'Request accepted for ' + this.identity().email + ' · ' + this.title(item) + '. Check the current state below; completion is not yet confirmed.');
     } catch (error: unknown) {
-      if (!this.disposed && this.identity().id === id) this.error.set('Recovery failed; retained work has not been discarded. ' + String(error));
+      if (!this.disposed && this.identity().id === id) this.error.set('Recovery failed for ' + this.identity().email + ' · ' + item.path + '; retained work has not been discarded. Retry the supported action after correcting the cause. ' + String(error));
     } finally {
       if (!this.disposed && this.identity().id === id) {
         this.busy.set(false); await this.refresh();
+        if (!completed) requestAnimationFrame(() => {
+          if (!this.disposed && this.identity().id === id && (document.activeElement === origin || document.activeElement === document.body)) this.host.nativeElement.querySelector<HTMLElement>('#pending-error')?.focus();
+        });
         if (completed && !this.stale()) requestAnimationFrame(() => {
           if (this.disposed || this.identity().id !== id) return;
           if (document.activeElement !== origin && document.activeElement !== document.body) return;

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-module.exports = async ({ page, app, external, until, backend, root }) => {
+module.exports = async ({ page, app, external, until, backend, root, captureEvidence }) => {
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const account = async id => (await external('snapshot')).accounts.find(a => a.identity.id === id);
   const remote = () => external('remote');
@@ -16,6 +16,11 @@ module.exports = async ({ page, app, external, until, backend, root }) => {
     await click('Refresh conflict review');
     await page.getByRole('heading', { name: 'Reviewed local and Drive states' }).waitFor();
     assert.equal(await page.getByRole('radio', { checked: true }).count(), 0, 'Resolution was preselected');
+    const support = page.getByText('Conflict support details', { exact: true });
+    assert(await support.isVisible(), 'Typed review lost requested technical support');
+    await support.click();
+    await support.locator('..').getByText(/validator:/).waitFor();
+    await support.click();
     assert.equal(await page.getByRole('radio', { name: 'Keep both', exact: true }).count(), 0);
   };
   const choose = async label => {
@@ -75,7 +80,7 @@ module.exports = async ({ page, app, external, until, backend, root }) => {
       const radio = page.getByRole('radio', { name: 'Keep local placement', exact: true });
       await radio.scrollIntoViewIfNeeded(); await radio.focus(); await page.keyboard.press('Space');
       await native(`namespace-${width}-${zoom}-checked`, { radios: { 'Keep local placement': true, 'Keep Drive placement': false } });
-      await page.screenshot({ path: path.join(root, capture + '-inline.png') });
+      await captureEvidence(page, capture + '-inline', [width / zoom, height / zoom]);
       const modal = await choose('Keep local placement');
       assert((await modal.innerText()).includes(longName));
       await native(`namespace-${width}-${zoom}-modal`, { required: ['Confirm conflict resolution', 'Cancel', 'Confirm reviewed conflict choice'], contains: ['alice@example.test', 'Path:', longName, 'Apply the reviewed local name and parent placement'] });
@@ -87,7 +92,7 @@ module.exports = async ({ page, app, external, until, backend, root }) => {
       const confirmAction = modal.getByRole('button', { name: 'Confirm reviewed conflict choice', exact: true });
       await confirmAction.focus();
       await until('modal confirm reachable', () => confirmAction.evaluate(el => { const r = el.getBoundingClientRect(); return document.activeElement === el && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; }));
-      await page.screenshot({ path: path.join(root, capture + '-modal.png') });
+      await captureEvidence(page, capture + '-modal', [width / zoom, height / zoom]);
       const cancelAction = modal.getByRole('button', { name: 'Cancel', exact: true });
       await cancelAction.focus();
       await until('modal cancel reachable', () => cancelAction.evaluate(el => { const r = el.getBoundingClientRect(); return document.activeElement === el && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; }));

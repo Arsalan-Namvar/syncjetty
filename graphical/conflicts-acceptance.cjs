@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-module.exports = async ({ page, app, external, until, root, backend }) => {
+module.exports = async ({ page, app, external, until, root, backend, captureEvidence }) => {
   const button = name => page.getByRole('button', { name, exact: true });
   const click = async name => { await button(name).click(); };
   const detail = page.getByRole('region', { name: 'Selected pending work detail', exact: true });
@@ -28,6 +28,9 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
     assert.equal(await detail.getByRole('radio', { checked: true }).count(), 0, 'Review preselected a resolution');
     assert(await button('Review conflict confirmation').isDisabled(), 'Unchosen review allowed confirmation');
     const token = (await pending(entry)).review;
+    for (const summary of await detail.getByText('Version support details', { exact: true }).all()) {
+      if (!await summary.evaluate(element => element.parentElement.open)) await summary.click();
+    }
     await detail.getByText(token.local_digest, { exact: true }).waitFor();
     await detail.getByText(token.remote.revision, { exact: true }).waitFor();
     return token;
@@ -36,6 +39,8 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
     await detail.getByRole('radio', { name: choice, exact: true }).check();
     await click('Review conflict confirmation'); await dialog.waitFor();
     await until('modal initially focuses Cancel', () => focused(dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true })));
+    for (const summary of await dialog.getByText('Version support details', { exact: true }).all()) await summary.click();
+    await dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true }).focus();
   }
   async function cancel(escape = false) {
     if (escape) await page.keyboard.press('Escape'); else await dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true }).click();
@@ -43,13 +48,22 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
     assert.equal(await dialog.count(), 0);
   }
   async function confirm(choice, entry, expected) {
+    const previous = await page.locator('[data-pending-row]').evaluateAll(rows => ({
+      keys: rows.map(row => row.getAttribute('data-pending-key')),
+      selected: rows.find(row => row.getAttribute('aria-pressed') === 'true')?.getAttribute('data-pending-key'),
+    }));
     await propose(choice);
     await dialog.getByRole('button', { name: 'Confirm ' + choice, exact: true }).click();
     await until('engine resolves ' + entry, async () => !(await pending(entry)));
     await until('resolution leaves confirmation', async () => await dialog.count() === 0 && !(await button('Refresh pending work').isDisabled()));
     assert.deepEqual((await external('remote'))[entry].bytes, bytes(expected));
     assert.deepEqual(await external('versions-bytes', { name: entry + '.bin' }), bytes(expected));
-    await until('successful completion focuses queue', async () => await page.locator('[data-pending-row]:focus, #pending-empty-heading:focus').count() === 1);
+    await until('successful completion focuses next surviving row', () => page.locator('sj-pending-work').evaluate((host, previous) => {
+      const rows = [...host.querySelectorAll('[data-pending-row]')];
+      const index = Math.max(0, previous.keys.indexOf(previous.selected));
+      const survives = rows.some(row => row.getAttribute('data-pending-key') === previous.selected);
+      return document.activeElement === (rows[Math.min(index + (survives ? 1 : 0), rows.length - 1)] ?? host.querySelector('#pending-empty-heading'));
+    }, previous));
   }
   await external('connect', { id: 'alice' }); await external('connect', { id: 'bob' });
   const { collision_name: collisionName } = await external('versions-seed');
@@ -210,7 +224,7 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
     await propose('Keep both');
     assert(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), 'Confirmation overflow');
     await cancelButton.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: path.join(root, `conflicts-${backend}-${size[0]}.png`) });
+    await captureEvidence(page, `conflicts-${backend}-${size[0]}`, size);
     await cancel(true);
   }
   // Discovery can turn the content conflict into deletion/namespace review

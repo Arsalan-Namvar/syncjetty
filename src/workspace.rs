@@ -19,6 +19,8 @@ enum Request {
     CleanCache { account_id: String },
     Pending { account_id: String, offset: usize, selected: Option<PendingTarget>, exception_offset: usize },
     Recover { account_id: String, target: PendingTarget, operation: Recovery, reviewed: Option<crate::Entry>, value: Option<String> },
+    ReviewConflict { account_id: String, entry_id: String },
+    ResolveConflict { account_id: String, entry_id: String, review: crate::ConflictReview, choice: crate::ConflictChoice },
     Legacy { account_id: Option<String>, problem: LegacyProblem },
     ReviewDisconnect { account_id: String },
     ExportDisconnect { account_id: String, review: String, destination: std::path::PathBuf },
@@ -452,6 +454,8 @@ struct PendingItem<'a> {
     explanation: String,
     actions: Vec<&'static str>,
     entry: Option<&'a crate::Entry>,
+    conflict_review: Option<&'a crate::ConflictReview>,
+    conflict_choices: Vec<crate::ConflictChoice>,
     exceptions: Vec<&'a crate::PinException>,
     exception_count: usize,
 }
@@ -467,14 +471,23 @@ fn pending_item<'a>(account: &'a Account, work: Work<'a>, exception_offset: usiz
         title: entry.map_or_else(|| id.to_owned(), |entry| entry.name.clone()),
         path: entry.map_or_else(|| "Metadata unavailable; retained identity is authoritative".into(), |entry| pending_path(account, entry)),
         requested: String::new(), state: "Held".into(), retained: String::new(), explanation: String::new(),
-        actions: vec![], entry, exceptions: vec![], exception_count: 0,
+        actions: vec![], entry, conflict_review: None, conflict_choices: vec![], exceptions: vec![], exception_count: 0,
     };
     match work {
         Work::Conflict(conflict) => {
             item.requested = "Explicit conflict review".into();
             item.state = "Conflict".into();
-            item.retained = "Local pending contents and saved resolution journals remain protected. Inspect versions in the existing conflict controls; navigation applies no choice.".into();
-            item.explanation = conflict.reason.clone(); item.actions.push("conflict");
+            item.retained = "Local pending contents and saved resolution journals remain protected. Inspection makes no resolution choice.".into();
+            item.explanation = conflict.reason.clone();
+            if content_conflict(account, conflict) {
+                item.actions.push("content_review");
+                item.conflict_review = conflict.review.as_ref();
+                if let Some(review) = &conflict.review {
+                    item.conflict_choices = [crate::ConflictChoice::KeepLocal, crate::ConflictChoice::KeepDrive, crate::ConflictChoice::KeepBoth].into_iter()
+                        .filter(|choice| (*choice == crate::ConflictChoice::KeepDrive || review.remote.can_edit)
+                            && conflict.journal.as_ref().is_none_or(|journal| journal.choice == *choice)).collect();
+                }
+            } else { item.actions.push("conflict"); }
         }
         Work::Upload(upload) => {
             item.requested = "Upload local contents".into();
@@ -538,6 +551,15 @@ fn pending_page<'a>(account: &'a Account, snapshot: &'a Snapshot, offset: usize,
     let rows = pending_work(account).skip(offset).take(40).map(|work| pending_item(account, work, 0)).collect();
     let selected = selected.and_then(|target| pending_work(account).find(|work| work.matches(target))).map(|work| pending_item(account, work, exception_offset));
     PendingPage { identity: &account.identity, offline: account.work_offline, paused: account.paused, needs_reconnect: account.needs_reconnect, total, offset, rows, selected, notice: &snapshot.notice }
+}
+
+fn content_conflict(account: &Account, conflict: &crate::PendingConflict) -> bool {
+    conflict.deletion_review.is_none() && conflict.deletion_journal.is_none()
+        && !conflict.reason.to_lowercase().contains("deletion versus") && !conflict.reason.contains("move outside")
+        && !account.namespace_changes.iter().any(|change| change.entry_id == conflict.entry_id)
+        && account.uploads.iter().any(|upload| upload.entry_id == conflict.entry_id
+            && upload.remote_id.is_some() && upload.baseline.is_some()
+            && !upload.entry.mime_type.starts_with("application/vnd.google-apps."))
 }
 
 fn recovery_command(account: &Account, target: &PendingTarget, operation: Recovery, reviewed: Option<crate::Entry>, value: Option<String>) -> Result<Command> {
@@ -756,6 +778,25 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Selected account is disconnected; no action was taken")?;
             let command = recovery_command(account, &target, operation, reviewed, value)?;
             let snapshot = client.request(command).await?;
+            Ok(serde_json::to_vec(&Success { ok: &snapshot.notice })?)
+        }
+        Request::ReviewConflict { account_id, entry_id } => {
+            let snapshot = client.request(Command::Snapshot).await?;
+            let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Selected account is disconnected")?;
+            ensure!(account.conflicts.iter().any(|conflict| conflict.entry_id == entry_id && content_conflict(account, conflict)), "Only two surviving ordinary content versions can be reviewed here; namespace and deletion conflicts remain held");
+            let snapshot = client.request(Command::ReviewConflict { account_id: account_id.clone(), entry_id: entry_id.clone() }).await?;
+            let review = snapshot.accounts.iter().find(|account| account.identity.id == account_id)
+                .and_then(|account| account.conflicts.iter().find(|conflict| conflict.entry_id == entry_id))
+                .and_then(|conflict| conflict.review.as_ref()).context("Conflict review unavailable; no choice was applied")?;
+            Ok(serde_json::to_vec(&Success { ok: review })?)
+        }
+        Request::ResolveConflict { account_id, entry_id, review, choice } => {
+            let snapshot = client.request(Command::Snapshot).await?;
+            let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Selected account is disconnected; no resolution was applied")?;
+            let conflict = account.conflicts.iter().find(|conflict| conflict.entry_id == entry_id).context("Review expired: conflict changed or is no longer pending")?;
+            ensure!(content_conflict(account, conflict), "This pending state does not support content resolution");
+            ensure!(conflict.review.as_ref() == Some(&review), "Review expired: local or Drive state changed; refresh and make a new choice");
+            let snapshot = client.request(Command::ResolveConflict { account_id, entry_id, review, choice }).await?;
             Ok(serde_json::to_vec(&Success { ok: &snapshot.notice })?)
         }
         Request::Preferences => Ok(serde_json::to_vec(&Success { ok: preferences.view().await? })?),

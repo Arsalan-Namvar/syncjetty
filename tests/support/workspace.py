@@ -165,6 +165,107 @@ def command(value):
         if daemon and daemon.poll() is None: return env
         start()
         return env
+    if action == "versions-seed":
+        import datetime
+        records = {"root": remote_record("root", "My Drive", folder=True)}
+        for key in ("local", "drive", "both", "remote-local", "remote-drive", "remote-both", "blocked-local", "local-only", "replaced"):
+            records[key] = remote_record(key, key + ".bin")
+        day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        records["collision"] = remote_record("collision", f"both.bin (Drive conflict {day})", b"existing sibling must survive")
+        records["archive"] = remote_record("archive", "Archive", folder=True)
+        records["archive"]["file"]["entry"]["parents"] = ["root"]
+        (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
+        return {"collision_name": records["collision"]["file"]["entry"]["name"]}
+    if action == "versions-conflict":
+        # Activation discovers metadata without downloading ordinary contents.
+        # Hydrate every baseline through FUSE while networking is still allowed;
+        # the later offline saves must edit cached files, not cloud-only entries.
+        for key in value["entries"]:
+            destination = ROOT / f"{identity}-drive" / (key + ".bin")
+            assert destination.read_bytes() == b"baseline"
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": True}})
+        fixture.wait_account(ROOT, identity, lambda account: account["work_offline"] and not account["checking"])
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        for key in value["entries"]:
+            destination = ROOT / f"{identity}-drive" / (key + ".bin")
+            assert destination.read_bytes() == b"baseline"
+            with destination.open("wb") as saved:
+                saved.write(("LOCAL " + key).encode()); saved.flush(); os.fsync(saved.fileno())
+            record = records[key]
+            record["bytes"] = list(("DRIVE " + key).encode())
+            record["file"]["entry"].update(version="2", content_revision="content-2", size=str(len(record["bytes"])))
+            record["file"]["revision"] = "etag-2"
+            if key == "both": record["file"]["entry"]["name"] = "Drive renamed both.bin"
+        partial = path.with_suffix(".partial"); partial.write_text(json.dumps(records)); partial.replace(path)
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda account: not account["checking"] and all(
+            any(conflict["entry_id"] == key for conflict in account["conflicts"]) for key in value["entries"]))
+    if action == "versions-remote-edit":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text()); record = records[value["entry"]]
+        version = int(record["file"]["entry"]["version"]) + 1
+        record["bytes"] = list(value["contents"].encode())
+        record["file"]["entry"].update(version=str(version), content_revision=f"content-{version}", size=str(len(record["bytes"])))
+        record["file"]["revision"] = f"etag-{version}"
+        partial = path.with_suffix(".partial"); partial.write_text(json.dumps(records)); partial.replace(path)
+        return record
+    if action == "versions-bytes":
+        return list((ROOT / f"{identity}-drive" / value["name"]).read_bytes())
+    if action == "versions-blocked-save":
+        import errno
+        entry = value["entry"]
+        before = fixture.account(ROOT, identity)
+        review = next(conflict["review"] for conflict in before["conflicts"] if conflict["entry_id"] == entry)
+        destination = ROOT / f"{identity}-drive" / (entry + ".bin")
+        contents = destination.read_bytes()
+        try:
+            with destination.open("wb") as saved:
+                saved.write(b"must not be acknowledged"); saved.flush(); os.fsync(saved.fileno())
+        except OSError as error:
+            assert error.errno == errno.EBUSY, error
+        else:
+            raise AssertionError("Conflict must reject unacknowledged replacement explicitly")
+        assert destination.read_bytes() == contents
+        current = fixture.account(ROOT, identity)
+        assert next(conflict["review"] for conflict in current["conflicts"] if conflict["entry_id"] == entry) == review
+        return {"errno": errno.EBUSY, "review": review, "bytes": list(contents)}
+    if action in ("versions-local-only-save", "versions-replace-conflict"):
+        # A second public client clears the content hold without changing Drive.
+        # A subsequent mounted save can then acknowledge a new local generation.
+        provider_before = (ROOT / f"remote-{identity}.json").read_bytes()
+        entry = value["entry"]
+        snapshot = fixture.request(ROOT, {"ReviewConflict": {"account_id": identity, "entry_id": entry}})
+        account = next(account for account in snapshot["accounts"] if account["identity"]["id"] == identity)
+        review = next(conflict["review"] for conflict in account["conflicts"] if conflict["entry_id"] == entry)
+        fixture.request(ROOT, {"ResolveConflict": {"account_id": identity, "entry_id": entry, "review": review, "choice": "KeepDrive"}})
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": True}})
+        fixture.wait_account(ROOT, identity, lambda account: account["work_offline"] and not account["checking"])
+        destination = ROOT / f"{identity}-drive" / (entry + ".bin")
+        with destination.open("wb") as saved:
+            saved.write(b"NEW acknowledged local version"); saved.flush(); os.fsync(saved.fileno())
+        if action == "versions-local-only-save":
+            assert destination.read_bytes() == b"NEW acknowledged local version"
+            assert (ROOT / f"remote-{identity}.json").read_bytes() == provider_before
+            return fixture.wait_account(ROOT, identity, lambda account: not any(
+                conflict["entry_id"] == entry for conflict in account["conflicts"]) and any(
+                upload["entry_id"] == entry and upload["generation"] > upload["committed_generation"]
+                for upload in account["uploads"]))
+        command({"action": "versions-remote-edit", "id": identity, "entry": entry, "contents": "NEW concurrent Drive version"})
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        return fixture.wait_account(ROOT, identity, lambda account: not account["checking"] and any(conflict["entry_id"] == entry for conflict in account["conflicts"]))
+    if action == "versions-unrelated":
+        destination = ROOT / f"{identity}-drive/unrelated.bin"
+        with destination.open("wb") as saved:
+            saved.write(b"unrelated eligible work continues"); saved.flush(); os.fsync(saved.fileno())
+        fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+        fixture.wait_account(ROOT, identity, lambda account: not account["checking"] and any(
+            upload["entry"]["name"] == "unrelated.bin" and upload["state"] == "Uploaded" for upload in account["uploads"]))
+        records = json.loads((ROOT / f"remote-{identity}.json").read_text())
+        assert any(bytes(record["bytes"]) == b"unrelated eligible work continues" for record in records.values())
+        return list(destination.read_bytes())
     if action == "files-seed":
         (ROOT / "files-fixture").touch()
         records = {"root": remote_record("root", "My Drive", folder=True)}

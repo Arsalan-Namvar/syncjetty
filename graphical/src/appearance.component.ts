@@ -45,11 +45,15 @@ export class AppearancePreferences {
     this.pendingChoices.set(choices);
     this.saved.set(false);
     try {
+      // Let ngModel observe the attempted choice before a fast refusal rolls it back.
+      await new Promise<void>(resolve => {
+        afterNextRender(() => resolve(), { injector: this.injector });
+      });
       this.apply(await window.syncjetty.savePreferences(choices));
       this.failedChoices.set(null);
       this.saved.set(this.value()?.load_error === null);
     } catch (error) {
-      // Controls and rendered theme continue to reflect the committed choices.
+      // A rejected request may have lost its response after the save committed.
       this.failedChoices.set(choices);
       this.saveError.set(error instanceof Error ? error.message : String(error));
     } finally {
@@ -87,19 +91,19 @@ export class AppearancePreferences {
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <h2>Appearance and accent</h2>
-    <p class="supporting">App-wide preferences, independent of Google accounts. Changes save automatically.</p>
+    <p class="supporting">For all accounts · Saves automatically</p>
     @if (preferences.value(); as value) {
       <h3 id="appearance-choice-label">Appearance</h3>
       <mat-radio-group aria-labelledby="appearance-choice-label" [ngModel]="preferences.choices()?.appearance"
         (ngModelChange)="preferences.appearance($event)" [disabled]="preferences.busy()" [attr.aria-busy]="preferences.busy()">
-        <mat-radio-button value="system">System</mat-radio-button>
+        <mat-radio-button value="system">Follow system</mat-radio-button>
         <mat-radio-button value="light">Light</mat-radio-button>
         <mat-radio-button value="dark">Dark</mat-radio-button>
       </mat-radio-group>
       <h3 id="accent-choice-label">Accent</h3>
       <mat-radio-group aria-labelledby="accent-choice-label" [ngModel]="preferences.choices()?.accent === 'system' ? 'system' : preferences.choices()?.last_manual_accent"
         (ngModelChange)="preferences.accent($event)" [disabled]="preferences.busy()" [attr.aria-busy]="preferences.busy()">
-        <mat-radio-button value="system">System</mat-radio-button>
+        <mat-radio-button value="system">Follow system</mat-radio-button>
         @for (accent of accents; track accent.value) {
           <mat-radio-button [value]="accent.value"><span class="accent-swatch" [attr.data-swatch]="accent.value" aria-hidden="true"></span>{{ accent.name }}</mat-radio-button>
         }
@@ -108,8 +112,12 @@ export class AppearancePreferences {
         <p data-appearance>{{ value.appearance_label }}</p>
         <p>{{ value.accent_label }}</p>
       </div>
-      <p class="supporting">Last manual accent: {{ manualName(value.choices.last_manual_accent) }}</p>
-      <p class="supporting">System uses read-only desktop Settings portal input when available. Missing or invalid input uses Light and Indigo without changing your System choices. No desktop reconfiguration, wallpaper or terminal palette is required. System accents map to a supported name, not an exact desktop palette.</p>
+      <details class="support-disclosure">
+        <summary>Appearance details</summary>
+        <p>Last manual accent: {{ manualName(value.choices.last_manual_accent) }}</p>
+        <p>Follow system reads the read-only desktop Settings portal when available; it never changes your desktop. Missing or invalid input uses Light and Indigo while Follow system stays selected. Returning sources apply automatically.</p>
+        <p>System accents map to a supported name, not an exact desktop palette. Appearance and accent overrides are independent. Choices are saved for this OS user, separately from Google accounts; detected colors are not saved as manual choices.</p>
+      </details>
       @if (value.load_error) { <p class="failure-banner" role="alert">{{ value.load_error }}</p> }
     } @else { <p role="status">Loading app preferences…</p> }
     @if (preferences.busy()) { <p role="status">Saving preferences…</p> }
@@ -119,11 +127,13 @@ export class AppearancePreferences {
         <p>{{ preferences.error() }}</p>
         @if (preferences.failedChoices()) {
           <button mat-stroked-button (click)="preferences.retry()" [disabled]="preferences.busy()">Retry preference save</button>
-          <button mat-button (click)="preferences.dismiss()">Keep previous preferences</button>
+          <button mat-button (click)="preferences.dismiss()">Dismiss save error</button>
+          <p>The attempted preference preview was temporary. Showing the last confirmed preferences; the saved outcome could not be confirmed.</p>
         }
       </div>
     }
   `,
+  styles: [`:host { overflow-wrap: anywhere; } mat-radio-button { min-width: 40px; min-height: 40px; border-radius: 4px; } mat-radio-button:focus-within { outline: 3px solid var(--sj-focus); outline-offset: 3px; }`],
 })
 export class AppearanceComponent {
   readonly preferences = inject(AppearancePreferences);

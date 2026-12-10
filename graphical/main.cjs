@@ -190,10 +190,34 @@ app.whenReady().then(async () => {
     if (typeof value !== 'string' || value.length === 0 || value.length > 4096) throw new Error('Invalid item/account identity');
     return value;
   };
+  ipcMain.handle('workspace:review-typed-conflict', (event, account_id, entry_id) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    return request({ action: 'review_typed_conflict', account_id, entry_id });
+  });
+  ipcMain.handle('workspace:resolve-typed-conflict', (event, account_id, entry_id, review, choice) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    if (!['KeepEdited', 'DeleteBoth', 'KeepLocal', 'KeepDrive'].includes(choice)) throw new Error('Unsupported conflict choice');
+    return request({ action: 'resolve_typed_conflict', account_id, entry_id, review, choice });
+  });
+  ipcMain.handle('workspace:review-conflict', (event, account_id, entry_id) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    return request({ action: 'review_conflict', account_id, entry_id });
+  });
+  ipcMain.handle('workspace:resolve-conflict', (event, account_id, entry_id, review, choice) => {
+    trusted(event); identity(account_id); identity(entry_id);
+    if (!review || typeof review !== 'object' || !['KeepLocal', 'KeepDrive', 'KeepBoth'].includes(choice)) throw new Error('Invalid reviewed conflict choice');
+    return request({ action: 'resolve_conflict', account_id, entry_id, review, choice });
+  });
   ipcMain.handle('workspace:files', (event, account_id, folder_id, offset, browse, more) => {
     trusted(event); identity(account_id); identity(folder_id);
     if (!Number.isSafeInteger(offset) || offset < 0 || typeof browse !== 'boolean' || typeof more !== 'boolean') throw new Error('Invalid inventory request');
     return request({ action: 'files', account_id, folder_id, offset, browse, more });
+  });
+  ipcMain.handle('workspace:search', (event, account_id, query, offset) => {
+    trusted(event);
+    if (account_id !== null) identity(account_id);
+    if (typeof query !== 'string' || Buffer.byteLength(query, 'utf8') > 4096 || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid filename search request');
+    return request({ action: 'search', account_id, query, offset });
   });
   ipcMain.handle('workspace:file-action', (event, account_id, entry_id, operation) => {
     trusted(event); identity(account_id); identity(entry_id);

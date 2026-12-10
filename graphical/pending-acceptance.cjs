@@ -186,8 +186,9 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   await external('offline', { value: true }); await external('save');
   await external('conflict'); await refresh(); await select('conflict:file');
   const before = await account('alice');
-  await click('Review conflict in existing settings');
-  await external('legacy-conflict');
+  await click('Refresh conflict versions');
+  await detail.getByRole('region', { name: 'Local version metadata', exact: true }).waitFor();
+  await detail.getByRole('region', { name: 'Drive version metadata', exact: true }).waitFor();
   assert((await account('alice')).conflicts.length > 0, 'Navigation applied resolution');
   await external('local-bytes');
   assert.deepEqual((await external('remote')).file.bytes, [...Buffer.from('concurrent cloud edit')]);
@@ -196,9 +197,9 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   await refresh();
   const explanation = await detail.locator('[data-pending-explanation]').innerText();
   assert.equal(explanation, (await account('alice')).conflicts.find(c => c.entry_id === 'file').reason, 'Explanation truncated');
-  const native = await external('a11y', { required: ['Refresh pending work', 'Review conflict in existing settings'] });
+  const native = await external('a11y', { required: ['Refresh pending work', 'Refresh conflict versions'] });
   assert(native.includes('Refresh pending work'), 'Native accessibility lost pending refresh control');
-  assert(native.includes('Review conflict in existing settings'), 'Native accessibility lost conflict destination');
+  assert(native.includes('Refresh conflict versions'), 'Native accessibility lost conflict review');
   for (const [width, height] of [[360, 640], [640, 480], [1280, 800]]) {
     await app.evaluate(({ BrowserWindow }, size) => {
       const window = BrowserWindow.getAllWindows()[0];
@@ -230,7 +231,7 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   await external('stop'); await refresh();
   await page.getByRole('heading', { name: /saved view is stale/ }).waitFor();
   await detail.getByText(explanation, { exact: true }).waitFor();
-  assert(await detail.getByRole('button', { name: 'Review conflict in existing settings' }).isDisabled());
+  assert(await detail.getByRole('button', { name: 'Refresh conflict versions' }).isDisabled());
   await external('start'); await refresh();
   assert.equal(await row('conflict:file').getAttribute('aria-pressed'), 'true');
   assert((await account('alice')).namespace_changes.some(c => c.entry_id === 'archive'), 'Restart lost folder hold');
@@ -242,5 +243,5 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   await external('remove', { id: 'bob' }); await refresh();
   await page.getByRole('heading', { name: /saved view is stale/ }).waitFor();
   assert((await account('alice')).conflicts.length > 0, 'Disconnected pending view changed another account');
-  console.log(`PASS ${backend}: real mounted pending upload, failed retry retention, naming permission/repair, inspection bytes/no overwrite, namespace/folder hold, retained-pin recovery, functional GTK conflict navigation, bounded keyboard selection, persistent detail and stale/restart safety.`);
+  console.log(`PASS ${backend}: real mounted pending upload, failed retry retention, naming permission/repair, inspection bytes/no overwrite, namespace/folder hold, retained-pin recovery, graphical content metadata inspection, bounded keyboard selection, persistent detail and stale/restart safety.`);
 };

@@ -1,6 +1,6 @@
 # Graphical UI design brief
 
-Status: confirmed product-design direction. Concrete compositions, interaction states, preference/accessibility decisions, and explicit user approval are recorded in the [Material workspace interaction contract](ui-interaction-contract.md). Neither document authorizes a production rewrite or selects a graphical toolkit.
+Status: confirmed product-design direction. The selected composition is **C: glass focus workspace**, with light/dark treatments and concise task-focused copy, approved in [#117](https://github.com/Arsalan-Namvar/syncjetty/issues/117). The [workspace interaction contract](ui-interaction-contract.md#approved-direction-c-glass-focus-workspace) records the current decision and the earlier Material study. Approval covers design only, not production implementation or rollout.
 
 ## Product boundary
 
@@ -14,10 +14,10 @@ Use Material 3 as the design foundation:
 
 - Rounded grouping and consistent Material components.
 - Compact desktop density, with clear typography and restrained controls.
-- Neutral surfaces rather than accent-tinted backgrounds throughout the application.
+- Neutral frosted gray surfaces in light mode and charcoal glass in dark mode. Readability takes priority over transparency.
 - Accent color on primary controls and selection; distinguish operational states with text and icons, not color alone.
 
-The comparison selected Material rather than shadcn/ui. Do not mix competing component languages. Selecting Material does not select Flutter, a web frontend, GTK, or another toolkit.
+Retain Material components and interaction conventions; do not mix competing component languages. C supersedes the earlier solid-neutral surface treatment and selected composition, not the underlying behavior or safety contract. This decision does not select a new toolkit or authorize deploying prototype code.
 
 ## Appearance preferences
 
@@ -43,9 +43,11 @@ Use account-first navigation:
 3. Provide account destinations: Overview, Files, Pending work, and Account settings.
 4. Keep app preferences separate and provide a clear return to all accounts.
 
-Use compact account summaries and a prominent Needs attention section. Keep account identity visible, especially when filenames coincide. Selecting a summary reveals details rather than placing all settings on the opening screen.
+Use C’s compact account list beside persistent workspace content. Retain “Less noise. More focus.” and an aggregate pending-item count covering uploads, conflicts, and held operations. Keep account identity visible, especially when filenames coincide. Selecting an account reveals its workspace; All accounts, Connect Google, and app preferences remain reachable. Offline storage belongs in Account settings.
 
-Distinguish mounted state, authentication, background activity, network mode, pending uploads, and actionable problems. A local save awaiting upload is not cloud-complete. Pause and Work offline are separate controls; Resume must not turn networking on.
+Distinguish mounted state, authentication, background activity, network mode, pending uploads, conflicts, held operations, and actionable problems using concise labels and next actions. Keep explicit status on account Overview and compact strips in task views; the hero aggregate does not replace these distinctions. Zero pending items must not imply cloud completion. Pause and Work offline are separate controls; Resume must not turn networking on.
+
+Routine screens show identity, status, useful numbers, and clearly named actions, not repeated instructional paragraphs, engine explanations, technical IDs, or metadata-check disclaimers. Provide explanations and support details only through contextual, on-demand disclosure. Do not add a dedicated Help section, permanent help panel, mandatory tour, or tooltip on every control. Preserve specific consequences, actionable errors, and explicit consent at consequential actions, including conflict resolution, permanent deletion, activation, and disconnect.
 
 ## Files and offline availability
 

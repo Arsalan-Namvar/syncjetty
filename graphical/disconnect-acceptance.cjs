@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 
 // Only real accessible controls perform review/export/removal. Setup uses public
 // IPC and mounted writes; failures are external disk/credential adapters.
-module.exports = async function disconnectAcceptance({ external, launch, close, until, root, backend }) {
+module.exports = async function disconnectAcceptance({ external, launch, close, until, root, backend, resize, zoom, captureEvidence }) {
   const saved = Buffer.from('durable workspace local save\0\xff', 'latin1');
   const changed = Buffer.from('new retained edit after review\0\xfe', 'latin1');
   let page = await launch();
@@ -14,12 +14,14 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
   const text = value => page.getByText(value, { exact: false }).first().waitFor();
   const snapshot = () => external('snapshot');
   const account = (state, id) => state.accounts.find(a => a.identity.id === id);
+  // Mounted byte assertions update cache-read recency without changing retained work.
+  const preservedAccount = ({ cache_access, ...state }) => state;
   async function select(id) {
     await button('All accounts').click();
     await button('Refresh health').click();
     await page.getByRole('button', { name: new RegExp('Open Overview.*' + id + '@example.test') }).click();
     await button('Review disconnect').click();
-    await text('ID: ' + id);
+    await page.getByText('Streamed drive:', { exact: false }).first().waitFor();
     await button('Refresh disconnect review').waitFor({ state: 'visible' });
     await page.getByRole('heading', { name: id + '@example.test', exact: true }).waitFor();
   }
@@ -51,7 +53,14 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
   async function retained(id, expected) {
     assert(account(await snapshot(), id), 'Refusal removed selected account');
     assert.deepEqual(fs.readFileSync(path.join(root, id + '-drive/file.bin')), expected);
-    assert((await external('credentials', { ids: [id] }))[id], 'Refusal removed credential');
+    assert.equal((await external('credentials', { ids: [id] }))[id], credentials[id], 'Refusal changed credential');
+    const state = account(await snapshot(), id);
+    assert(state.uploads.length > 0 && state.conflicts.length > 0 && state.namespace_changes.length > 0, 'Refusal discarded retained pending work');
+    assert.deepEqual(fs.readFileSync(path.join(root, id + '-drive/renamed-intent.bin')), Buffer.from('namespace retained bytes'), 'Refusal lost retained namespace contents');
+    assert.deepEqual(fs.readFileSync(path.join(root, 'remote-alice.json')), remoteAlice, 'Refusal or recovery export changed Drive contents');
+    assert.deepEqual(preservedAccount(account(await snapshot(), 'bob')), preservedAccount(bob), 'Refusal changed the unrelated account');
+    assert.deepEqual(fs.readFileSync(path.join(root, 'bob-drive/file.bin')), saved, 'Refusal changed unrelated local bytes');
+    assert.equal((await external('credentials', { ids: ['bob'] })).bob, credentials.bob, 'Refusal changed unrelated credential');
   }
   async function exportTo(destination) {
     await page.getByLabel('New absolute recovery export destination', { exact: true }).fill(destination);
@@ -74,14 +83,100 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
     }
     return result;
   }
+  async function reviewFacts(id) {
+    const identity = account(await snapshot(), id).identity;
+    const review = page.getByRole('region', { name: 'Review disconnect', exact: true });
+    await review.getByText(identity.name, { exact: true }).waitFor();
+    await review.getByText(identity.email, { exact: true }).waitFor();
+    await review.getByText(/permanently removes.*local credentials and cache/).waitFor();
+    await review.getByText(/Drive contents and other accounts stay unchanged/).waitFor();
+    const support = review.getByText('Disconnect details', { exact: true });
+    assert.equal(await review.getByText('ID: ' + id, { exact: true }).isVisible(), false, 'Technical ID belongs in requested support, not routine review');
+    await support.click();
+    await review.getByText('ID: ' + id, { exact: true }).waitFor();
+    await support.click();
+  }
+  async function constrainedConfirmation(destination) {
+    const geometry = [];
+    for (const dark of [false, true]) {
+      await external('desktop', { appearance: dark ? 1 : 2, accent: null });
+      await page.waitForFunction(mode => document.documentElement.dataset.appearance === mode, dark ? 'dark' : 'light');
+      for (const [label, size, factor] of [['desktop', [1280, 800], 1], ['narrow', [360, 640], 1], ['short', [640, 480], 1], ['native200', [1280, 800], 2]]) {
+        await zoom(1); await resize(size); await zoom(factor);
+        const viewport = size.map(value => value / factor);
+        await page.waitForFunction(expected => innerWidth === expected[0] && innerHeight === expected[1], viewport);
+        await reviewFacts('alice');
+        const review = page.getByRole('region', { name: 'Review disconnect', exact: true });
+        await review.getByText(/Recovery export validated at/).waitFor();
+        assert((await review.innerText()).includes(destination), 'Full Unicode recovery path missing from review');
+        await button('Cancel disconnect').focus();
+        const cancelBounds = await button('Cancel disconnect').evaluate(node => {
+          const box = node.getBoundingClientRect(); return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, height: innerHeight, width: innerWidth };
+        });
+        assert(cancelBounds.top >= 0 && cancelBounds.bottom <= cancelBounds.height && cancelBounds.left >= 0 && cancelBounds.right <= cancelBounds.width, 'Non-destructive review Cancel is unreachable');
+        await captureEvidence(page, backend + '-disconnect-review-' + (dark ? 'dark-' : 'light-') + label, viewport);
+        await button('Review final disconnect confirmation').focus();
+        await page.keyboard.press('Enter');
+        await page.getByRole('dialog').waitFor();
+        const cancel = button('Cancel final confirmation');
+        await until('Constrained confirmation starts on Cancel', () => cancel.evaluate(node => document.activeElement === node));
+        const dialog = page.getByRole('dialog');
+        assert((await dialog.innerText()).includes(destination), 'Confirmation truncated Unicode recovery destination');
+        assert((await dialog.innerText()).includes(account(await snapshot(), 'alice').identity.name.trim()), 'Confirmation lost full Unicode account identity');
+        await dialog.getByText(/permanently removes.*local credentials and cache/).waitFor();
+        await page.keyboard.press('Shift+Tab');
+        assert(await dialog.evaluate(node => node.contains(document.activeElement)), 'Modal focus escaped on reverse Tab');
+        await page.keyboard.press('Tab');
+        assert(await dialog.evaluate(node => node.contains(document.activeElement)), 'Modal focus escaped on Tab');
+        await cancel.focus();
+        const metrics = await dialog.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          const buttons = [...node.querySelectorAll('button')].map(button => {
+            const rect = button.getBoundingClientRect(), style = getComputedStyle(button);
+            return { text: button.textContent.trim(), width: rect.width, height: rect.height, left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, outline: style.outlineStyle, outlineWidth: parseFloat(style.outlineWidth) };
+          });
+          return { width: innerWidth, height: innerHeight, left: box.left, right: box.right, top: box.top, bottom: box.bottom, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, documentWidth: document.documentElement.scrollWidth, buttons };
+        });
+        assert(metrics.left >= 0 && metrics.right <= metrics.width + 1 && metrics.top >= 0 && metrics.bottom <= metrics.height + 1, 'Confirmation exceeds actual viewport');
+        assert(metrics.scrollWidth <= metrics.clientWidth + 1 && metrics.documentWidth <= metrics.width + 1, 'Review has horizontal overflow');
+        for (const control of metrics.buttons) {
+          assert(control.width >= 40 && control.height >= 40, 'Confirmation control smaller than 40px');
+          assert(control.top >= 0 && control.bottom <= metrics.height && control.left >= 0 && control.right <= metrics.width, 'Confirmation action unreachable');
+        }
+        const focused = metrics.buttons.find(control => control.text === 'Cancel final confirmation');
+        assert(focused.outline !== 'none' && focused.outlineWidth >= 3, 'Cancel lacks visible 3px keyboard focus');
+        const content = dialog.locator('mat-dialog-content');
+        await content.evaluate(node => { node.scrollTop = 0; });
+        await captureEvidence(page, backend + '-disconnect-' + (dark ? 'dark-' : 'light-') + label + '-identity', viewport);
+        await content.evaluate(node => { node.scrollTop = node.scrollHeight; });
+        await captureEvidence(page, backend + '-disconnect-' + (dark ? 'dark-' : 'light-') + label, viewport);
+        geometry.push({ dark, label, factor, ...metrics });
+        await page.keyboard.press('Escape');
+        await until('Constrained Escape restores initiating action', () => button('Review final disconnect confirmation').evaluate(node => document.activeElement === node));
+        await retained('alice', saved);
+      }
+    }
+    fs.writeFileSync(path.join(root, backend + '-disconnect-viewports.json'), JSON.stringify(geometry, null, 2));
+    await zoom(1); await resize([1280, 800]);
+  }
 
   for (const id of ['alice', 'bob', 'carol']) await external('connect', { id, namespace: id === 'alice' });
+  await external('activate', { id: 'carol' });
+  await external('hydrate', { id: 'carol' });
   // Clean account: opening, Back and modal cancellation never imply consent.
   await select('carol');
+  await reviewFacts('carol');
   assert.equal(await button('Confirm disconnect this account').count(), 0, 'Removal control exposed before separate confirmation');
   await button('Back to account').focus();
   await page.keyboard.press('Enter');
   await returnedToAccount('carol');
+  await button('Account settings').click();
+  await button('Review disconnect').click();
+  await page.getByRole('heading', { name: 'carol@example.test', exact: true }).waitFor();
+  await button('Cancel disconnect').focus();
+  await page.keyboard.press('Enter');
+  await returnedToAccount('carol');
+  await page.getByRole('heading', { name: 'Account settings', exact: true }).waitFor();
   await page.keyboard.press('Enter');
   await page.getByRole('heading', { name: 'carol@example.test', exact: true }).waitFor();
   await final(); await page.keyboard.press('Escape');
@@ -101,6 +196,8 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
   await text('Selected account disconnected safely');
   assert(!account(await snapshot(), 'carol'));
   assert.equal((await external('credentials', { ids: ['carol'] })).carol, null);
+  assert.equal(fs.existsSync(path.join(root, 'carol-drive/file.bin')), false, 'Clean disconnect left mounted cached contents exposed');
+  assert(account(await snapshot(), 'alice') && account(await snapshot(), 'bob'), 'Clean disconnect removed another account');
 
   // Real FUSE retained work and a second account with independent pending bytes.
   for (const id of ['alice', 'bob']) {
@@ -163,13 +260,15 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
     await external('disk', { value: failure }); await refresh();
     await exportTo(path.join(root, failure + '-export'));
     await page.getByRole('alert').filter({ hasText: 'No removal completed' }).waitFor();
+    assert(await button('Review final disconnect confirmation').isDisabled(), 'Disk/export failure still permits removal');
     await retained('alice', saved); await external('disk', { value: null });
   }
 
-  const firstExport = path.join(root, 'recovery-first');
+  const firstExport = path.join(root, '復元-é-📁-' + 'long-recovery-path-'.repeat(7));
   await refresh(); await exportTo(firstExport); await text('Recovery export validated at');
   manifest(firstExport, saved);
   assert(account(await snapshot(), 'alice'), 'Export itself disconnected account');
+  await constrainedConfirmation(firstExport);
   await final(); await button('Cancel final confirmation').click();
   await retained('alice', saved);
   // Tampering with a completed export must never authorize removal.
@@ -222,13 +321,13 @@ module.exports = async function disconnectAcceptance({ external, launch, close, 
   await refresh(); await text('removal was interrupted'); await final(); await confirm(); await text('Selected account disconnected safely');
   const after = await snapshot();
   assert(!account(after, 'alice'));
-  assert.deepEqual(account(after, 'bob'), bob, 'Disconnect changed unrelated pending account');
+  assert.deepEqual(preservedAccount(account(after, 'bob')), preservedAccount(bob), 'Disconnect changed unrelated pending account');
   assert.deepEqual(fs.readFileSync(path.join(root, 'bob-drive/file.bin')), saved);
   const remaining = await external('credentials', { ids: ['alice', 'bob'] });
   assert.equal(remaining.alice, null); assert.equal(remaining.bob, credentials.bob);
   assert.deepEqual(fs.readFileSync(path.join(root, 'remote-alice.json')), remoteAlice, 'Recovery export was treated as upload');
   manifest(finalExport, saved);
   assert(recovery.revision);
-  await page.screenshot({ path: path.join(root, backend + '-disconnect-complete.png'), fullPage: true });
+  await captureEvidence(page, backend + '-disconnect-complete');
   console.log('PASS ' + backend + ': reviewed clean/dirty disconnect; cancellation/close; real recovery bytes and intent manifest; unsafe/existing/symlink/cache/all-account mount/low-space/disk refusal; stale work and mount; busy safe unmount; credentials/pending-account isolation.');
 };

@@ -84,6 +84,7 @@ class ContentConfirmationComponent {
   readonly context = inject<ContentConfirmation>(MAT_DIALOG_DATA);
   readonly label = conflictLabels[this.context.choice];
 }
+import type { TypedConflictReview, ReviewedEntry } from './bridge';
 
 @Component({
   selector: 'sj-pending-work', standalone: true,
@@ -107,6 +108,89 @@ export class PendingWorkComponent {
   readonly offset = signal(0);
   readonly exceptionOffset = signal(0);
   readonly confirmation = signal<{ item: PendingItem; operation: Recovery; value: string | null } | null>(null);
+  readonly typedReview = signal<TypedConflictReview | null>(null);
+  readonly conflictChoice = signal('');
+  private conflictOrigin: HTMLElement | null = null;
+  reviewedText(review: TypedConflictReview): string {
+    const describe = (entry: ReviewedEntry) => `${entry.name} · Item ID: ${entry.id} · parents: ${entry.parents.join(', ')} · version: ${entry.version ?? 'unavailable'} · content revision: ${entry.content_revision ?? 'unavailable'} · size: ${entry.size ?? 'unavailable'} · shortcut target identity: ${JSON.stringify(entry.shortcut ?? null)}`;
+    if (review.kind === 'namespace') return `LOCAL namespace: ${describe(review.local)}\nDRIVE: ${describe(review.remote.entry)} · validator: ${review.remote.revision}`;
+    const r = review.review;
+    const direction = r.local_deleted ? 'LOCAL deletion versus DRIVE edit' : r.remote.trashed ? 'DRIVE deletion versus LOCAL edit' : 'DRIVE move outside streamed scope versus LOCAL edit';
+    return `${direction}\nLOCAL: ${r.local_deleted ? 'Deleted' : 'Surviving edited identity'} · ${describe(r.local)} · generation: ${r.local_generation} · digest: ${r.local_digest ?? 'unavailable'}\nDRIVE: ${r.remote.trashed ? 'Deleted / trashed' : 'Present reviewed identity'} · ${describe(r.remote.file.entry)} · validator: ${r.remote.file.revision}${r.restored ? '\nAlready restored replacement identity: ' + describe(r.restored.entry) + ' · validator: ' + r.restored.revision : ''}`;
+  }
+  choices(review: TypedConflictReview): string[] { return review.kind === 'namespace' ? ['KeepLocal', 'KeepDrive'] : review.choice ? [review.choice] : ['KeepEdited', 'DeleteBoth']; }
+  choiceLabel(choice: string): string {
+    return ({ KeepLocal: 'Keep local placement', KeepDrive: 'Keep Drive placement', KeepEdited: 'Preserve the edited file on both sides', DeleteBoth: 'Permanently delete on both sides' } as Record<string, string>)[choice] ?? '';
+  }
+  consequence(review: TypedConflictReview, choice: string): string {
+    if (!choice) return 'No choice selected. Nothing will change until separate confirmation.';
+    const scope = ' Only this account and this reviewed item resolution are affected. Shortcut targets and target contents are never modified; access is never borrowed from another account.';
+    if (review.kind === 'namespace') return (choice === 'KeepLocal' ? 'Apply the reviewed local name and parent placement to the reviewed Drive identity; contents remain unchanged.' : 'Discard the reviewed local rename/move intent and restore the reviewed Drive name and placement locally; contents remain unchanged.') + scope;
+    const r = review.review;
+    if (choice === 'DeleteBoth') return `Permanently remove local and Drive identity ${r.local.id} / ${r.remote.file.entry.id}, including surviving contents. No Trash or recovery copy. Remote folders remain held: deletion is unsupported even for empty folders.` + scope;
+    if (r.local_deleted) return `Preserve edited Drive survivor ${r.remote.file.entry.id} (${r.remote.file.entry.name}), content revision ${r.remote.file.entry.content_revision ?? 'unavailable'}, and restore the reviewed synchronized name and placement on both sides. The surviving Drive identity is retained; shortcut target details are preserved.` + scope;
+    const destination = r.restored
+      ? `Continue the interrupted restoration using already restored Drive identity ${r.restored.entry.id} (${r.restored.entry.name}), validator ${r.restored.revision}; the engine revalidates it before retrying.`
+      : r.remote.trashed
+        ? `Create a replacement with a fresh Drive identity at the reviewed synchronized location. Deleted Drive identity ${r.remote.file.entry.id} is not restored or reused.`
+        : `Bring moved-out Drive identity ${r.remote.file.entry.id} back to the reviewed synchronized location, then apply the reviewed local contents.`;
+    return `Preserve edited local survivor ${r.local.id} (${r.local.name}) on both sides. ${destination} Local digest: ${r.local_digest ?? 'unavailable'}.` + scope;
+  }
+  async reviewTyped(item: PendingItem): Promise<void> {
+    if (this.busy() || this.stale() || this.missing()) return;
+    this.busy.set(true); this.typedReview.set(null); this.conflictChoice.set(''); this.error.set(null);
+    const account = this.identity().id;
+    try {
+      const review = await window.syncjetty.reviewTypedConflict(account, item.target.id);
+      if (!this.disposed && account === this.identity().id && this.target()?.id === item.target.id) this.typedReview.set(review);
+    } catch (error) { this.error.set('Review unavailable; retained work remains protected. ' + String(error)); }
+    finally { this.busy.set(false); }
+  }
+  showConflictConfirmation(): void {
+    if (!this.typedReview() || !this.conflictChoice()) return;
+    this.conflictOrigin = document.activeElement as HTMLElement;
+    this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.showModal();
+    this.host.nativeElement.querySelector<HTMLElement>('#cancel-typed-conflict')?.focus();
+  }
+  cancelConflict(): void {
+    this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.close();
+    this.conflictOrigin?.focus();
+  }
+  async resolveTyped(): Promise<void> {
+    const review = this.typedReview(); const item = this.selected(); const choice = this.conflictChoice();
+    if (!review || !item || !choice || this.busy() || this.stale() || this.missing()) return;
+    const id = this.identity().id;
+    const origin = this.conflictOrigin;
+    const index = Math.max(0, (this.page()?.rows ?? []).findIndex(row => this.key(row.target) === this.key(item.target)));
+    let completed = false;
+    this.busy.set(true); this.error.set(null);
+    try {
+      const notice = await window.syncjetty.resolveTypedConflict(id, item.target.id, review, choice);
+      if (this.disposed || this.identity().id !== id) return;
+      completed = true;
+      this.message.set(notice || 'Engine request finished. Inspect current pending work; held operations are not completed deletions.');
+    } catch (error) {
+      if (!this.disposed && this.identity().id === id) this.error.set('Review expired or resolution failed. Refresh reviewed states and choose again. Acknowledged work remains retained; no automatic retry. ' + String(error));
+    } finally {
+      if (!this.disposed && this.identity().id === id) {
+        this.host.nativeElement.querySelector<HTMLDialogElement>('#typed-conflict-dialog')?.close();
+        this.typedReview.set(null); this.conflictChoice.set(''); this.busy.set(false);
+        await this.refresh();
+        requestAnimationFrame(() => {
+          if (this.disposed || this.identity().id !== id) return;
+          if (document.activeElement !== origin && document.activeElement !== document.body) return;
+          if (!completed || this.stale()) {
+            this.host.nativeElement.querySelector<HTMLElement>(this.stale() ? '#pending-stale-heading' : '#pending-error')?.focus();
+            return;
+          }
+          const rows = this.host.nativeElement.querySelectorAll<HTMLButtonElement>('[data-pending-row]');
+          const itemSurvives = this.page()?.rows.some(row => this.key(row.target) === this.key(item.target));
+          const next = rows[Math.min(index + (itemSurvives ? 1 : 0), rows.length - 1)];
+          (next ?? this.host.nativeElement.querySelector<HTMLElement>('#pending-empty-heading'))?.focus();
+        });
+      }
+    }
+  }
   readonly contentReview = signal<ConflictReview | null>(null);
   readonly contentChoice = signal<ConflictChoice | null>(null);
   readonly reviewExpired = signal(false);
@@ -144,6 +228,7 @@ export class PendingWorkComponent {
         ++this.serial;
         this.page.set(null); this.selected.set(null); this.target.set(null);
         this.offset.set(0); this.exceptionOffset.set(0); this.confirmation.set(null);
+        this.typedReview.set(null); this.conflictChoice.set('');
         this.clearContentReview();
         this.name = ''; this.destination = ''; this.error.set(null); this.message.set(null);
         void this.refresh();
@@ -159,6 +244,7 @@ export class PendingWorkComponent {
     clearTimeout(this.timer);
     const serial = ++this.serial;
     const id = this.identity().id;
+    const reviewed = this.typedReview();
     this.loading.set(true);
     try {
       const page = await window.syncjetty.pending(id, this.offset(), this.target(), this.exceptionOffset());
@@ -166,13 +252,18 @@ export class PendingWorkComponent {
       this.page.set(page); this.offset.set(page.offset); this.stale.set(null); this.fetchedAt.set(new Date());
       if (this.target()) {
         this.missing.set(page.selected === null);
+        if (reviewed && this.typedReview() === reviewed && JSON.stringify(page.selected?.typed_review ?? null) !== JSON.stringify(reviewed)) {
+          this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set('');
+          this.error.set('Review expired: pending identity or reviewed local/Drive states changed. Refresh conflict review and choose again.');
+        }
         if (page.selected) this.selected.set(page.selected);
-        const reviewed = this.contentReview();
-        if (reviewed && JSON.stringify(page.selected?.conflict_review) !== JSON.stringify(reviewed)) this.expireContentReview();
+        const contentReviewed = this.contentReview();
+        if (contentReviewed && JSON.stringify(page.selected?.conflict_review) !== JSON.stringify(contentReviewed)) this.expireContentReview();
       }
     } catch (error: unknown) {
       if (!this.disposed && serial === this.serial) {
         this.stale.set(String(error));
+        if (this.typedReview()) { this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set(''); }
         if (this.contentReview()) this.expireContentReview();
       }
     } finally {
@@ -187,6 +278,7 @@ export class PendingWorkComponent {
     if (this.busy()) return;
     this.target.set(item.target); this.selected.set(item); this.missing.set(false);
     this.exceptionOffset.set(0); this.confirmation.set(null); this.error.set(null); this.message.set(null);
+    this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set('');
     this.clearContentReview();
     this.name = ''; this.destination = '';
     void this.refresh();
@@ -255,7 +347,7 @@ export class PendingWorkComponent {
           if (/changed|stale|expired|refreshed/i.test(String(error))) this.expireContentReview();
           else this.clearContentReview();
           this.error.set('Resolution failed; pending work and protected versions remain retained. Refresh versions and make a new explicit choice; no automatic retry. ' + String(error));
-          if (!this.reviewExpired()) requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#pending-action-error')?.focus(); });
+          if (!this.reviewExpired()) requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#pending-error')?.focus(); });
         }
       } finally {
         if (!this.disposed && this.identity().id === context.identity.id) { this.busy.set(false); await this.refresh(); }

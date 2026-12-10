@@ -54,7 +54,7 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
   await external('connect', { id: 'alice' }); await external('connect', { id: 'bob' });
   const { collision_name: collisionName } = await external('versions-seed');
   await external('activate'); // Requires a real mounted FUSE account; no diagnostic opt-out.
-  const entries = ['local', 'drive', 'both', 'remote-local', 'remote-drive', 'remote-both', 'blocked-local', 'local-only', 'replaced'];
+  const entries = ['local', 'drive', 'both', 'remote-local', 'remote-drive', 'remote-both', 'blocked-local', 'local-only', 'replaced', 'transition-deleted', 'transition-outside'];
   await external('versions-conflict', { entries });
   const bob = await account('bob'), bobProvider = await external('remote', { id: 'bob' });
   await click('Refresh health');
@@ -212,6 +212,21 @@ module.exports = async ({ page, app, external, until, root, backend }) => {
     await cancelButton.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(root, `conflicts-${backend}-${size[0]}.png`) });
     await cancel(true);
+  }
+  // Discovery can turn the content conflict into deletion/namespace review
+  // while its confirmation is open. Expiry feedback must survive that change.
+  for (const [entry, change] of [['transition-deleted', { deleted: true }], ['transition-outside', { outside: true }]]) {
+    await review(entry); await propose('Keep local');
+    const retained = await external('versions-bytes', { name: entry + '.bin' });
+    await external('typed-remote', { entry, ...change });
+    await until('classification change dismisses old confirmation', async () => await dialog.count() === 0);
+    await until('classification expiry remains focused and explained', () => focused(detail.locator('#content-review-expired')));
+    await detail.getByText(/Review expired: local or Drive state changed/).waitFor();
+    assert.equal(await button('Refresh conflict versions').count(), 0, 'Changed conflict retained ordinary content controls');
+    await button('Refresh conflict review').waitFor();
+    assert.equal(await detail.getByRole('radio', { checked: true }).count(), 0, 'Classification transition retained consent');
+    assert(await pending(entry), 'Classification transition resolved conflict');
+    assert.deepEqual(await external('versions-bytes', { name: entry + '.bin' }), retained);
   }
   // A held remote folder deletion cannot inherit the ordinary content menu.
   await external('offline', { value: true });

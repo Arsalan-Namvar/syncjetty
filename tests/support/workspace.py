@@ -425,7 +425,7 @@ def command(value):
     if action == "versions-seed":
         import datetime
         records = {"root": remote_record("root", "My Drive", folder=True)}
-        for key in ("local", "drive", "both", "remote-local", "remote-drive", "remote-both", "blocked-local", "local-only", "replaced"):
+        for key in ("local", "drive", "both", "remote-local", "remote-drive", "remote-both", "blocked-local", "local-only", "replaced", "transition-deleted", "transition-outside"):
             records[key] = remote_record(key, key + ".bin")
         day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
         records["collision"] = remote_record("collision", f"both.bin (Drive conflict {day})", b"existing sibling must survive")

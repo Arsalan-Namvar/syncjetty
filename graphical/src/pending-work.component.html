@@ -9,14 +9,14 @@
   @if (loading()) { <p role="status">{{ page() ? 'Refreshing pending work — previous results remain visible.' : 'Loading pending work…' }}</p><mat-progress-bar mode="indeterminate" aria-label="Loading pending work" /> }
   @if (stale()) {
     <section class="failure-banner" role="alert">
-      <h2>Pending work unavailable / disconnected — saved view is stale</h2>
+      <h2 id="pending-stale-heading" tabindex="-1">Pending work unavailable / disconnected — saved view is stale</h2>
       <p>{{ stale() }}</p>
       @if (fetchedAt(); as time) { <p>Last read {{ time | date:'medium' }}. Current account state is unknown. No work was discarded; actions require a fresh connection.</p> }
     </section>
   }
   @if (page()?.offline) { <p class="state-note">Work offline: durable local state remains inspectable. Networking and retry are governed by the engine; an accepted request does not mean upload completed.</p> }
   @if (page()?.needs_reconnect) { <p class="state-note">Reconnect this same account in Account settings. Authorization repair does not restore item-owner permissions.</p> }
-  @if (error()) { <p id="pending-action-error" role="alert" class="failure-banner" tabindex="-1">{{ error() }}</p> }
+  @if (error()) { <p id="pending-error" role="alert" tabindex="-1" class="failure-banner">{{ error() }}</p> }
   @if (message()) { <p role="status" class="action-notice">{{ message() }}</p> }
   @if (page()?.notice) { <p class="state-note">{{ page()?.notice }}</p> }
   <div class="pending-layout">
@@ -60,6 +60,28 @@
             <button mat-button (click)="exceptions(1)" [disabled]="exceptionOffset() + 40 >= item.exception_count">Next pin exceptions</button>
           }
           <div class="pending-actions" [attr.aria-busy]="busy()">
+            @if (has(item, 'typed_conflict')) {
+              <button mat-stroked-button (click)="reviewTyped(item)" [disabled]="!!stale() || missing() || busy()">Refresh conflict review</button>
+              @if (typedReview(); as review) {
+                <h3>Reviewed local and Drive states</h3>
+                <pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre>
+                <fieldset style="min-width:0; overflow-wrap:anywhere" [disabled]="busy() || !!stale() || missing()"><legend>Choose a supported resolution — nothing preselected</legend>
+                  @for (choice of choices(review); track choice) {
+                    <label style="display:block; min-height:40px"><input type="radio" name="typed-conflict-choice" [value]="choice" [ngModel]="conflictChoice()" (ngModelChange)="conflictChoice.set($event)">{{ choiceLabel(choice) }}</label>
+                  }
+                </fieldset>
+                <p>{{ consequence(review, conflictChoice()) }}</p>
+                <button mat-flat-button (click)="showConflictConfirmation()" [disabled]="!conflictChoice() || busy() || !!stale() || missing()">Review conflict confirmation</button>
+                <dialog id="typed-conflict-dialog" aria-labelledby="typed-conflict-title" (cancel)="$event.preventDefault(); cancelConflict()" style="box-sizing:border-box; width:calc(100vw - 24px); max-width:680px; max-height:85vh; overflow:auto; overflow-wrap:anywhere">
+                  <h2 id="typed-conflict-title">Confirm conflict resolution</h2>
+                  <p>Account: {{ identity().email }} · {{ identity().id }} · Item: {{ item.target.id }} · Path: {{ item.path }}</p>
+                  <pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre>
+                  <h3>{{ choiceLabel(conflictChoice()) }}</h3><p>{{ consequence(review, conflictChoice()) }}</p>
+                  <button mat-stroked-button id="cancel-typed-conflict" autofocus (click)="cancelConflict()" [disabled]="busy()">Cancel</button>
+                  <button mat-flat-button (click)="resolveTyped()" [disabled]="!conflictChoice() || busy() || !!stale() || missing()">Confirm reviewed conflict choice</button>
+                </dialog>
+              }
+            }
             @if (has(item, 'content_review')) {
               @if (reviewExpired()) { <p id="content-review-expired" class="failure-banner" role="alert" tabindex="-1">Review expired: local or Drive state changed. Refresh versions and make a new choice.</p> }
               <button mat-stroked-button (click)="reviewContent(item)" [disabled]="!!stale() || missing() || busy()">Refresh conflict versions</button>

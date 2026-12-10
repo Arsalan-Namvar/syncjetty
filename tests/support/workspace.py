@@ -759,6 +759,132 @@ def command(value):
         if value["value"]: marker.touch()
         else: marker.unlink(missing_ok=True)
         return None
+    if action == "typed-seed":
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        for key in ("preserve", "erase", "remote-delete", "move-outside", "namespace", "stale-local", "shortcut", "shortcut-delete", "shortcut-restore", "folder", "target-a", "target-b"):
+            record = remote_record(key, key + ("" if key == "folder" else ".bin"), (key + " retained contents").encode(), folder=key == "folder")
+            if key.startswith("shortcut"):
+                record["file"]["entry"].update(mime_type="application/vnd.google-apps.shortcut", shortcut={"targetId": "target-a", "targetMimeType": "application/octet-stream", "targetResourceKey": None})
+            records[key] = record
+            if key == "folder": record["file"]["entry"]["parents"] = ["root"]
+        path.write_text(json.dumps(records))
+        return None
+    if action == "typed-folder-review-refused":
+        account = fixture.account(ROOT, identity)
+        change = next(c for c in account["namespace_changes"] if c["entry_id"] == "folder")
+        try:
+            fixture.request(ROOT, {"ResolveNamespace": {"account_id": identity, "entry_id": "folder", "local": change["original"], "remote": change["observed"] or change["baseline"], "keep_local": True}})
+        except AssertionError as error: assert "Deletion-versus-edit" in str(error), error
+        else: raise AssertionError("Folder deletion accepted a namespace conflict choice")
+        assert "folder" in json.loads((ROOT / f"remote-{identity}.json").read_text())
+        return None
+    if action == "typed-stale-local-review":
+        # Deliberately mismatched caller payload: this checks engine rejection,
+        # not a concurrent local mutation (FUSE correctly rejects that with EBUSY).
+        account = fixture.account(ROOT, identity)
+        key = value["entry"]
+        change = next(c for c in account["namespace_changes"] if c["entry_id"] == key)
+        stale = dict(change["desired"]); stale["name"] = "previously-reviewed-local-name.bin"
+        try:
+            fixture.request(ROOT, {"ResolveNamespace": {"account_id": identity, "entry_id": key, "local": stale, "remote": change["observed"], "keep_local": True}})
+        except AssertionError as error: assert "local namespace changed since review" in str(error), error
+        else: raise AssertionError("Stale local namespace review was accepted")
+        after = fixture.account(ROOT, identity)
+        assert next(c for c in after["namespace_changes"] if c["entry_id"] == key) == change
+        return None
+    if action == "typed-real-local-change":
+        key, review = value["entry"], value["review"]
+        account = fixture.account(ROOT, identity)
+        assert account["paused"] and not account["work_offline"], "Background must be paused, with explicit controls online"
+        change = next(c for c in account["namespace_changes"] if c["entry_id"] == key)
+        assert review == {"local": change["desired"], "remote": change["observed"]}, "Use the actual saved review, not a fabricated payload"
+        provider = json.loads((ROOT / f"remote-{identity}.json").read_text())
+        # A second public client explicitly accepts Drive placement. This clears
+        # the conflict hold without changing the provider, so a real new local
+        # edit can be acknowledged without bypassing the EBUSY guard.
+        fixture.request(ROOT, {"ResolveNamespace": {"account_id": identity, "entry_id": key, **review, "keep_local": False}})
+        assert json.loads((ROOT / f"remote-{identity}.json").read_text()) == provider
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": True}})
+        fixture.wait_account(ROOT, identity, lambda a: a["work_offline"] and not a["checking"])
+        source = ROOT / f"{identity}-drive" / review["remote"]["entry"]["name"]
+        contents = source.read_bytes()
+        destination = source.with_name("acknowledged-new-local-流-é.bin")
+        source.rename(destination)
+        fixture.wait_account(ROOT, identity, lambda a: any(c["entry_id"] == key and c["desired"] and c["desired"]["name"] == destination.name for c in a["namespace_changes"]))
+        assert not source.exists() and destination.read_bytes() == contents
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})
+        before = fixture.account(ROOT, identity)
+        try:
+            fixture.request(ROOT, {"ResolveNamespace": {"account_id": identity, "entry_id": key, **review, "keep_local": True}})
+        except AssertionError as error:
+            assert "local namespace changed since review" in str(error), error
+            rejection = str(error)
+        else: raise AssertionError("Genuinely stale local namespace review was accepted")
+        after = fixture.account(ROOT, identity)
+        assert after["namespace_changes"] == before["namespace_changes"], "Stale review changed acknowledged local intent"
+        assert after["conflicts"] == before["conflicts"] and after["uploads"] == before["uploads"], "Stale review changed retained work"
+        assert json.loads((ROOT / f"remote-{identity}.json").read_text()) == provider, "Stale review changed provider state"
+        assert not source.exists() and destination.read_bytes() == contents, "Stale review changed mounted placement or bytes"
+        return {"namespace_changes": after["namespace_changes"], "name": destination.name, "bytes": list(contents), "provider": provider, "rejection": rejection}
+    if action == "typed-public-review":
+        key = value["entry"]
+        return fixture.request(ROOT, {"ReviewDeletionConflict": {"account_id": identity, "entry_id": key}})
+    if action == "typed-local-guard":
+        account = fixture.account(ROOT, identity)
+        key = value["entry"]
+        change = next(c for c in account["namespace_changes"] if c["entry_id"] == key)
+        source = ROOT / f"{identity}-drive" / change["desired"]["name"]
+        try: source.rename(source.with_name("forbidden-after-review.bin"))
+        except OSError as error: assert error.errno == 16, error
+        else: raise AssertionError("Pending conflict allowed a post-review namespace edit")
+        after = fixture.account(ROOT, identity)
+        assert next(c for c in after["namespace_changes"] if c["entry_id"] == key) == change
+        return None
+    if action == "typed-local":
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": True}})
+        key = value["entry"]
+        source = ROOT / f"{identity}-drive" / (key + ("" if key == "folder" else ".bin"))
+        if value["operation"] == "delete":
+            if key == "folder": source.rmdir()
+            else: source.unlink()
+        elif value["operation"] == "edit":
+            with source.open("wb") as handle:
+                handle.write(value["contents"].encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            return fixture.wait_account(ROOT, identity, lambda a: any(u["entry_id"] == key and u["generation"] > u["committed_generation"] for u in a["uploads"]))
+        else: source.rename(source.with_name("local-" + source.name))
+        return fixture.wait_account(ROOT, identity, lambda a: any(c["entry_id"] == key for c in a["namespace_changes"]))
+    if action == "typed-remote":
+        key = value["entry"]
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text()); record = records[key]
+        entry = record["file"]["entry"]
+        version = int(entry["version"]) + 1
+        entry.update(version=str(version)); record["file"]["revision"] = f"etag-{version}"
+        if key.startswith("shortcut"):
+            entry["shortcut"]["targetId"] = "target-b"
+            record["file"]["revision"] = f'"etag-{version}"'
+            entry["name"] = f"drive-{version}-{key}.bin"
+        elif value.get("namespace"): entry["name"] = value.get("name", f"drive-{version}-{key}.bin")
+        elif not value.get("deleted") and not value.get("outside") and key != "folder":
+            record["bytes"] = list(("Drive edited " + key).encode())
+            entry.update(content_revision=f"content-{version}", size=str(len(record["bytes"])))
+        if value.get("deleted"): record["trashed"] = True
+        if value.get("outside"): entry["parents"] = []
+        partial = path.with_suffix(".partial"); partial.write_text(json.dumps(records)); partial.replace(path)
+        if value.get("sync", True):
+            fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})
+            fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+            return fixture.wait_account(ROOT, identity, lambda a: not a["checking"] and any(c["entry_id"] == key for c in a["conflicts"]))
+        return None
+    if action == "typed-bytes":
+        path = ROOT / f"{identity}-drive" / value["name"]
+        if value.get("missing"):
+            assert not path.exists(), "Deleted identity remains mounted"
+            return None
+        return list(path.read_bytes())
     if action == "conflict":
         path = ROOT / f"remote-{identity}.json"
         records = json.loads(path.read_text())
@@ -789,7 +915,7 @@ def command(value):
         return None
     if action == "a11y":
         def selected_names():
-            names = []
+            names, details = [], []
             nodes = [fixture.Atspi.get_desktop(0)]
             while nodes:
                 node = nodes.pop()
@@ -799,10 +925,15 @@ def command(value):
                 name = node.get_name()
                 if name:
                     names.append(name)
+                details.append({"name": name, "role": node.get_role_name(), "radio": node.get_role() == fixture.Atspi.Role.RADIO_BUTTON, "checked": node.get_state_set().contains(fixture.Atspi.StateType.CHECKED)})
                 nodes.extend(node.get_child_at_index(index) for index in range(node.get_child_count()))
             (ROOT / "native-accessibility.json").write_text(json.dumps(names, indent=2))
-            return names if (any(identity + "@example.test" in name for name in names)
-                             and all(name in names for name in value.get("required", []))) else None
+            if not any(identity + "@example.test" in name for name in names): return None
+            if not all(name in names for name in value.get("required", [])): return None
+            if not all(any(fragment in name for name in names) for fragment in value.get("contains", [])): return None
+            for label, checked in value.get("radios", {}).items():
+                if not any(node["name"] == label and node["radio"] and node["checked"] == checked for node in details): return None
+            return {"names": names, "nodes": details} if value.get("details") else names
         return fixture.until("native selected account accessibility", selected_names)
     if action == "native-back":
         node = fixture.until("native All accounts action", lambda: next((n for n in fixture.walk(fixture.Atspi.get_desktop(0))

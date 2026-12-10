@@ -721,7 +721,7 @@ impl Window {
                         let text = format!("{local}\n{}", drive_version(remote));
                         card.append(&described(&text, &format!("Reviewed versions — {id}")));
                         for (title, keep_local) in [("Keep local", true), ("Keep Drive", false)] {
-                            self.choice(&card, &format!("{title} — {id}"), Command::ResolveNamespace { account_id: account.identity.id.clone(), entry_id: id.clone(), remote: remote.clone(), keep_local }, format!("{identity}\n{title}: {}\n{text}", if keep_local { "apply the reviewed local rename/move" } else { "discard local namespace intent and restore reviewed Drive placement" }));
+                            self.choice(&card, &format!("{title} — {id}"), Command::ResolveNamespace { account_id: account.identity.id.clone(), entry_id: id.clone(), local: change.desired.clone().expect("namespace review has a desired entry"), remote: remote.clone(), keep_local }, format!("{identity}\n{title}: {}\n{text}", if keep_local { "apply the reviewed local rename/move" } else { "discard local namespace intent and restore reviewed Drive placement" }));
                         }
                     } else { card.append(&label("Drive state is uncertain. Sync now to revalidate; no namespace choice can be applied.")); }
                 } else if let Some(review) = &conflict.review {

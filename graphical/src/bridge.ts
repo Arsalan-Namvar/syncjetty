@@ -87,12 +87,16 @@ export interface PendingItem {
   entry: Record<string, unknown> | null;
   conflict_review: ConflictReview | null; conflict_choices: ConflictChoice[];
   exceptions: { entry_id: string; reason: string }[]; exception_count: number;
+  typed_review: TypedConflictReview | null;
 }
 export interface PendingPage {
   identity: Identity; offline: boolean; paused: boolean; needs_reconnect: boolean;
   total: number; offset: number; rows: PendingItem[]; selected: PendingItem | null; notice: string | null;
 }
 export type Recovery = 'retry' | 'permissions' | 'refresh_folder' | 'rename' | 'inspect' | 'retry_pin' | 'unpin';
+export interface ReviewedEntry { id: string; name: string; parents: string[]; version: string | null; content_revision: string | null; size: string | null; mime_type: string; shortcut?: unknown }
+export interface ReviewedRemote { entry: ReviewedEntry; revision: string }
+export type TypedConflictReview = { kind: 'namespace'; local: ReviewedEntry; remote: ReviewedRemote } | { kind: 'deletion'; review: { account_id: string; local: ReviewedEntry; local_generation: number; local_digest: string | null; remote: { file: ReviewedRemote; trashed: boolean }; restored?: ReviewedRemote | null; local_deleted: boolean }; choice: 'KeepEdited' | 'DeleteBoth' | null };
 
 export type FileOperation = 'open' | 'reveal' | 'resolve_shortcut' | 'pin' | 'unpin';
 export interface OfflinePin {
@@ -168,6 +172,8 @@ export interface WorkspaceBridge {
   cleanCache(accountId: string): Promise<string>;
   pending(accountId: string, offset: number, selected: PendingTarget | null, exceptionOffset: number): Promise<PendingPage>;
   recover(accountId: string, target: PendingTarget, operation: Recovery, reviewed: Record<string, unknown> | null, value: string | null): Promise<string | null>;
+  reviewTypedConflict(accountId: string, entryId: string): Promise<TypedConflictReview>;
+  resolveTypedConflict(accountId: string, entryId: string, review: TypedConflictReview, choice: string): Promise<string | null>;
   reviewConflict(accountId: string, entryId: string): Promise<ConflictReview>;
   resolveConflict(accountId: string, entryId: string, review: ConflictReview, choice: ConflictChoice): Promise<string | null>;
   files(accountId: string, folderId: string, offset: number, browse: boolean, more: boolean): Promise<Files>;

@@ -93,7 +93,7 @@ struct View {
     conflict_scroll: usize,
     conflict_confirmation: Option<ConflictConfirmation>,
     deletion_confirmation: Option<DeletionConfirmation>,
-    namespace_confirmation: Option<(String, String, crate::RemoteFile, bool)>,
+    namespace_confirmation: Option<(String, String, crate::Entry, crate::RemoteFile, bool)>,
     conflict_visible: bool,
     search: SearchView,
     search_panel: bool,
@@ -418,11 +418,11 @@ impl View {
                 }
                 return true;
             }
-            if let Some((account_id, entry_id, remote, keep_local)) = self.namespace_confirmation.clone() {
+            if let Some((account_id, entry_id, local, remote, keep_local)) = self.namespace_confirmation.clone() {
                 match key.code {
                     KeyCode::Esc => self.namespace_confirmation = None,
                     KeyCode::Char('y') if self.conflict_visible => {
-                        if self.send(sender, Command::ResolveNamespace { account_id, entry_id, remote, keep_local }) { self.namespace_confirmation = None; }
+                        if self.send(sender, Command::ResolveNamespace { account_id, entry_id, local, remote, keep_local }) { self.namespace_confirmation = None; }
                     }
                     _ => {},
                 }
@@ -477,8 +477,8 @@ impl View {
                             }
                             if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == conflict.entry_id) {
                                 if matches!(key.code, KeyCode::Char('l' | 'd')) {
-                                    if let Some(remote) = &change.observed {
-                                        self.namespace_confirmation = Some((account.identity.id.clone(), conflict.entry_id.clone(), remote.clone(), key.code == KeyCode::Char('l')));
+                                    if let (Some(local), Some(remote)) = (&change.desired, &change.observed) {
+                                        self.namespace_confirmation = Some((account.identity.id.clone(), conflict.entry_id.clone(), local.clone(), remote.clone(), key.code == KeyCode::Char('l')));
                                         self.conflict_visible = false;
                                     } else { self.error = Some("Current Drive state is uncertain; namespace change remains held".into()); }
                                 }
@@ -1176,11 +1176,11 @@ fn conflict_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     if let Some(change) = account.namespace_changes.iter().find(|change| change.entry_id == conflict.entry_id) {
         wrap(&mut lines, &format!("Namespace conflict | ID: {} | {}", change.entry_id, conflict.reason), width);
         wrap(&mut lines, &change.desired.as_ref().map(|entry| format!("LOCAL: rename/move to {} | parents: {}", entry.name, entry.parents.join(", "))).unwrap_or_else(|| "LOCAL: PERMANENT deletion; no Trash or recovery copy".into()), width);
-        if let Some(remote) = view.namespace_confirmation.as_ref().map(|(_, _, remote, _)| remote).or(change.observed.as_ref()) {
+        if let Some(remote) = view.namespace_confirmation.as_ref().map(|(_, _, _, remote, _)| remote).or(change.observed.as_ref()) {
             wrap(&mut lines, &format!("DRIVE: {} | parents: {} | validator: {}", remote.entry.name, remote.entry.parents.join(", "), remote.revision), width);
         }
         if let Some(error) = &change.error { wrap(&mut lines, error, width); }
-        if let Some((_, _, _, keep_local)) = &view.namespace_confirmation {
+        if let Some((_, _, _, _, keep_local)) = &view.namespace_confirmation {
             wrap(&mut lines, if *keep_local { "CONFIRM keep local: apply the rename/move or PERMANENT deletion against these exact Drive states." } else { "CONFIRM keep Drive: discard the local namespace intent and restore the current Drive entry." }, width);
             wrap(&mut lines, "y explicitly confirms | Esc cancels; newer Drive changes reject the choice", width);
             view.conflict_visible = width > 0 && lines.len() <= height;

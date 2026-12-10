@@ -96,6 +96,7 @@
         @for (item of files.entries; track item.entry.id) {
           <button mat-button class="file-row" [attr.aria-pressed]="selectedId() === item.entry.id" (click)="select(item)" [attr.data-item-id]="item.entry.id">
             <span class="file-row-text"><strong>{{ item.entry.name }}</strong><span>{{ item.entry.mime_type }} · {{ item.access }}</span><span>{{ item.location }}</span><span>{{ item.offline }}</span>
+              @if (item.pin; as pin) { <span>Pinned · {{ pin.state }} · {{ pin.available_files }}/{{ pin.total_files }} ordinary files · {{ pin.downloaded_bytes }} downloaded bytes · {{ pin.discovery_complete ? 'discovery complete' : 'discovery pending' }} · {{ pin.exception_count }} exceptions</span> }
               @if (item.hold) { <span>{{ item.hold }}</span> }
               @if (item.membership_available === false) { <span>Membership unavailable — last-known data retained</span> }
               @if (item.shortcut_error) { <span>Shortcut unavailable: {{ item.shortcut_error }}</span> }
@@ -113,6 +114,27 @@
         @if (selected(); as item) {
           <h3 #detailHeading tabindex="-1">{{ item.entry.name }}</h3>
           <dl><dt>Account</dt><dd>{{ files.identity.email }} · {{ files.identity.id }}</dd><dt>Item ID</dt><dd>{{ item.entry.id }}</dd><dt>Location</dt><dd>{{ item.location }}</dd><dt>Parent IDs</dt><dd>{{ item.entry.parents.join(', ') }}</dd><dt>Type</dt><dd>{{ item.entry.mime_type }}</dd><dt>Access</dt><dd>{{ item.access }} — rename, move and delete remain external.</dd><dt>Offline availability</dt><dd>{{ item.offline }}</dd></dl>
+          @if (item.pin; as pin) {
+            <section aria-label="Offline pin progress">
+              <h4>Offline pin · {{ pin.state }}</h4>
+              <p>{{ pin.available_files }}/{{ pin.total_files }} ordinary files available · {{ pin.downloaded_bytes }} downloaded bytes. {{ pin.discovery_complete ? 'Discovery complete.' : 'Discovery pending — totals cover only discovered ordinary files, not the whole tree.' }}</p>
+              @if (pin.total_files > 0) { <mat-progress-bar mode="determinate" [value]="100 * pin.available_files / pin.total_files" [attr.aria-label]="pin.available_files + ' of ' + pin.total_files + ' discovered ordinary files available offline; discovery ' + (pin.discovery_complete ? 'complete' : 'pending')" /> }
+              @if (pin.state !== 'available' || item.hold) { <p>Not fully available offline. Pin intent and partially downloaded contents are not completed offline availability.</p> }
+              @if (pin.reason) { <p class="failure-banner">{{ pin.reason }}</p> }
+              <p>Intent survives restart and includes future discovered ordinary-file descendants. Only this account's credentials are used. Browser-only documents, inaccessible targets, cycles, incompatible names and download or permission failures remain exceptions.</p>
+              <section aria-label="Offline pin exceptions" [attr.aria-busy]="exceptionsBusy()">
+                <h4>Offline exceptions · {{ pin.exception_count }}</h4>
+                @if (exceptionError()) { <p role="alert">Could not refresh exceptions: {{ exceptionError() }}. Previous exceptions are stale.</p> }
+                @for (exception of exceptions(); track $index) { <p><strong>{{ exception.entry_id }}</strong> · {{ exception.reason }}</p> }
+                @if (exceptionCount() > 0) { <p>{{ exceptionOffset() + 1 }}–{{ exceptionOffset() + exceptions().length }} of {{ exceptionCount() }} exceptions</p> }
+                <button mat-button (click)="loadExceptions(-1)" [disabled]="exceptionsBusy() || exceptionOffset() === 0">Previous offline exceptions</button>
+                <button mat-button (click)="loadExceptions(1)" [disabled]="exceptionsBusy() || exceptionOffset() + 40 >= exceptionCount()">Next offline exceptions</button>
+                <button mat-button (click)="loadExceptions()" [attr.aria-busy]="exceptionsBusy()">Refresh offline exceptions</button>
+              </section>
+            </section>
+          }
+          @if (files.work_offline || account().paused) { <p>Offline pin downloads are waiting: {{ files.work_offline ? 'Work offline prevents account networking.' : 'Pause stops background downloads.' }} Resume does not turn off Work offline. Existing durable contents remain retained.</p> }
+          <p>Low space can prevent durable download publication. Free disk space, then request Make available offline again; protected pins and pending contents are never sacrificed to finish a download.</p>
           @if (item.entry.shortcut; as shortcut) {
             <p>Shortcut target ID: {{ shortcut.targetId }} · {{ shortcut.targetMimeType }}. Uses only {{ files.identity.email }} credentials, never another connected account.</p>
             <button mat-button (click)="action('resolve_shortcut')" [attr.aria-busy]="actionBusy()">Resolve shortcut target</button>
@@ -122,12 +144,12 @@
           <div class="file-actions">
             <button mat-flat-button (click)="action('open')" [attr.aria-busy]="actionBusy()">{{ native(item) ? 'Open in browser' : 'Open in default application' }}</button>
             <button mat-stroked-button (click)="action('reveal')" [attr.aria-busy]="actionBusy()">Show in folder</button>
-            @if (!native(item)) {
+            @if (pinnable(item)) {
               <button mat-button (click)="action('pin')" [attr.aria-busy]="actionBusy()">Make available offline</button>
               <button mat-button (click)="action('unpin')" [attr.aria-busy]="actionBusy()">Remove offline pin</button>
             }
           </div>
-          <p>Open requests the system application, not proof it displayed the file. Online ordinary files fetch on demand, even while paused. Work offline never fetches missing contents. Unpinning permits cache eviction, never cloud deletion.</p>
+          <p>Open requests the system application, not proof it displayed the file. Online ordinary files fetch on demand, even while paused. Work offline never fetches missing contents. Unpinning only permits eligible cache eviction: it never deletes cloud content or discards pending uploads, conflicts or in-use contents. An inherited folder or shortcut pin can still retain this item.</p>
         } @else { <h3>Item detail</h3><p>Select an item to inspect it. Selection does not open or modify anything.</p> }
       </mat-card-content></mat-card>
     </div>

@@ -175,6 +175,7 @@ impl Engine {
                 continue;
             }
             let Some(entry) = known_entry(account, &id) else {
+                progress.discovery_complete = false;
                 progress.exceptions.push(PinException {
                     entry_id: id,
                     reason: "Entry inaccessible in the originating account".into(),
@@ -187,6 +188,9 @@ impl Engine {
                 .find(|listing| listing.entries.iter().any(|entry| entry.id == id))
                 .and_then(|listing| account.entry_hold(listing, entry))
             {
+                if !entry.mime_type.starts_with("application/vnd.google-apps.") {
+                    progress.entries.push(PinEntry { entry_id: id.clone(), state: PinState::Error(reason.clone()) });
+                }
                 progress.exceptions.push(PinException {
                     entry_id: id,
                     reason,
@@ -194,6 +198,10 @@ impl Engine {
                 continue;
             }
             if discovery::scope_held(account, &id) {
+                progress.discovery_complete = false;
+                if !entry.mime_type.starts_with("application/vnd.google-apps.") {
+                    progress.entries.push(PinEntry { entry_id: id.clone(), state: PinState::Error("Storage or access is uncertain; offline availability incomplete".into()) });
+                }
                 progress.exceptions.push(PinException {
                     entry_id: id,
                     reason: "Storage or access is uncertain; offline availability incomplete"

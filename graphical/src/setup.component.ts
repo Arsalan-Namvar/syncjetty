@@ -19,40 +19,47 @@ import { Health, HealthAccount } from './bridge';
       @if (account(); as selected) {
         <section aria-label="Setup identity">
           <strong>{{ selected.identity.name || selected.identity.email }}</strong>
-          <p>{{ selected.identity.email }}</p><p class="account-id">Google account ID: {{ selected.identity.id }}</p>
+          <p>{{ selected.identity.email }}</p>
+          <details class="support-disclosure"><summary>Support details</summary><p>Google account ID: {{ selected.identity.id }}</p></details>
         </section>
       }
       @if (account()?.activated) { <p class="supporting">Activation approval is saved for this account. Cancel setup only closes this review; it does not revoke approval, stop an in-progress mount, unmount or disconnect the account.</p> }
       @if (busy() || mounting() || cancelling()) { <mat-progress-bar mode="indeterminate" aria-label="Setup request in progress" /> }
-      @if (mounting()) { <p role="status">Mounting the reviewed streamed drive… Waiting for the engine to confirm that this account is mounted. Approval alone is not mount success.</p> }
+      @if (busy()) { <p role="status">{{ step() === 'review' ? 'Checking activation for ' + account()?.identity.email + '…' : 'Opening Google sign-in…' }}</p> }
+      @if (mounting()) { <p role="status">Mounting {{ account()?.identity.email }}… Waiting for mount confirmation; approval alone is not success.</p> }
+      @if (cancelling()) { <p role="status">Waiting for cancellation… Sign-in must settle before setup closes. No activation or disconnect is requested by cancellation.</p> }
       @if (error()) { <p class="failure-banner" role="alert">{{ error() }}</p> }
       @if (step() === 'connect') {
-        <p>Connect a Google account in your system browser. Syncjetty supports up to four connected accounts. Connecting does not activate or mount a streamed drive.</p>
-        <p>You will review the exact identity, dedicated empty mount location, cache budget, exposed storage and deletion policy before activation.</p>
+        <p>Sign in with Google in your browser, then review this account before activation.</p>
+        <details class="support-disclosure"><summary>About connecting</summary><p>Connect up to four accounts. Connecting does not activate or mount a drive. You choose storage and approve activation separately.</p></details>
         <button mat-flat-button (click)="connect()" [disabled]="busy() || cancelling()">Connect Google</button>
       } @else if (step() === 'pending') {
         <p role="status">Waiting for Google authorization in your system browser. No streamed drive has been activated.</p>
-        <p>Cancel setup waits for authorization publication to settle. Existing accounts are never disconnected; a connection that already completed remains connected but is not activated by cancellation.</p>
+        <p>Cancel setup waits for sign-in to settle. A completed connection stays connected but is not activated.</p>
       } @else if (step() === 'identity') {
-        <p>Check this exact Google email and stable account ID before continuing. This review does not activate the account.</p>
+        <p>Confirm this Google account before choosing storage. It is not activated by this review.</p>
         <button mat-flat-button (click)="go('storage')" [disabled]="cancelling()">Use this identity</button>
       } @else if (step() === 'storage') {
-        <p>Choose an absolute path to a dedicated empty directory. Existing files are never adopted. Populated paths, symbolic links, parent traversal and locations overlapping another active account are rejected by the engine.</p>
+        <p>Choose an absolute path to a dedicated empty directory. Existing files are never adopted.</p>
         <mat-form-field><mat-label>Mount location</mat-label><input matInput [(ngModel)]="mountPath" [disabled]="cancelling()" autocomplete="off" /></mat-form-field>
         <mat-form-field><mat-label>Cache budget</mat-label><input matInput [(ngModel)]="cacheValue" [disabled]="cancelling()" inputmode="numeric" autocomplete="off" /></mat-form-field>
         <mat-form-field><mat-label>Cache unit</mat-label><mat-select [(ngModel)]="cacheUnit" [disabled]="cancelling()">@for (unit of units; track unit) { <mat-option [value]="unit">{{ unit }}</mat-option> }</mat-select></mat-form-field>
-        <p>The evictable cache holds clean, unpinned downloaded contents. Pinned contents, pending uploads and conflicts are protected outside this budget; it is not a total disk-use limit.</p>
+        <p>Pinned contents, pending uploads and conflicts are protected outside the evictable cache budget. This is not a total disk-use limit.</p>
+        <details class="support-disclosure"><summary>Storage details</summary><p>The budget covers clean, unpinned downloaded contents. Populated paths, symbolic links, parent traversal and locations overlapping another active account are rejected.</p></details>
         <button mat-flat-button (click)="review()" [disabled]="cancelling()">Review activation</button>
       } @else if (step() === 'review') {
-        <h3>Streamed storage exposure</h3>
-        <p>Mount location: <strong>{{ mountPath }}</strong></p><p>Evictable cache budget: <strong>{{ cacheValue }} {{ cacheUnit }}</strong></p>
-        <p>My Drive, accessible Shared Drives and Shared with you folders are exposed for this identity. Initial discovery reads filename metadata: it does not bulk download, upload or delete pre-existing contents. Ordinary-file contents download on demand or when pinned. Google Docs, Sheets and Slides open in the browser, not an offline editor.</p>
+        <h3>Storage to expose</h3>
+        <dl><div><dt>Mount location</dt><dd>{{ mountPath }}</dd></div><div><dt>Evictable cache budget</dt><dd>{{ cacheValue }} {{ cacheUnit }}</dd></div></dl>
+        <p>My Drive, accessible Shared Drives and Shared with you folders for this account.</p>
+        <p>Initial discovery reads filenames and metadata. It does not bulk download, upload or delete pre-existing contents.</p>
+        <p>Pinned contents, pending uploads and conflicts remain protected outside this cache budget.</p>
         <h3>Permanent deletion — no recovery copy</h3>
         <p>Confirmed, authorized, nonconflicting ordinary-file deletions propagate automatically in both directions, including shared content and large batches. Deletion is permanent: no Drive Trash, no local recovery area and no additional batch-size approval threshold. Syncjetty keeps no recovery copy.</p>
         <p>Unavailable storage, lost access and uncertain disappearance are not deletion. Delete-versus-edit remains a pending conflict. Remote folder deletion is unsupported and remains visibly held pending work, even after a conflict choice; unseen children are never approved for deletion here.</p>
         <p>Local saves are durable pending uploads, not completed cloud backups. Local disk failure can lose work before upload.</p>
         <mat-checkbox [(ngModel)]="acknowledged" [disabled]="busy() || mounting() || cancelling()">I understand permanent deletion and approve activation for this exact account and location</mat-checkbox>
-        <p class="supporting">Activation revalidates the location and cache budget. Refusals and mount failures preserve your entered context; use Back to correct it, then explicitly review and retry.</p>
+        <p class="supporting">Activation checks the location and budget again. If refused, use Back to correct your settings and review again.</p>
+        <details class="support-disclosure"><summary>About streamed files</summary><p>Ordinary-file contents download on demand or when pinned. Google Docs, Sheets and Slides open in your browser, not an offline editor.</p></details>
         <button mat-flat-button (click)="activate()" [disabled]="busy() || mounting() || cancelling()">{{ account()?.activated ? 'Retry streamed drive' : 'Activate streamed drive' }}</button>
       }
     </mat-dialog-content>
@@ -60,6 +67,23 @@ import { Health, HealthAccount } from './bridge';
       @if (step() === 'storage' || step() === 'review') { <button mat-button (click)="back()" [disabled]="busy() || mounting() || cancelling()">Back</button> }
       <button mat-button (click)="cancel()" [disabled]="busy() || cancelling()" [attr.aria-busy]="cancelling()">{{ cancelling() ? 'Waiting for cancellation…' : 'Cancel setup' }}</button>
     </mat-dialog-actions>
+  `,
+  styles: `
+    :host { display: flex; flex-direction: column; min-width: 0; max-height: inherit; }
+    section, p, strong, dd, summary { overflow-wrap: anywhere; }
+    mat-form-field { display: block; width: 100%; }
+    mat-dialog-content { flex: 1 1 auto; min-height: 0; }
+    [mat-dialog-title], mat-dialog-actions { flex: 0 0 auto; }
+    dl { display: grid; gap: 12px; }
+    dt { font-weight: 600; }
+    dd { margin: 4px 0 0; }
+    summary { cursor: pointer; min-height: 40px; display: list-item; align-content: center; }
+    mat-checkbox { display: block; margin-block: 16px; }
+    mat-checkbox:focus-within { outline: 3px solid var(--sj-focus); outline-offset: 3px; border-radius: 4px; }
+    mat-dialog-actions { flex-wrap: wrap; }
+    .support-disclosure { font-size: 0.875rem; }
+    dt { font-size: 0.875rem; }
+    @media (max-width: 520px) { mat-dialog-content { padding-inline: 16px; } }
   `,
 })
 export class SetupComponent {
@@ -88,7 +112,7 @@ export class SetupComponent {
     this.dialog.backdropClick().subscribe(() => { void this.cancel(); });
   }
   title(): string {
-    return { connect: 'Connect Google', pending: 'Google sign-in pending', identity: 'Review Google identity', storage: 'Choose streamed storage', review: 'Review and activate' }[this.step()];
+    return { connect: 'Connect Google', pending: 'Google sign-in pending', identity: 'Confirm Google account', storage: 'Choose storage', review: 'Review and activate' }[this.step()];
   }
   go(step: 'connect' | 'pending' | 'identity' | 'storage' | 'review'): void {
     this.step.set(step);
@@ -143,6 +167,7 @@ export class SetupComponent {
       this.timer = window.setTimeout(() => { void this.poll(); }, 250);
     } else {
       this.mounting.set(false);
+      this.acknowledged = false;
       const reason = typeof account.mount === 'string' ? 'The drive is unmounted.' : account.mount.Failed;
       this.error.set('Mount failed for ' + account.identity.email + ': ' + reason + ' Your reviewed identity, mount location and cache inputs are preserved. Activation approval remains saved. Fix the reported filesystem/access problem or use Back to correct the settings, then review and retry. No disconnect was requested.');
     }
@@ -173,7 +198,10 @@ export class SetupComponent {
       this.mounting.set(true);
       this.observeMount(health);
     }
-    catch (error: unknown) { this.error.set('Activation refused: ' + this.message(error) + '. Your identity and entered settings are preserved. No other account was activated.'); }
+    catch (error: unknown) {
+      this.acknowledged = false;
+      this.error.set('Activation refused for ' + account.identity.email + ': ' + this.message(error) + '. Your identity and entered settings are preserved. Use Back to correct them, then review and acknowledge again. No other account was activated.');
+    }
     finally { this.busy.set(false); }
   }
   async cancel(): Promise<void> {

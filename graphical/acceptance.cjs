@@ -64,7 +64,12 @@ let appProcess;
     if (process.argv.includes('--lifecycle')) {
       assert(!unmounted, 'Lifecycle acceptance requires real mounted FUSE; diagnostics is not a pass');
       await require('./lifecycle-acceptance.cjs')({ external, launch, until, root, backend,
-        resize: size => app.evaluate(({ BrowserWindow }, dimensions) => BrowserWindow.getAllWindows()[0].setContentSize(...dimensions), size),
+        resize: async size => {
+          await app.evaluate(({ BrowserWindow }, dimensions) => {
+            const window = BrowserWindow.getAllWindows()[0]; window.setMinimumSize(0, 0); window.setMaximumSize(...dimensions); window.setContentSize(...dimensions); window.setResizable(false); window.hide();
+          }, size);
+          await app.evaluate(({ BrowserWindow }, dimensions) => { const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(...dimensions); window.show(); }, size);
+        },
         zoom: factor => app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), factor),
         nativeAction: label => external('native-workspace-action', { pid: app.process().pid, label }),
         close: async () => { if (app && appProcess.exitCode === null) await app.close(); app = undefined; },

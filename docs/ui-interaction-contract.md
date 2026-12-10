@@ -1,6 +1,6 @@
-# Material workspace interaction contract
+# Graphical workspace interaction contract
 
-Status: **approved design contract**. The user explicitly selected A, approved the preference decisions, and approved revised A with the final direction **“LESS IS MORE”**. Design gate [#84](https://github.com/Arsalan-Namvar/syncjetty/issues/84), child of [#83](https://github.com/Arsalan-Namvar/syncjetty/issues/83). Approval covers design only: no toolkit selection or production behavior change is authorized.
+Status: **approved design contract**, revised by [#117](https://github.com/Arsalan-Namvar/syncjetty/issues/117) to select [C: glass focus workspace](#approved-direction-c-glass-focus-workspace). The earlier Material study and revised-A approval below are historical composition evidence. Existing workflow, state, preference, accessibility, and safety requirements remain authoritative except for the explicit visual and copy revisions below. Approval does not authorize production implementation or rollout.
 
 The [design brief](ui-design-brief.md), [glossary](../GLOSSARY.md), and ADRs [0002](adr/0002-permanent-automatic-deletions.md), [0003](adr/0003-streaming-only-desktop-product.md), [0004](adr/0004-durable-offline-streamed-filesystem.md), and [0005](adr/0005-hold-remote-folder-deletions.md) remain authoritative. This proposal changes no domain semantics.
 
@@ -19,7 +19,7 @@ Three alternatives use the same route, sample data, and screen set:
 Use the bottom comparison bar to cycle layouts. Left/Right shortcuts apply outside controls, text entry, and modal dialogs only. The bar and scenario/desktop controls belong to the study, not the proposed shipped app. `?page=files`, `?page=pending`, `?page=activation`, `?page=disconnect`, and `?page=preferences` open compositions directly.
 
 All variants stay within Material 3: neutral surface containers, 20px grouped cards, rounded filled/outlined buttons, selection indicators, readable text hierarchy, and no competing shadcn visual language. Desktop content uses 14px body text, 12px supporting text, 40px minimum interactive controls, 24–28px workspace padding, and restrained accent on controls, focus, and selection. These are reviewable design targets, not a selected widget toolkit.
-### Review direction: revised A
+### Historical review direction: revised A
 
 The user explicitly selected **A** and approved the preference decisions. The interaction/accessibility contract was **not approved**: “it needs to be more intuative and sleek, more use of colors, and at the end better emphisis on sync status”. This is a revision request, not approval of the remaining gate.
 
@@ -27,6 +27,36 @@ Revised A retains the rail/split-pane structure, simplifies grouping with lighte
 
 The status composition is the new review target. It is not a progress percentage or a claim that checking metadata completes uploads. Selecting a colored metric opens its corresponding pending-work detail without executing recovery. B/C remain historical comparison options; A is the selected direction.
 Final approved simplification: retain the full sync summary on all-account health and account Overview; use a compact status strip on Files, Pending work, and Account settings. Remove repeated status paragraphs from health cards and put prototype diagnostics after task content. Preserve the selected Material layout, preference decisions, and safety contract. Color communicates state without making every surface colorful; concise identity, status, and a clear next action take priority over decoration.
+
+### Approved direction: C, glass focus workspace
+
+The user selected C, requested dark mode, and explicitly approved the following design after reviewing its production boundaries. This supersedes the earlier selected A composition, solid-neutral surface treatment, and repetitive explanatory-copy direction; it does not change domain semantics or weaken the remaining interaction contract.
+
+Visual primary source: [glass prototype at immutable snapshot `c4bf75e7b7`](https://github.com/Arsalan-Namvar/syncjetty/tree/c4bf75e7b78639c67fc1172d5944f5af184ec091/graphical/src), retained on [`prototype/glassmorphism-workspace`](https://github.com/Arsalan-Namvar/syncjetty/tree/prototype/glassmorphism-workspace), outside main. Run `cd graphical && pnpm prototype:glass` from that snapshot and open `http://127.0.0.1:4317/?variant=C&theme=dark` or `theme=light`. The prototype establishes composition, not production coverage, accessibility compliance, or permission to ship its code. Its forest tint, tiny labels, diagnostics, and repeated explanations are not approved production requirements.
+
+#### Composition and navigation
+
+- Keep a compact account list beside persistent workspace content, the slogan “Less noise. More focus.”, and the aggregate pending-item count. The aggregate is uploads + conflicts + held operations across accounts; it is not sync progress or proof of cloud completion.
+- Preserve All accounts, Connect Google, Overview, Files, Pending work, Account settings, and app-wide preferences. Offline storage belongs in Account settings, not an additional top-level destination. Preserve actual file/queue lists and selected-item details rather than replacing them with summary counts.
+- Account Overview and compact task-view strips expose uploads, conflicts, held work, mount, authentication, pause, offline state, and actionable failures with concise labels and next actions. Inspection navigates to details without executing recovery. Zero pending items must not say “fully synced” or hide offline/reconnect problems.
+- At narrow widths, stack account navigation above content and provide an explicit jump to selected details. Preserve the existing small-window, zoom, keyboard, and focus contract.
+
+#### Natural task-focused copy
+
+- Routine views show identity, concise status, useful numbers, and clearly named actions. Examples: “3 awaiting upload”, “1 conflict · Review”, and “Work offline”. Use accurate states instead of a generic green “Connected” badge that could imply cloud completion.
+- Remove repeated instructional paragraphs, metadata-check disclaimers, engine details, account IDs, and prototype diagnostics from normal views. Make useful technical/support details available on demand in context. Account identity remains visible; hiding internal IDs does not remove identity checks or account isolation.
+- No dedicated Help section, permanent help panel, mandatory tour, or tooltip on every control. Common actions must be understandable from their labels; explanations are contextual and requested by the user.
+- Keep decision-critical consequences, actionable errors, and required acknowledgements visible where the user acts. In particular, permanent deletion, conflict-version replacement, activation, and disconnect with unuploaded work retain their specific consequences and explicit consent. General warnings do not repeat across routine screens.
+- Later wording requirements in this contract describe facts the UI must communicate, not mandatory paragraphs to repeat verbatim. Communicate a limitation through accurate labels where possible; use contextual disclosure for background explanation, never for a hidden destructive consequence.
+
+#### Light, dark, and accessibility
+
+- Use neutral frosted gray in light mode and neutral charcoal glass in dark mode, not the prototype’s fixed forest background. Keep Material components and interaction conventions.
+- Follow system appearance by default, with explicit Light and Dark overrides. Preserve independent system/manual accents and the existing fallback, persistence, and live-update requirements. Limit accent to controls, focus, selection, and restrained ambient glow; warning/error semantics do not inherit it.
+- Readability wins over transparency and density. Adjust opacity and typography to meet the existing contrast, scalable-text, target-size, focus, constrained-window/zoom, and reduced-motion requirements. The prototype’s small type and translucent edges are not a production accessibility baseline.
+
+This approval is a design specification only. No engine behavior, activation/recovery/conflict/disconnect safeguard, lifecycle rule, or toolkit decision changes. Production implementation is a separate task; do not merge throwaway variants or the comparison switcher into the shipped app.
+
 
 
 
@@ -149,6 +179,7 @@ Explicit approval record:
 1. First review: user selected **A**, approved preference decisions, and requested a sleeker, more intuitive interaction composition with more color and stronger sync-status emphasis. The interaction contract remained unapproved at that point.
 2. Revised review: user selected **approve** for “revised A and the documented interaction/accessibility/state contract; complete the design gate (no toolkit or production rewrite authorization)”, with the final comment “its need to be more intuative and sleek, LESS IS MORE”.
 3. Final composition follows that instruction by removing repeated card status and using a compact status strip in task views, retaining the prominent health/Overview summary. Six named accents, fallback policies, independent live preferences/persistence intent, constrained reflow, keyboard/focus, status naming, reduced motion, and the complete flow/state safety contract are approved design requirements.
+4. C review in #117: user selected the glass focus composition and light/dark support, retained its slogan and aggregate hero, and approved neutral glass, independent accents, the full existing navigation/workflows, and readability-first accessibility. After rejecting explanatory clutter, the user approved concise routine screens, contextual explanations only (no dedicated Help section), and inline decision-critical consequences. Final confirmation: **approved**. This supersedes the earlier selected composition and routine-copy direction, not behavior or safety requirements; no production implementation is authorized.
 
 An unanswered review, browser check, commit, or PR would not have constituted approval. The explicit responses above establish this design gate only; #84 remains open until its implementation PR merges, and parent #83 is not closed by this child. No toolkit or production migration is selected.
 

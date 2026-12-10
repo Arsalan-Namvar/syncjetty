@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   reviewConflict: (accountId, entryId) => ipcRenderer.invoke('workspace:review-conflict', accountId, entryId),
   resolveConflict: (accountId, entryId, review, choice) => ipcRenderer.invoke('workspace:resolve-conflict', accountId, entryId, review, choice),
   files: (accountId, folderId, offset, browse, more) => ipcRenderer.invoke('workspace:files', accountId, folderId, offset, browse, more),
+  search: (accountId, query, offset) => ipcRenderer.invoke('workspace:search', accountId, query, offset),
   fileAction: (accountId, entryId, operation) => ipcRenderer.invoke('workspace:file-action', accountId, entryId, operation),
   connect: () => ipcRenderer.invoke('workspace:connect'),
   cancelSetup: () => ipcRenderer.invoke('workspace:cancel-setup'),

@@ -301,6 +301,22 @@ def command(value):
         add("shared-file", "shared-file.bin", parent="shared-child", readonly=True)
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         return None
+    if action == "search-seed":
+        command({"action": "files-seed", "id": identity})
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        folder = remote_record("aa-search-home", "Campaign" if identity == "alice" else "Household", folder=True)
+        folder["file"]["entry"]["parents"] = ["root"]
+        duplicate = remote_record("search-duplicate", "budget.xlsx", (identity + ":budget:real mounted contents\x00").encode())
+        duplicate["file"]["entry"]["parents"] = ["aa-search-home"]
+        unseen = remote_record("search-undiscovered", "undiscovered-budget.xlsx")
+        unseen["file"]["entry"]["parents"] = ["j-empty"]
+        empty = remote_record("ab-search-empty", "Discovered empty folder", folder=True)
+        empty["file"]["entry"]["parents"] = ["root"]
+        records.update({"aa-search-home": folder, "ab-search-empty": empty, "search-duplicate": duplicate, "search-undiscovered": unseen})
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(records)); partial.replace(path)
+        return None
     if action == "files-shrink":
         path = ROOT / f"remote-{identity}.json"
         records = json.loads(path.read_text())

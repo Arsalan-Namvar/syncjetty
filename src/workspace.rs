@@ -40,6 +40,7 @@ enum Request {
     Unmount { account_id: String },
     OpenStorage { account_id: String },
     Files { account_id: String, folder_id: String, offset: usize, browse: bool, more: bool },
+    Search { account_id: Option<String>, query: String, offset: usize },
     FileAction { account_id: String, entry_id: String, operation: FileOperation },
     Quit,
 }
@@ -49,6 +50,65 @@ enum Request {
 enum FileOperation { Open, Reveal, ResolveShortcut, Pin, Unpin }
 
 const FILE_PAGE_SIZE: usize = 50;
+
+#[derive(Serialize)]
+struct SearchPage {
+    accounts: Vec<SearchAccount>,
+    entries: Vec<SearchItem>,
+    offset: usize,
+    total: usize,
+    notice: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SearchAccount {
+    account_id: String, email: String, status: String,
+    discovery_scopes: Vec<SearchDiscovery>, total_scopes: usize,
+}
+
+#[derive(Serialize)]
+struct SearchDiscovery {
+    location: String, state: crate::Discovery, incomplete: bool,
+    last_success: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SearchItem {
+    account_id: String, account_email: String, entry_id: String, name: String,
+    location: String, kind: String, status: String,
+    can_open: bool, can_reveal: bool, can_pin: bool, pinned: bool, shortcut: bool,
+}
+
+impl SearchPage {
+    fn project(snapshot: &Snapshot, query: &str, offset: usize) -> Self {
+        // Reuse the engine's case-insensitive discovered-filename semantics.
+        // Only this bounded page crosses the helper/renderer boundary.
+        let results = snapshot.search_filenames(query);
+        let total = results.entries.len();
+        let offset = offset.min(total.saturating_sub(1) / FILE_PAGE_SIZE * FILE_PAGE_SIZE);
+        Self {
+            accounts: results.accounts.into_iter().map(|coverage| {
+                let account = snapshot.accounts.iter().find(|account| account.identity.id == coverage.account_id).expect("Search coverage belongs to snapshot account");
+                SearchAccount {
+                    account_id: coverage.account_id, email: coverage.email, status: coverage.status,
+                    total_scopes: account.listings.len(),
+                    discovery_scopes: account.listings.iter().take(MAX_ERRORS).map(|listing| SearchDiscovery {
+                        location: folder_location(account, &listing.folder_id), state: listing.state.clone(),
+                        incomplete: listing.incomplete || listing.replay_pending || listing.next_page.is_some(),
+                        last_success: listing.last_success,
+                    }).collect(),
+                }
+            }).collect(),
+            entries: results.entries.into_iter().skip(offset).take(FILE_PAGE_SIZE).map(|item| SearchItem {
+                account_id: item.account_id, account_email: item.account_email, entry_id: item.entry_id,
+                name: item.name, location: item.location, kind: item.kind, status: item.status,
+                can_open: item.can_open, can_reveal: item.can_reveal, can_pin: item.can_pin,
+                pinned: item.pinned, shortcut: item.shortcut,
+            }).collect(),
+            offset, total, notice: snapshot.notice.clone(),
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct Files<'a> {
@@ -764,6 +824,18 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             let snapshot = client.request(Command::CleanCache { account_id }).await?;
             Ok(serde_json::to_vec(&Success { ok: snapshot.notice })?)
         }
+        Request::Search { account_id, query, offset } => {
+            ensure!(offset % FILE_PAGE_SIZE == 0, "Invalid search page offset");
+            ensure!(query.len() <= 4096, "Filename query is too long");
+            // Snapshot is local durable metadata; never Browse/Sync/Resolve or
+            // any other command which can start provider/content work.
+            let mut snapshot = client.request(Command::Snapshot).await?;
+            if let Some(account_id) = account_id {
+                ensure!(snapshot.accounts.iter().any(|account| account.identity.id == account_id), "Selected account is disconnected; search is unavailable");
+                snapshot.accounts.retain(|account| account.identity.id == account_id);
+            }
+            Ok(serde_json::to_vec(&Success { ok: SearchPage::project(&snapshot, &query, offset) })?)
+        }
         Request::Files { account_id, folder_id, offset, browse, more } => {
             ensure!(offset % FILE_PAGE_SIZE == 0, "Invalid inventory page offset");
             let snapshot = client.request(if browse { Command::Browse { account_id: account_id.clone(), folder_id: folder_id.clone(), more } } else { Command::Snapshot }).await?;
@@ -772,7 +844,7 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
         Request::FileAction { account_id, entry_id, operation } => {
             let snapshot = client.request(Command::Snapshot).await?;
             let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account is no longer connected")?;
-            let entry = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id).context("Item not discovered in this account")?;
+            let entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).context("Item not discovered in this account")?;
             let acknowledgement = match operation {
                 FileOperation::Pin => Some(format!("Pin intent accepted for {} [{entry_id}] in account {} [{account_id}]; offline availability is reported separately.", entry.name, account.identity.email)),
                 FileOperation::Unpin => Some(format!("Unpin accepted for {} [{entry_id}] in account {} [{account_id}]; cloud contents and pending local work retained; cached contents may remain.", entry.name, account.identity.email)),

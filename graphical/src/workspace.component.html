@@ -103,13 +103,13 @@
           <p>Start Syncjetty when you sign in.</p>
           @if (startupBusy()) { <p role="status">Checking login startup…</p> }
           @if (startup(); as state) {
-            <p role="status">Login startup: {{ state.enabled ? 'Enabled' : 'Disabled' }}. User service running state: {{ state.active_state }}.</p>
+            <p role="status">Login startup: {{ state.enabled ? 'Enabled' : 'Disabled' }}.</p>
             <button mat-stroked-button (click)="refreshStartup(!state.enabled)" [disabled]="startupBusy()">{{ state.enabled ? 'Disable login startup' : 'Enable login startup' }}</button>
           }
           @if (startupMessage()) { <p role="status">{{ startupMessage() }}</p> }
-          @if (startupError()) { <p role="alert">{{ startupError() }}</p> }
+          @if (startupError()) { <p class="failure-banner" role="alert">{{ startupError() }}</p> }
           <button mat-button (click)="refreshStartup()" [disabled]="startupBusy()">Refresh login startup</button>
-          <details class="support-disclosure"><summary>Login startup details</summary><p>Uses the installed syncjetty.service user service. Changing startup never starts or stops the engine or mounts. If unavailable, install the documented user service, reload the user-service manager, and retry. Use Quit Syncjetty for safe shutdown; busy drives can refuse.</p></details>
+          <details class="support-disclosure"><summary>Login startup details</summary>@if (startup(); as state) { <p>User service: {{ state.active_state }} · {{ state.unit_state }}</p> }<p>Uses the installed syncjetty.service user service. Changing startup never starts or stops the engine or mounts. If unavailable, install the documented user service, reload the user-service manager, and retry. Use Quit Syncjetty for safe shutdown; busy drives can refuse.</p></details>
         </mat-card-content>
       </mat-card>
     } @else if (route() === 'pending' && selectedIdentity()) {

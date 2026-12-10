@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, effect, inject, input, output, signal, untracked } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
@@ -6,11 +6,89 @@ import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
-import type { Identity, PendingItem, PendingPage, PendingTarget, Recovery, TypedConflictReview, ReviewedEntry } from './bridge';
+import { A11yModule } from '@angular/cdk/a11y';
+import { MatDialog, MatDialogModule, MatDialogRef, MAT_DIALOG_DATA } from '@angular/material/dialog';
+import { MatRadioModule } from '@angular/material/radio';
+import { ConflictChoice, ConflictReview, Identity, PendingItem, PendingPage, PendingTarget, Recovery } from './bridge';
+
+const conflictLabels: Record<ConflictChoice, string> = { KeepLocal: 'Keep local', KeepDrive: 'Keep Drive', KeepBoth: 'Keep both' };
+const conflictConsequences: Record<ConflictChoice, string> = {
+  KeepLocal: 'Preserve the reviewed local contents at the original file. Replace the reviewed Drive contents with these local contents. No separately named Drive copy is created.',
+  KeepDrive: 'Preserve the reviewed Drive contents on Drive and install them locally, replacing the local file contents. No separately named local copy is created.',
+  KeepBoth: 'Preserve the local contents at the original local name and upload them to the original Drive identity. First preserve the reviewed Drive contents as a separate file on Drive and locally, using the engine’s dated Drive conflict name and a numeric suffix if that name is occupied. No existing sibling is overwritten.',
+};
+
+@Component({
+  selector: 'sj-conflict-metadata', standalone: true,
+  template: `
+    <div class="version-comparison">
+      @for (side of sides(); track side.label) {
+        <section [attr.aria-label]="side.label + ' version metadata'">
+          <h3>{{ side.label }} version</h3>
+          <dl>
+            <dt>Name</dt><dd>{{ side.entry.name }}</dd>
+            <dt>Item identity</dt><dd>{{ side.entry.id }}</dd>
+            <dt>Parent identities</dt><dd>{{ side.entry.parents.join(', ') || 'Unavailable' }}</dd>
+            <dt>Type</dt><dd>{{ side.entry.mime_type }}</dd>
+            <dt>Size in bytes</dt><dd>{{ side.entry.size ?? 'Unavailable' }}</dd>
+            <dt>Modified time (saved metadata)</dt><dd>{{ side.entry.modified_time ?? 'Unavailable' }}</dd>
+            <dt>Metadata version</dt><dd>{{ side.entry.version ?? 'Unavailable' }}</dd>
+            <dt>Content revision</dt><dd>{{ side.entry.content_revision ?? 'Unavailable' }}</dd>
+            @if (side.label === 'Local') {
+              <dt>Local generation</dt><dd>{{ review().local_generation }}</dd>
+              <dt>Local SHA-256</dt><dd>{{ review().local_digest }}</dd>
+            } @else {
+              <dt>Drive conditional validator</dt><dd>{{ review().remote.revision }}</dd>
+              <dt>Drive permits content replacement</dt><dd>{{ review().remote.can_edit ? 'Yes' : 'No' }}</dd>
+              <dt>Drive permits adding children</dt><dd>{{ review().remote.can_add_children ? 'Yes' : 'No' }}</dd>
+            }
+            <dt>Owners (saved metadata)</dt><dd>{{ side.entry.access?.owners?.join(', ') || 'Unavailable' }}</dd>
+            <dt>Shared with me</dt><dd>{{ side.entry.access ? (side.entry.access.shared_with_me ? 'Yes' : 'No') : 'Unavailable' }}</dd>
+            <dt>Metadata permits editing / adding children</dt><dd>{{ side.entry.access ? (side.entry.access.can_edit ? 'Yes' : 'No') + ' / ' + (side.entry.access.can_add_children ? 'Yes' : 'No') : 'Unavailable' }}</dd>
+          </dl>
+        </section>
+      }
+    </div>
+    <p>Metadata comparison only. No content preview or content diff is available. Local metadata timestamps are saved provider metadata, not a local save time.</p>`,
+  styles: [`:host { display:block; min-width:0; overflow-wrap:anywhere; } .version-comparison { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } section { min-width:0; } dt { font-weight:600; } dd { margin:4px 0 12px; white-space:pre-wrap; user-select:text; } @media(max-width:520px) { .version-comparison { grid-template-columns:minmax(0,1fr); } }`],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+class ConflictMetadataComponent {
+  readonly review = input.required<ConflictReview>();
+  readonly sides = computed(() => [{ label: 'Local', entry: this.review().local }, { label: 'Drive', entry: this.review().remote.entry }]);
+}
+
+interface ContentConfirmation { identity: Identity; item: PendingItem; review: ConflictReview; choice: ConflictChoice; consequence: string }
+
+@Component({
+  selector: 'sj-content-confirmation', standalone: true,
+  imports: [A11yModule, MatButtonModule, MatDialogModule, ConflictMetadataComponent],
+  template: `
+    <h2 mat-dialog-title>Confirm reviewed conflict resolution</h2>
+    <mat-dialog-content>
+      <p>Account: {{ context.identity.name }} · {{ context.identity.email }} · {{ context.identity.id }}</p>
+      <p>Path: {{ context.item.path }} · Item ID: {{ context.item.target.id }}</p>
+      <p>Reason reviewed: {{ context.item.explanation }}</p>
+      <p>Retained state: {{ context.item.retained }}</p>
+      <sj-conflict-metadata [review]="context.review" />
+      <h3>{{ label }}</h3><p>{{ context.consequence }}</p>
+      <p>The engine will revalidate both versions and conditionally apply only this choice. Changed state requires refreshed review and a new choice. Cancel changes nothing.</p>
+    </mat-dialog-content>
+    <mat-dialog-actions>
+      <button mat-button [mat-dialog-close]="false" cdkFocusInitial>Cancel conflict confirmation</button>
+      <button mat-flat-button [mat-dialog-close]="true">Confirm {{ label }}</button>
+    </mat-dialog-actions>`,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+class ContentConfirmationComponent {
+  readonly context = inject<ContentConfirmation>(MAT_DIALOG_DATA);
+  readonly label = conflictLabels[this.context.choice];
+}
+import type { TypedConflictReview, ReviewedEntry } from './bridge';
 
 @Component({
   selector: 'sj-pending-work', standalone: true,
-  imports: [DatePipe, FormsModule, MatButtonModule, MatCardModule, MatFormFieldModule, MatInputModule, MatProgressBarModule],
+  imports: [DatePipe, FormsModule, MatButtonModule, MatCardModule, MatFormFieldModule, MatInputModule, MatProgressBarModule, MatRadioModule, MatDialogModule, ConflictMetadataComponent],
   templateUrl: './pending-work.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -113,6 +191,13 @@ export class PendingWorkComponent {
       }
     }
   }
+  readonly contentReview = signal<ConflictReview | null>(null);
+  readonly contentChoice = signal<ConflictChoice | null>(null);
+  readonly reviewExpired = signal(false);
+  readonly conflictLabels = conflictLabels;
+  readonly conflictConsequences = conflictConsequences;
+  private readonly dialog = inject(MatDialog);
+  private contentDialog: MatDialogRef<ContentConfirmationComponent, boolean> | null = null;
   name = '';
   destination = '';
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -144,11 +229,12 @@ export class PendingWorkComponent {
         this.page.set(null); this.selected.set(null); this.target.set(null);
         this.offset.set(0); this.exceptionOffset.set(0); this.confirmation.set(null);
         this.typedReview.set(null); this.conflictChoice.set('');
+        this.clearContentReview();
         this.name = ''; this.destination = ''; this.error.set(null); this.message.set(null);
         void this.refresh();
       });
     });
-    inject(DestroyRef).onDestroy(() => { this.disposed = true; ++this.serial; clearTimeout(this.timer); });
+    inject(DestroyRef).onDestroy(() => { this.disposed = true; ++this.serial; clearTimeout(this.timer); this.contentDialog?.close(false); });
   }
 
   key(target: PendingTarget): string { return target.kind + ':' + target.id; }
@@ -171,11 +257,14 @@ export class PendingWorkComponent {
           this.error.set('Review expired: pending identity or reviewed local/Drive states changed. Refresh conflict review and choose again.');
         }
         if (page.selected) this.selected.set(page.selected);
+        const contentReviewed = this.contentReview();
+        if (contentReviewed && JSON.stringify(page.selected?.conflict_review) !== JSON.stringify(contentReviewed)) this.expireContentReview();
       }
     } catch (error: unknown) {
       if (!this.disposed && serial === this.serial) {
         this.stale.set(String(error));
         if (this.typedReview()) { this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set(''); }
+        if (this.contentReview()) this.expireContentReview();
       }
     } finally {
       if (!this.disposed && serial === this.serial) {
@@ -190,6 +279,7 @@ export class PendingWorkComponent {
     this.target.set(item.target); this.selected.set(item); this.missing.set(false);
     this.exceptionOffset.set(0); this.confirmation.set(null); this.error.set(null); this.message.set(null);
     this.cancelConflict(); this.typedReview.set(null); this.conflictChoice.set('');
+    this.clearContentReview();
     this.name = ''; this.destination = '';
     void this.refresh();
   }
@@ -206,6 +296,64 @@ export class PendingWorkComponent {
 
   changePage(delta: number): void { this.offset.set(Math.max(0, this.offset() + delta * 40)); void this.refresh(); }
   exceptions(delta: number): void { this.exceptionOffset.set(Math.max(0, this.exceptionOffset() + delta * 40)); void this.refresh(); }
+
+  private clearContentReview(): void {
+    this.contentDialog?.close(false); this.contentDialog = null;
+    this.contentReview.set(null); this.contentChoice.set(null); this.reviewExpired.set(false);
+  }
+
+  private expireContentReview(): void {
+    this.contentDialog?.close(false); this.contentDialog = null;
+    this.contentReview.set(null); this.contentChoice.set(null); this.reviewExpired.set(true);
+    requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#content-review-expired')?.focus(); });
+  }
+
+  async reviewContent(item: PendingItem): Promise<void> {
+    if (this.busy() || this.stale() || this.missing()) return;
+    this.clearContentReview(); this.busy.set(true); this.error.set(null); this.message.set(null);
+    const id = this.identity().id;
+    try {
+      const review = await window.syncjetty.reviewConflict(id, item.target.id);
+      if (!this.disposed && this.identity().id === id && this.target()?.id === item.target.id) this.contentReview.set(review);
+    } catch (error) {
+      if (!this.disposed && this.identity().id === id) this.error.set('Could not review versions; pending contents remain retained. ' + String(error));
+    } finally {
+      if (!this.disposed && this.identity().id === id) { this.busy.set(false); await this.refresh(); }
+    }
+  }
+
+  confirmContent(item: PendingItem): void {
+    const review = this.contentReview(), choice = this.contentChoice();
+    if (!review || !choice || this.contentDialog || this.busy() || this.stale() || this.missing() || this.reviewExpired() || !item.conflict_choices.includes(choice)) return;
+    const origin = document.activeElement as HTMLElement | null;
+    const context: ContentConfirmation = { identity: this.identity(), item, review, choice, consequence: conflictConsequences[choice] };
+    const ref = this.dialog.open(ContentConfirmationComponent, { data: context, autoFocus: 'first-tabbable', restoreFocus: false, maxWidth: 'min(94vw, 880px)', width: '880px' });
+    this.contentDialog = ref;
+    ref.afterClosed().subscribe(async accepted => {
+      if (this.contentDialog === ref) this.contentDialog = null;
+      if (!accepted || this.disposed || this.identity().id !== context.identity.id) {
+        if (!this.disposed && !this.reviewExpired() && origin?.isConnected) requestAnimationFrame(() => origin.focus());
+        return;
+      }
+      this.busy.set(true); this.error.set(null); this.message.set(null);
+      try {
+        const notice = await window.syncjetty.resolveConflict(context.identity.id, item.target.id, review, choice);
+        if (this.disposed || this.identity().id !== context.identity.id) return;
+        this.clearContentReview(); this.message.set(notice || 'Conflict resolution completed by the engine. Inspect the refreshed queue.');
+        await this.refresh();
+        requestAnimationFrame(() => { if (!this.disposed) (this.host.nativeElement.querySelector<HTMLElement>('[data-pending-row]') ?? this.host.nativeElement.querySelector<HTMLElement>('#pending-empty-heading'))?.focus(); });
+      } catch (error) {
+        if (!this.disposed && this.identity().id === context.identity.id) {
+          if (/changed|stale|expired|refreshed/i.test(String(error))) this.expireContentReview();
+          else this.clearContentReview();
+          this.error.set('Resolution failed; pending work and protected versions remain retained. Refresh versions and make a new explicit choice; no automatic retry. ' + String(error));
+          if (!this.reviewExpired()) requestAnimationFrame(() => { if (!this.disposed) this.host.nativeElement.querySelector<HTMLElement>('#pending-error')?.focus(); });
+        }
+      } finally {
+        if (!this.disposed && this.identity().id === context.identity.id) { this.busy.set(false); await this.refresh(); }
+      }
+    });
+  }
 
   propose(item: PendingItem, operation: Recovery): void {
     this.recoveryOrigin = document.activeElement as HTMLElement | null;

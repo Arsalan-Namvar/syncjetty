@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('syncjetty', Object.freeze({
   pending: (accountId, offset, selected, exceptionOffset) => ipcRenderer.invoke('workspace:pending', accountId, offset, selected, exceptionOffset),
   recover: (accountId, target, operation, reviewed, value) => ipcRenderer.invoke('workspace:recover', accountId, target, operation, reviewed, value),
   files: (accountId, folderId, offset, browse, more) => ipcRenderer.invoke('workspace:files', accountId, folderId, offset, browse, more),
+  search: (accountId, query, offset) => ipcRenderer.invoke('workspace:search', accountId, query, offset),
   fileAction: (accountId, entryId, operation) => ipcRenderer.invoke('workspace:file-action', accountId, entryId, operation),
   connect: () => ipcRenderer.invoke('workspace:connect'),
   cancelSetup: () => ipcRenderer.invoke('workspace:cancel-setup'),

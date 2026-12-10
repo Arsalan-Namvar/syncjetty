@@ -142,6 +142,12 @@ app.whenReady().then(async () => {
     if (!Number.isSafeInteger(offset) || offset < 0 || typeof browse !== 'boolean' || typeof more !== 'boolean') throw new Error('Invalid inventory request');
     return request({ action: 'files', account_id, folder_id, offset, browse, more });
   });
+  ipcMain.handle('workspace:search', (event, account_id, query, offset) => {
+    trusted(event);
+    if (account_id !== null) identity(account_id);
+    if (typeof query !== 'string' || Buffer.byteLength(query, 'utf8') > 4096 || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid filename search request');
+    return request({ action: 'search', account_id, query, offset });
+  });
   ipcMain.handle('workspace:file-action', (event, account_id, entry_id, operation) => {
     trusted(event); identity(account_id); identity(entry_id);
     if (!['open', 'reveal', 'resolve_shortcut', 'pin', 'unpin'].includes(operation)) throw new Error('Unsupported file action');

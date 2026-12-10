@@ -27,6 +27,7 @@ export class GlassWorkspacePrototypeComponent {
   readonly error = input<string | null>(null);
   readonly demo = input(true);
   readonly variant = signal(glassVariant());
+  readonly dark = signal(new URL(location.href).searchParams.get('theme') === 'dark');
   readonly destination = signal('Overview');
   readonly selectedId = signal<string | null>(null);
   readonly stateOpen = signal(false);
@@ -40,15 +41,24 @@ export class GlassWorkspacePrototypeComponent {
     cached: sum.cached + Number(account.cache_storage.protected_bytes) + Number(account.cache_storage.evictable_bytes),
     budget: sum.budget + Number(account.cache_storage.budget_bytes),
   }), { uploads: 0, conflicts: 0, held: 0, protected: 0, cached: 0, budget: 0 }));
-  readonly snapshot = computed(() => ({ variant: this.variant(), source: this.demo() ? 'Fictional preview · memory only' : 'Read-only engine snapshot', destination: this.destination(), selectedAccount: this.selected()?.identity.id ?? null, refreshing: this.refreshing(), error: this.error(), health: this.health() }));
+  readonly snapshot = computed(() => ({ variant: this.variant(), theme: this.dark() && this.variant() === 'C' ? 'dark' : 'light', source: this.demo() ? 'Fictional preview · memory only' : 'Read-only engine snapshot', destination: this.destination(), selectedAccount: this.selected()?.identity.id ?? null, refreshing: this.refreshing(), error: this.error(), health: this.health() }));
   readonly mountLabel = mountLabel;
   readonly destinations = ['Overview', 'Pending work', 'Offline storage'];
   readonly Number = Number;
   readonly Math = Math;
   constructor() {
-    const update = () => this.variant.set(glassVariant());
+    const update = () => {
+      this.variant.set(glassVariant());
+      this.dark.set(new URL(location.href).searchParams.get('theme') === 'dark');
+    };
     window.addEventListener('popstate', update);
     inject(DestroyRef).onDestroy(() => window.removeEventListener('popstate', update));
+  }
+  toggleTheme(): void {
+    const url = new URL(location.href);
+    url.searchParams.set('theme', this.dark() ? 'light' : 'dark');
+    history.replaceState(null, '', url);
+    window.dispatchEvent(new PopStateEvent('popstate'));
   }
   select(account: HealthAccount): void {
     this.selectedId.set(account.identity.id);

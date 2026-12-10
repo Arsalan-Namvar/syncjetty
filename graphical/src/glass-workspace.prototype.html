@@ -1,6 +1,15 @@
-<div class="glass-scene" [class.deck]="variant() === 'B'" [class.focus]="variant() === 'C'">
+<div class="glass-scene" [class.deck]="variant() === 'B'" [class.focus]="variant() === 'C'" [class.dark]="variant() === 'C' && dark()">
   <div class="ambient ambient-one" aria-hidden="true"></div><div class="ambient ambient-two" aria-hidden="true"></div><div class="ambient ambient-three" aria-hidden="true"></div>
-  <header class="prototype-masthead"><a class="wordmark" href="?variant=A"><span class="brand-symbol" aria-hidden="true">s<span>↗</span></span> syncjetty<span class="wordmark-dot">.</span></a><span class="preview-tag">GLASS EXPLORATIONS <span> / </span> {{ demo() ? 'FICTIONAL DATA' : 'READ-ONLY' }}</span><button class="state-toggle" (click)="stateOpen.set(!stateOpen())" [attr.aria-expanded]="stateOpen()">{{ stateOpen() ? 'Hide' : 'Inspect' }} state ↗</button></header>
+  <header class="prototype-masthead">
+    <a class="wordmark" href="?variant=C"><span class="brand-symbol" aria-hidden="true">s<span>↗</span></span> syncjetty<span class="wordmark-dot">.</span></a>
+    <span class="preview-tag">GLASS EXPLORATIONS <span> / </span> {{ demo() ? 'FICTIONAL DATA' : 'READ-ONLY' }}</span>
+    <div class="preview-controls">
+      @if (variant() === 'C') {
+        <button class="theme-toggle" (click)="toggleTheme()" [attr.aria-pressed]="dark()" aria-label="Dark mode"><span aria-hidden="true">{{ dark() ? '☾' : '☼' }}</span> {{ dark() ? 'Dark' : 'Light' }}</button>
+      }
+      <button class="state-toggle" (click)="stateOpen.set(!stateOpen())" [attr.aria-expanded]="stateOpen()">{{ stateOpen() ? 'Hide' : 'Inspect' }} state ↗</button>
+    </div>
+  </header>
   @if (error()) { <p class="error-banner" role="alert">Health unavailable or stale: {{ error() }}</p> }
   @if (refreshing()) { <p class="loading" role="status">Refreshing account health…</p> }
 

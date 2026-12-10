@@ -1,10 +1,11 @@
 <section aria-label="Account pending work" class="pending-work">
-  <p class="account-id">{{ identity().email }} · Account ID: {{ identity().id }}</p>
+  <p>{{ identity().name }} · {{ identity().email }}</p>
   <div class="pending-toolbar">
     <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="loading()" [disabled]="busy()">Refresh pending work</button>
     @if (page(); as current) {
       <span>{{ current.total }} records · {{ current.offline ? 'Work offline' : 'Online' }} · {{ current.paused ? 'Background paused' : 'Background running' }} · {{ current.needs_reconnect ? 'Reconnect required' : 'Authenticated' }}</span>
     }
+    @if (fetchedAt(); as time) { <span class="supporting">Last read {{ time | date:'medium' }}</span> }
   </div>
   @if (loading()) { <p role="status">{{ page() ? 'Refreshing pending work — previous results remain visible.' : 'Loading pending work…' }}</p><mat-progress-bar mode="indeterminate" aria-label="Loading pending work" /> }
   @if (stale()) {
@@ -14,21 +15,20 @@
       @if (fetchedAt(); as time) { <p>Last read {{ time | date:'medium' }}. Current account state is unknown. No work was discarded; actions require a fresh connection.</p> }
     </section>
   }
-  @if (page()?.offline) { <p class="state-note">Work offline: durable local state remains inspectable. Networking and retry are governed by the engine; an accepted request does not mean upload completed.</p> }
-  @if (page()?.needs_reconnect) { <p class="state-note">Reconnect this same account on Overview. Authorization repair does not restore item-owner permissions.</p><button mat-stroked-button (click)="openDestination.emit('authentication')">Reconnect on Overview</button> }
+  @if (page()?.offline) { <p class="state-note">Work offline is on · local work retained.</p> }
+  @if (page()?.needs_reconnect) { <p class="state-note">Reconnect {{ identity().email }} to resume. Item-owner permissions may still need repair.</p><button mat-stroked-button (click)="openDestination.emit('authentication')">Reconnect on Overview</button> }
   @if (error()) { <p id="pending-error" role="alert" tabindex="-1" class="failure-banner">{{ error() }}</p> }
   @if (message()) { <p role="status" class="action-notice">{{ message() }}</p> }
-  @if (page()?.notice) { <p class="state-note">{{ page()?.notice }}</p> }
+  @if (page()?.notice && actionNotice(page()!.notice!) !== message()) { <p role="status" class="state-note">{{ actionNotice(page()!.notice!) }}</p> }
   <div class="pending-layout">
     <section class="pending-list" aria-label="Pending work queue">
       <h2>Queue and retained pins</h2>
-      <p>Uploads, conflicts, held operations and offline recovery. Select to inspect; selection changes no files.</p>
       @if (page(); as current) {
-        @if (current.total === 0) { <h3 id="pending-empty-heading" tabindex="-1">No pending work</h3><p>No pending work or retained pins reported. This empty queue is not proof of a successful remote check or backup.</p> }
+        @if (current.total === 0) { <h3 id="pending-empty-heading" tabindex="-1">No pending work</h3><p>No pending work or retained pins reported.</p> }
         <div class="pending-rows" role="group" aria-label="Select pending work">
           @for (item of current.rows; track key(item.target); let index = $index) {
-            <button mat-button data-pending-row [attr.data-pending-key]="key(item.target)" [attr.aria-pressed]="target() && key(target()!) === key(item.target)" (click)="select(item)" (keydown)="keyboard($event, index)">
-              <span class="pending-row-content"><strong>{{ item.title }}</strong><span>{{ item.target.kind }} · {{ item.state }}</span><span class="account-id">Item ID: {{ item.target.id }}</span></span>
+            <button mat-button data-pending-row [attr.data-pending-key]="key(item.target)" [attr.aria-pressed]="!!target() && key(target()!) === key(item.target)" (click)="select(item)" (keydown)="keyboard($event, index)">
+              <span class="pending-row-content"><strong>{{ title(item) }}</strong><span>{{ categoryLabel(item) }} · {{ item.state }}</span></span>
             </button>
           }
         </div>
@@ -41,17 +41,30 @@
       }
     </section>
     <mat-card appearance="outlined" class="pending-detail"><mat-card-content>
-      <section aria-label="Selected pending work detail" aria-live="polite">
+      <section aria-label="Selected pending work detail">
         @if (selected(); as item) {
-          <h2 id="pending-detail-heading" tabindex="-1">{{ item.title }}</h2>
-          <p class="account-id">Account: {{ identity().email }} · {{ identity().id }}<br>Item ID: {{ item.target.id }} · {{ item.target.kind }}</p>
+          <h2 id="pending-detail-heading" tabindex="-1">{{ title(item) }}</h2>
+          <p>Account: {{ identity().name }} · {{ identity().email }}</p>
+          <p role="status">{{ categoryLabel(item) }} selected · {{ item.state }}</p>
           <dl>
             <dt>Location / last-known path</dt><dd>{{ item.path }}</dd>
-            <dt>Requested action</dt><dd>{{ item.requested }}</dd>
-            <dt>State</dt><dd>{{ item.state }}</dd>
-            <dt>Retained local state / identity</dt><dd>{{ item.retained }}</dd>
-            <dt>Full explanation</dt><dd data-pending-explanation>{{ item.explanation }}</dd>
+            <dt>Requested action</dt><dd>{{ requested(item) }}</dd>
+            <dt>Retained state</dt><dd>{{ retained(item) }}</dd>
+            <dt>Reason</dt><dd data-pending-explanation>{{ item.explanation }}</dd>
           </dl>
+          @if (item.entry; as entry) {
+            <section aria-label="Last-known item metadata">
+              <h3>Last-known metadata</h3>
+              <dl><dt>Type</dt><dd>{{ entry['mime_type'] ?? 'Unavailable' }}</dd><dt>Size in bytes</dt><dd>{{ entry['size'] ?? 'Unavailable' }}</dd><dt>Modified time (saved metadata)</dt><dd>{{ entry['modified_time'] ?? 'Unavailable' }}</dd></dl>
+            </section>
+          } @else { <p>Item metadata unavailable · retained work remains inspectable.</p> }
+          <details class="support-disclosure" aria-label="Pending item support">
+            <summary>Pending item support</summary>
+            <p>Account ID: {{ identity().id }} · Item ID: {{ item.target.id }} · {{ item.target.kind }}</p>
+            <p>{{ item.requested }}</p><p>{{ item.retained }}</p>
+            @if (fetchedAt(); as time) { <p>Last read {{ time | date:'medium' }}. Saved metadata is not a content preview or proof that all cloud work completed.</p> }
+            <p>Arrow keys, Home and End select queue rows. Selection and inspection apply no recovery.</p>
+          </details>
           @if (missing()) { <p class="state-note" role="status">This record is no longer in current pending state. Last inspected detail remains here; disappearance alone does not establish remote success. Refresh the queue to inspect current work.</p> }
           @if (item.exception_count) {
             <h3>Offline exceptions ({{ item.exception_count }})</h3>
@@ -65,7 +78,8 @@
               <button mat-stroked-button (click)="reviewTyped(item)" [disabled]="!!stale() || missing() || busy()">Refresh conflict review</button>
               @if (typedReview(); as review) {
                 <h3>Reviewed local and Drive states</h3>
-                <pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre>
+                <pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedSummary(review) }}</pre>
+                <details class="support-disclosure"><summary>Conflict support details</summary><pre style="white-space:pre-wrap; overflow-wrap:anywhere">{{ reviewedText(review) }}</pre></details>
                 <fieldset style="min-width:0; overflow-wrap:anywhere" [disabled]="busy() || !!stale() || missing()"><legend>Choose a supported resolution — nothing preselected</legend>
                   @for (choice of choices(review); track choice) {
                     <label style="display:block; min-height:40px"><input type="radio" name="typed-conflict-choice" [value]="choice" [ngModel]="conflictChoice()" (ngModelChange)="conflictChoice.set($event)">{{ choiceLabel(choice) }}</label>
@@ -93,12 +107,12 @@
                   }
                 </mat-radio-group>
                 @if (contentChoice(); as choice) { <p>{{ conflictConsequences[choice] }}</p> }
-                <p>No choice is preselected. Interrupted resolution may permit only its already-saved choice; other work remains eligible to synchronize.</p>
+                @if (item.conflict_choices.length === 1) { <p>Interrupted resolution · only the saved choice is available.</p> }
                 <button mat-flat-button (click)="confirmContent(item)" [disabled]="!contentChoice() || busy() || !!stale() || missing() || reviewExpired()">Review conflict confirmation</button>
-              } @else { <p>Refresh engine-reviewed local and Drive metadata before choosing. Inspection, selection and cancellation apply no resolution.</p> }
+              } @else { <p>Review local and Drive versions to choose a resolution.</p> }
             }
             @if (has(item, 'retry')) {
-              <p>Ask the owner to restore item permissions before retrying. Revalidation uses Sync now for this account, may process other eligible work, and never bypasses conflict or folder-deletion holds. Pause and Work offline are unchanged.</p>
+              <p>Restore owner permissions before retrying. Retry may process other eligible work in this account; Pause and Work offline are unchanged. Conflict and folder-deletion holds remain protected.</p>
               <button mat-stroked-button (click)="apply(item, 'retry')" [disabled]="!!stale() || missing() || busy()">Revalidate permissions and retry</button>
             }
             @if (has(item, 'permissions')) { <button mat-stroked-button (click)="apply(item, 'permissions')" [disabled]="!!stale() || missing() || busy()">Review owner permissions</button> }
@@ -113,18 +127,17 @@
             }
             @if (has(item, 'retry_pin')) { <button mat-stroked-button (click)="apply(item, 'retry_pin')" [disabled]="!!stale() || missing() || busy()">Retry retained offline pin</button> }
             @if (has(item, 'unpin')) { <button mat-stroked-button (click)="propose(item, 'unpin')" [disabled]="!!stale() || missing() || busy()">Review removal of offline intent</button> }
-            @if (!item.actions.length) { <p>No supported recovery action for this state. Held remote folder deletion cannot be approved locally.</p> }
+            @if (!item.actions.length) { <p>No supported recovery action for this state.</p> }
           </div>
-        } @else { <h2>Inspect pending work</h2><p>Select a queue row. Arrow keys, Home and End move selection; Tab reaches detail actions. The selected detail stays visible during refresh and paging.</p> }
+        } @else { <h2>Inspect pending work</h2><p>Select an item to see its retained state and available actions.</p> }
       </section>
       @if (confirmation(); as review) {
         <section class="state-note" aria-label="Pending recovery confirmation">
           <h3>Confirm reviewed recovery</h3>
-          <p>Account: {{ identity().email }} · {{ identity().id }}<br>Item ID: {{ review.item.target.id }}<br>{{ review.item.path }}</p>
+          <p>Account: {{ identity().name }} · {{ identity().email }}<br>{{ review.item.path }}</p>
           @if (review.operation === 'rename') { <p>Rename on Drive to: {{ review.value }}. Owner permissions, reviewed metadata and sibling names will be revalidated. No sibling overwrite is permitted.</p> }
           @if (review.operation === 'inspect') { <p>Save a separate inspection copy to: {{ review.value }}. This does not rename Drive, repair permissions, upload contents, or overwrite an existing destination.</p> }
           @if (review.operation === 'unpin') { <p>Remove only this retained offline intent. This permits later eviction; cloud contents and pending uploads are not deleted.</p> }
-          <p>Remote folder deletion remains unsupported. Cancel changes nothing.</p>
           <button mat-button id="cancel-pending-review" (click)="cancelRecovery()" [disabled]="busy()">Cancel recovery</button>
           <button mat-stroked-button (click)="apply(review.item, review.operation, review.value)" [disabled]="!!stale() || missing() || busy()">Apply reviewed recovery</button>
         </section>

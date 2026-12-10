@@ -65,8 +65,9 @@ impl Engine {
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
         match &result {
             Ok(_) => { account.shortcut_errors.remove(source); },
-            // A policy switch can stop a refresh after cached resolution already
-            // proved availability. It is not evidence that the shortcut broke.
+            // Cancellation or an offline switch can stop a refresh after cached
+            // resolution already proved availability. Neither means the shortcut broke.
+            Err(error) if matches!(error.downcast_ref::<ProviderError>(), Some(ProviderError::Cancelled)) => {},
             Err(error) if matches!(error.downcast_ref::<ProviderError>(), Some(ProviderError::Unavailable)) && account.work_offline => {},
             Err(error) => { account.shortcut_errors.insert(source.into(), format!("Broken/inaccessible shortcut or traversal cycle: {error:#}; only this account is used")); },
         }

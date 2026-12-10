@@ -1,3 +1,6 @@
+@if (glassPrototype) {
+  <sj-glass-prototype [health]="health()" [refreshing]="refreshing()" [error]="statusError()" [demo]="false" />
+} @else {
 <a class="skip-link" href="#workspace-heading" (click)="focusWorkspace()">Skip to workspace</a>
 <header class="app-header">
   <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><strong>Syncjetty</strong></div>
@@ -193,3 +196,4 @@
     }
   </main>
 </div>
+}

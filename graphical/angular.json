@@ -19,6 +19,11 @@
             "assets": []
           },
           "configurations": {
+            "prototype": {
+              "optimization": false,
+              "sourceMap": true,
+              "extractLicenses": false
+            },
             "production": {
               "optimization": {"scripts": true, "styles": {"minify": true, "inlineCritical": false}, "fonts": false},
               "outputHashing": "all",
@@ -27,6 +32,10 @@
             }
           },
           "defaultConfiguration": "production"
+        },
+        "serve": {
+          "builder": "@angular/build:dev-server",
+          "options": {"buildTarget": "workspace:build:prototype"}
         }
       }
     }

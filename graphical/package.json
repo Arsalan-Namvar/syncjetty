@@ -10,6 +10,7 @@
     "package": "electron-forge package --platform=linux --arch=x64",
     "verify:package": "node verify-package.cjs",
     "typecheck": "ngc --project tsconfig.app.json --noEmit",
+    "prototype:glass": "ng serve --host 127.0.0.1 --port 4317 --build-target workspace:build:prototype",
     "start": "electron .",
     "acceptance": "node acceptance.cjs",
     "acceptance:files": "node files-acceptance.cjs",

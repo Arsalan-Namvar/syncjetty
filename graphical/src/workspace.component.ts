@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { afterNextRender, ChangeDetectionStrategy, Component, computed, DestroyRef, ElementRef, inject, Injector, signal, viewChild } from '@angular/core';
+import { afterNextRender, ChangeDetectionStrategy, Component, computed, DestroyRef, ElementRef, inject, Injector, isDevMode, signal, viewChild } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatDividerModule } from '@angular/material/divider';
@@ -15,17 +15,19 @@ import { AccountActivityComponent } from './account-activity.component';
 import { Health, HealthAccount, Identity, WorkspaceDestination, NavigationTarget, PendingTarget, Startup, needsAttention } from './bridge';
 import { PendingWorkComponent } from './pending-work.component';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
+import { GlassWorkspacePrototypeComponent } from './glass-workspace.prototype';
 
 type Route = 'accounts' | 'overview' | 'files' | 'pending' | 'preferences' | 'account-settings' | 'disconnect';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, AccountCacheComponent, FilesComponent, PendingWorkComponent, AppearanceComponent, AccountActivityComponent, DisconnectComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, AccountCacheComponent, FilesComponent, PendingWorkComponent, AppearanceComponent, AccountActivityComponent, DisconnectComponent, GlassWorkspacePrototypeComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class WorkspaceComponent {
+  readonly glassPrototype = isDevMode() && new URL(location.href).searchParams.has('variant');
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
   private readonly dialogs = inject(MatDialog);

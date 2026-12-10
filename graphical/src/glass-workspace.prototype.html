@@ -1,0 +1,64 @@
+<div class="glass-scene" [class.deck]="variant() === 'B'" [class.focus]="variant() === 'C'">
+  <div class="ambient ambient-one" aria-hidden="true"></div><div class="ambient ambient-two" aria-hidden="true"></div><div class="ambient ambient-three" aria-hidden="true"></div>
+  <header class="prototype-masthead"><a class="wordmark" href="?variant=A"><span class="brand-symbol" aria-hidden="true">s<span>↗</span></span> syncjetty<span class="wordmark-dot">.</span></a><span class="preview-tag">GLASS EXPLORATIONS <span> / </span> {{ demo() ? 'FICTIONAL DATA' : 'READ-ONLY' }}</span><button class="state-toggle" (click)="stateOpen.set(!stateOpen())" [attr.aria-expanded]="stateOpen()">{{ stateOpen() ? 'Hide' : 'Inspect' }} state ↗</button></header>
+  @if (error()) { <p class="error-banner" role="alert">Health unavailable or stale: {{ error() }}</p> }
+  @if (refreshing()) { <p class="loading" role="status">Refreshing account health…</p> }
+
+  @if (variant() === 'A') {
+    <div class="frosted-shell glass">
+      <aside class="sidebar">
+        <p class="overline">YOUR WORKSPACE</p>
+        <div class="nav-overview"><span aria-hidden="true">◫</span> All accounts <span class="count">{{ accounts().length }}</span></div>
+        <p class="overline account-label">CONNECTED ACCOUNTS</p>
+        @for (account of accounts(); track account.identity.id; let i = $index) {
+          <button class="account-nav" [class.active]="selected()?.identity.id === account.identity.id" (click)="select(account)"><span class="avatar" [class.mint]="i === 1" [class.rose]="i === 2">{{ account.identity.name.charAt(0) || account.identity.email.charAt(0) }}</span><span><strong>{{ account.identity.name || account.identity.email }}</strong><small>{{ account.work_offline ? 'Working offline' : account.pending_conflicts ? 'Needs attention' : 'Connected' }}</small></span><span class="nav-arrow">›</span></button>
+        }
+        <div class="sidebar-bottom"><span class="status-dot"></span> {{ demo() ? 'Preview environment' : 'Engine snapshot' }}<p>No changes are sent to your drives.</p></div>
+      </aside>
+      <main class="main-content">
+        <div class="page-heading"><div><p class="overline">A LITTLE CLARITY FOR YOUR CLOUD</p><h1>Your drives.<br><span>Room to breathe.</span></h1><p class="subheading">A clear view of what’s local, what’s pending, and what needs you.</p></div><span class="orb" aria-hidden="true">↗</span></div>
+        <div class="metrics"><div><span class="metric-icon">◫</span><strong>{{ accounts().length }}</strong><span>Connected accounts</span></div><div><span class="metric-icon">↥</span><strong>{{ totals().uploads }}</strong><span>Pending uploads</span></div><div><span class="metric-icon">◇</span><strong>{{ bytes(totals().protected) }}</strong><span>Protected in cache</span></div></div>
+        <div class="section-heading"><h2>Account workspace</h2><span>SELECT AN ACCOUNT ON THE LEFT</span></div>
+        <ng-container [ngTemplateOutlet]="detail" />
+      </main>
+    </div>
+  } @else if (variant() === 'B') {
+    <main class="command-deck">
+      <div class="deck-heading"><p class="overline">YOUR CLOUD, IN VIEW</p><h1>Everything in its place<span>.</span></h1><p class="subheading">{{ accounts().length }} accounts. One quiet workspace.</p></div>
+      <div class="deck-summary glass"><div><span class="status-dot"></span> {{ demo() ? 'Demo workspace' : 'Read-only workspace' }}</div><span>{{ totals().uploads }} awaiting upload</span><span>{{ totals().conflicts }} conflicts to review</span><span>{{ bytes(totals().protected) }} protected locally</span></div>
+      <div class="account-islands">@for (account of accounts(); track account.identity.id; let i = $index) {
+        <button class="account-island glass" [class.chosen]="selected()?.identity.id === account.identity.id" (click)="select(account)"><div class="island-top"><span class="avatar" [class.mint]="i === 1" [class.rose]="i === 2">{{ account.identity.name.charAt(0) || account.identity.email.charAt(0) }}</span><span class="chip" [class.warning]="account.pending_conflicts > 0">{{ account.work_offline ? 'Offline mode' : account.pending_conflicts ? 'Needs attention' : 'Connected' }}</span></div><h2>{{ account.identity.name || account.identity.email }}</h2><p>{{ account.identity.email }}</p><div class="island-count"><strong>{{ account.pending_uploads }}</strong><span>pending<br>uploads</span><span class="island-arrow">↗</span></div><div class="island-footer"><span>{{ mountLabel(account.mount) }}</span><span>{{ bytes(account.cache_storage.protected_bytes) }} protected</span></div></button>
+      }</div>
+      <section class="deck-detail glass"><ng-container [ngTemplateOutlet]="detail" /></section>
+    </main>
+  } @else {
+    <main class="focus-shell glass">
+      <section class="focus-queue"><p class="overline">ACCOUNT CONTROL</p><h1>Less noise.<br><span>More focus.</span></h1><p class="subheading">Keep every account in perspective.</p><div class="focus-count"><strong>{{ totals().conflicts + totals().uploads + totals().held }}</strong><span>pending items<br>across your accounts</span></div><h2>Your accounts <span>{{ accounts().length }}</span></h2>
+        @for (account of accounts(); track account.identity.id; let i = $index) {
+          <button class="focus-account" [class.active]="selected()?.identity.id === account.identity.id" (click)="select(account)"><span class="avatar" [class.mint]="i === 1" [class.rose]="i === 2">{{ account.identity.name.charAt(0) || account.identity.email.charAt(0) }}</span><span><strong>{{ account.identity.name || account.identity.email }}</strong><small>{{ account.identity.email }}</small></span><span class="queue-number">{{ account.pending_uploads + account.pending_conflicts + account.held_operations }}</span></button>
+        }
+        <p class="queue-note">Local saves awaiting upload are not yet cloud-complete.</p>
+      </section>
+      <section class="focus-detail"><div class="focus-topline"><span class="overline">SELECTED ACCOUNT</span><span class="chip">READ-ONLY PREVIEW</span></div><ng-container [ngTemplateOutlet]="detail" /></section>
+    </main>
+  }
+  <footer class="scene-footer"><span>THROWAWAY DESIGN EXPLORATION · NO DRIVE MUTATIONS</span><span>{{ variant() === 'A' ? '01 / Frosted workspace' : variant() === 'B' ? '02 / Floating command deck' : '03 / Focus split pane' }}</span></footer>
+  <section class="state-panel glass" [class.expanded]="stateOpen()" aria-label="Prototype state"><div><strong>Live prototype state</strong><span>{{ variant() }} · {{ demo() ? 'fictional sample accounts' : 'engine health' }} · {{ destination() }} · {{ selected()?.identity.email || 'no account' }} · memory only</span></div>@if (stateOpen()) { <pre>{{ snapshot() | json }}</pre> }</section>
+</div>
+<sj-prototype-switcher />
+
+<ng-template #detail>
+  @if (selected(); as account) {
+    <div class="detail-heading"><div><p class="overline">{{ account.work_offline ? 'OFFLINE WORKSPACE' : 'GOOGLE DRIVE' }}</p><h2>{{ account.identity.name || account.identity.email }}</h2><p>{{ account.identity.email }}</p></div><span class="chip" [class.warning]="account.pending_conflicts > 0">{{ account.needs_reconnect ? 'Reconnect needed' : account.pending_conflicts ? 'Needs attention' : 'Connected' }}</span></div>
+    <nav class="detail-tabs" aria-label="Account preview sections">@for (tab of destinations; track tab) { <button [class.selected]="destination() === tab" [attr.aria-current]="destination() === tab ? 'page' : null" (click)="destination.set(tab)">{{ tab }} @if (tab === 'Pending work') { <span>{{ account.pending_uploads + account.pending_conflicts + account.held_operations }}</span> }</button> }</nav>
+    @if (destination() === 'Overview') {
+      @if (account.pending_conflicts || account.needs_reconnect || account.errors.length || account.check_error || account.held_operations) { <div class="attention-panel"><span class="attention-icon">!</span><div><strong>{{ account.pending_conflicts ? account.pending_conflicts + ' conflict needs your review' : 'This account needs attention' }}</strong><p>{{ account.pending_conflicts ? 'Both versions are safe. Review the differences before choosing what to keep.' : account.needs_reconnect ? 'Google sign-in needs to be renewed.' : account.check_error || account.errors[0] || 'Some operations are held for review.' }}</p></div><button (click)="destination.set('Pending work')">Inspect →</button></div> }
+      <div class="health-rows"><div><span class="row-icon">◫</span><span><strong>Streamed drive</strong><small>{{ account.mount_path }}</small></span><span class="row-value">{{ mountLabel(account.mount) }}</span></div><div><span class="row-icon">↥</span><span><strong>Pending uploads</strong><small>{{ account.pending_uploads ? 'Saved locally, not yet cloud-complete' : 'No uploads currently queued' }}</small></span><span class="row-value">{{ account.pending_uploads }} files</span></div><div><span class="row-icon">◎</span><span><strong>Background activity</strong><small>Pause and networking are independent</small></span><span class="row-value">{{ account.paused ? 'Paused' : account.checking ? 'Checking metadata' : 'Idle' }} · {{ account.work_offline ? 'Offline' : 'Online' }}</span></div></div>
+    } @else if (destination() === 'Pending work') {
+      <div class="pending-summary"><div><strong>{{ account.pending_uploads }}</strong><span>Pending uploads</span></div><div><strong>{{ account.pending_conflicts }}</strong><span>Conflicts</span></div><div><strong>{{ account.held_operations }}</strong><span>Held operations</span></div></div><p class="detail-note">{{ account.pending_conflicts ? 'Conflicting local and Drive versions require an explicit choice. This preview does not resolve them.' : 'No conflicts reported for this account.' }}</p><p class="detail-note">Account-level counts only. No fictional filenames or version metadata are implied.</p>
+    } @else {
+      <div class="storage-heading"><div><p class="overline">LOCAL CACHE</p><strong>{{ bytes(Number(account.cache_storage.protected_bytes) + Number(account.cache_storage.evictable_bytes)) }} <small>/ {{ bytes(account.cache_storage.budget_bytes) }}</small></strong></div><span class="row-icon">◇</span></div><div class="storage-track"><span [style.width.%]="Math.min(100, Number(account.cache_storage.protected_bytes) / Number(account.cache_storage.budget_bytes) * 100)"></span></div><div class="storage-legend"><span><i></i>{{ bytes(account.cache_storage.protected_bytes) }} protected</span><span>{{ bytes(account.cache_storage.evictable_bytes) }} evictable</span></div><p class="detail-note">Protected storage includes pinned content and pending local work. Cache eviction never deletes cloud files.</p>
+    }
+    <p class="detail-footnote"><span class="status-dot"></span> {{ demo() ? 'Fictional snapshot' : 'Engine snapshot' }} · {{ account.identity.id }}<br>Successful metadata checks do not mean uploads are cloud-complete.</p>
+  } @else { <div class="empty-preview"><h2>{{ refreshing() ? 'Loading account health' : 'No accounts to display' }}</h2><p>{{ error() ? 'The engine could not provide account health.' : 'Connect an account in the production workspace. This preview does not activate accounts.' }}</p></div> }
+</ng-template>

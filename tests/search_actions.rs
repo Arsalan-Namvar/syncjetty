@@ -14,8 +14,8 @@ impl CredentialStore for Vault {
 #[derive(Default)]
 struct Provider { downloads: AtomicUsize, denied: AtomicBool }
 fn entry(id:&str)->Entry {
- let (name,mime)=match id {"folder"=>("folder","application/vnd.google-apps.folder"),"doc"=>("notes","application/vnd.google-apps.document"),"sheet"=>("budget","application/vnd.google-apps.spreadsheet"),"slides"=>("talk","application/vnd.google-apps.presentation"),"unsupported"=>("drawing","application/vnd.google-apps.drawing"),"cold"=>("cold.txt","text/plain"),_=>("shared.txt","text/plain")};
- Entry {id:id.into(),name:name.into(),mime_type:mime.into(),parents:vec!["root".into()],modified_time:None,size:Some("5".into()),version:Some("1".into()),content_revision:None,shortcut:None,access:Some(EntryAccess{shared_with_me:true,owners:vec!["owner@example.test".into()],can_edit:false,can_add_children:false})}
+ let (name,mime)=match id {"root"=>("My Drive","application/vnd.google-apps.folder"),"folder"=>("folder","application/vnd.google-apps.folder"),"doc"=>("notes","application/vnd.google-apps.document"),"sheet"=>("budget","application/vnd.google-apps.spreadsheet"),"slides"=>("talk","application/vnd.google-apps.presentation"),"unsupported"=>("drawing","application/vnd.google-apps.drawing"),"cold"=>("cold.txt","text/plain"),_=>("shared.txt","text/plain")};
+ Entry {id:id.into(),name:name.into(),mime_type:mime.into(),parents:if id=="root"{vec![]}else{vec!["root".into()]},modified_time:None,size:Some("5".into()),version:Some("1".into()),content_revision:None,shortcut:None,access:Some(EntryAccess{shared_with_me:true,owners:vec!["owner@example.test".into()],can_edit:false,can_add_children:false})}
 }
 #[async_trait]
 impl Drive for Provider {
@@ -26,6 +26,7 @@ impl Drive for Provider {
  async fn changes(&self,_:&Credentials,_:&str)->Result<ChangesPage,ProviderError>{Ok(ChangesPage{changes:vec![],next_page:None,new_start:Some("baseline".into())})}
  async fn list(&self,c:&Credentials,folder:&str,_:Option<&str>)->Result<Page,ProviderError>{assert_eq!(c.access_token,"account");Ok(Page{entries:if folder=="root" { ["file","cold","folder","doc","sheet","slides","unsupported"].into_iter().map(entry).collect() }else{vec![]},next_page:None,incomplete:false})}
  async fn native_document(&self,c:&Credentials,id:&str)->Result<Entry,ProviderError>{assert_eq!(c.access_token,"account");if self.denied.load(Ordering::SeqCst){Err(ProviderError::Unavailable)}else{Ok(entry(id))}}
+ async fn inspect(&self,c:&Credentials,id:&str)->Result<RemoteFile,ProviderError>{assert_eq!(c.access_token,"account");Ok(RemoteFile{entry:entry(id),revision:"etag-1".into(),can_edit:false,can_add_children:false})}
  async fn download(&self,c:&Credentials,e:&Entry,path:&std::path::Path)->Result<(),ProviderError>{assert_eq!(c.access_token,"account");assert_eq!(e.id,"file");self.downloads.fetch_add(1,Ordering::SeqCst);std::fs::write(path,b"hello").unwrap();Ok(())}
 }
 async fn action(engine:&Engine,reveal:bool,id:&str,success:bool){

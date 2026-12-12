@@ -1115,6 +1115,23 @@ impl Engine {
                 Err(_) => {}, // Missing/access-denied is uncertainty, never deletion evidence.
             }
         }
+        // Changes replay can be idle when only an ancestor's accessibility
+        // recovers. Retry previously unresolved shortcuts without requiring a
+        // separate user resolution action or a full directory enumeration.
+        let unresolved = {
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+            account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.entries.iter()
+                .filter(|entry| entry.is_shortcut() && account.shortcut_errors.contains_key(&entry.id)).cloned().collect::<Vec<_>>()
+        };
+        for entry in unresolved {
+            if !self.admit_shortcut_metadata(account_id, &credentials, &entry).await? {
+                let mut state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                discovery::invalidate_scope(account, &entry.id);
+                persist_discovery(&mut state)?;
+            }
+        }
         loop {
             let cursor = {
                 let state = self.0.state.lock().await;

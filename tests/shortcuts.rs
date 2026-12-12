@@ -35,6 +35,7 @@ struct Cloud {
     resolutions: Mutex<Vec<(String, String)>>,
     downloads: Mutex<Vec<(String, String)>>,
     mutations: Mutex<Vec<String>>,
+    changes: Mutex<Vec<MetadataChange>>,
     download_gate: Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 impl Cloud {
@@ -70,7 +71,7 @@ impl Cloud {
         let mut back = shortcut("folder-back", "back-to-parent", "shared-folder", FOLDER);
         back.parents = vec!["shared-folder".into()];
         items.insert(back.id.clone(), (RemoteFile { entry: back, revision: "etag-1".into(), can_edit: true, can_add_children: true }, vec![]));
-        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), offline: AtomicBool::new(false), deny_mutation: AtomicBool::new(false), uploads: AtomicUsize::new(0), resolutions: Mutex::new(vec![]), downloads: Mutex::new(vec![]), mutations: Mutex::new(vec![]), download_gate: Mutex::new(None) }
+        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), offline: AtomicBool::new(false), deny_mutation: AtomicBool::new(false), uploads: AtomicUsize::new(0), resolutions: Mutex::new(vec![]), downloads: Mutex::new(vec![]), mutations: Mutex::new(vec![]), changes: Mutex::new(vec![]), download_gate: Mutex::new(None) }
     }
     fn online(&self) -> Result<(), ProviderError> { if self.offline.load(Ordering::SeqCst) { Err(ProviderError::Unavailable) } else { Ok(()) } }
     fn accessible(credentials: &Credentials, id: &str) -> bool { if credentials.access_token == "account-a" { id != "other-only" && id != "root-b" && id != "inaccessible-ancestor" } else { id == "other-only" || id == "root-b" } }
@@ -88,7 +89,8 @@ impl Drive for Cloud {
     async fn changes(&self, c: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         self.online()?;
         let items = self.items.lock().unwrap();
-        let changes = ["new-team-child", "native-child"].into_iter().filter(|id| Self::accessible(c, id)).filter_map(|id| items.get(id).map(|(remote, _)| MetadataChange { id: id.into(), entry: Some(remote.entry.clone()), removed: false })).collect();
+        let mut changes: Vec<_> = ["new-team-child", "native-child"].into_iter().filter(|id| Self::accessible(c, id)).filter_map(|id| items.get(id).map(|(remote, _)| MetadataChange { id: id.into(), entry: Some(remote.entry.clone()), removed: false })).collect();
+        changes.extend(self.changes.lock().unwrap().iter().cloned());
         Ok(ChangesPage { changes, next_page: None, new_start: Some("cursor".into()) })
     }
     async fn list(&self, c: &Credentials, folder: &str, _: Option<&str>) -> Result<Page, ProviderError> {
@@ -744,5 +746,146 @@ async fn mounted_external_shortcuts_cannot_expose_files_or_recursive_descendants
     }).await.unwrap();
     assert!(cloud.downloads.lock().unwrap().iter().all(|(_, id)| id == "target" || id == "child"));
     assert!(cloud.mutations.lock().unwrap().is_empty());
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_only_move_revokes_shortcut_descendants_but_preserves_accepted_save() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let mount = temp.path().join("drive");
+    let cloud = scope_fixture();
+    let vault = Arc::new(Vault::default());
+    let engine = open(&database, &cloud, &vault);
+    let clean = entry("clean-child", "clean-external-descendant.bin", "shared-folder", "application/octet-stream");
+    cloud.items.lock().unwrap().insert(clean.id.clone(), (RemoteFile { entry: clean, revision: "etag-1".into(), can_edit: true, can_add_children: true }, PAYLOAD.to_vec()));
+    connected(&engine).await; mounted(&engine, &mount).await;
+    resolve(&engine, "folder-link").await.unwrap();
+    resolve(&engine, "chain-link").await.unwrap();
+    engine.command(Command::Browse { account_id: "account-a".into(), folder_id: "shared-folder".into(), more: false }).await.unwrap();
+    support::settled(&engine).await;
+    tokio::task::spawn_blocking({ let path = mount.join("folder-link/child-exact.bin"); move || assert_eq!(std::fs::read(path).unwrap(), PAYLOAD) }).await.unwrap();
+    engine.command(Command::SetOffline { account_id: "account-a".into(), offline: true }).await.unwrap();
+    tokio::task::spawn_blocking({ let path = mount.join("folder-link/child-exact.bin"); move || {
+        use std::io::Write;
+        assert_eq!(std::fs::read(&path).unwrap(), PAYLOAD);
+        let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        file.write_all(b"accepted child save\0\xff").unwrap(); file.sync_all().unwrap();
+    }}).await.unwrap();
+    {
+        let mut items = cloud.items.lock().unwrap();
+        let target = &mut items.get_mut("shared-folder").unwrap().0.entry;
+        target.parents = vec!["external-root".into()];
+        cloud.changes.lock().unwrap().push(MetadataChange { id: target.id.clone(), entry: Some(target.clone()), removed: false });
+        let target = &mut items.get_mut("target").unwrap().0.entry;
+        target.parents = vec!["external-root".into()];
+        cloud.changes.lock().unwrap().push(MetadataChange { id: target.id.clone(), entry: Some(target.clone()), removed: false });
+    }
+    let remote = cloud.items.lock().unwrap().clone();
+    engine.command(Command::SetOffline { account_id: "account-a".into(), offline: false }).await.unwrap();
+    engine.command(Command::Browse { account_id: "account-a".into(), folder_id: "root-a".into(), more: false }).await.unwrap();
+    let snapshot = support::settled(&engine).await;
+    assert!(snapshot.search_filenames("child-exact").entries.iter().all(|entry| !entry.can_open && !entry.can_reveal && !entry.can_pin), "target-only changes must revoke descendant search actions");
+    assert!(snapshot.search_filenames("clean-external-descendant").entries.is_empty(), "clean external descendants must leave usable inventory");
+    assert!(snapshot.search_filenames("folder-link").entries.iter().all(|entry| entry.entry_id != "folder-link"), "inbound shortcut must be omitted");
+    for id in ["file-link", "chain-link"] {
+        assert!(snapshot.search_filenames(id).entries.iter().all(|entry| entry.entry_id != id), "unlisted target-only change must revoke all inbound chain shortcuts");
+    }
+    assert!(account(&snapshot).uploads.iter().any(|upload| upload.entry_id == "child" && upload.state != UploadState::Uploaded));
+    assert!(account(&snapshot).conflicts.iter().any(|conflict| conflict.entry_id == "child"));
+    tokio::task::spawn_blocking({ let mount = mount.clone(); move || {
+        assert!(std::fs::read(mount.join("folder-link/child-exact.bin")).is_err());
+        assert!(std::fs::read(mount.join("chain-link")).is_err());
+        assert!(std::fs::read(mount.join(".syncjetty-targets/folder-link/child-exact.bin")).is_err());
+    }}).await.unwrap();
+    assert!(engine.shutdown().await); drop(engine);
+    let engine = open(&database, &cloud, &vault);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(account(&snapshot).uploads.iter().any(|upload| upload.entry_id == "child" && upload.state != UploadState::Uploaded));
+    assert!(account(&snapshot).conflicts.iter().any(|conflict| conflict.entry_id == "child"));
+    let review = engine.command(Command::ReviewDisconnect { account_id: "account-a".into() }).await.unwrap();
+    let token = review.disconnect_reviews.iter().find(|review| review.identity.id == "account-a").unwrap().revision.clone();
+    engine.command(Command::ExportDisconnect { account_id: "account-a".into(), review: token, destination: temp.path().join("export") }).await.unwrap();
+    let manifest: DisconnectManifest = serde_json::from_slice(&std::fs::read(temp.path().join("export/manifest.json")).unwrap()).unwrap();
+    let local = manifest.contents.iter().find(|copy| copy.entry.id == "child" && copy.role == "local pending contents").unwrap();
+    assert_eq!(std::fs::read(temp.path().join("export").join(&local.file)).unwrap(), b"accepted child save\0\xff");
+    assert_eq!(*cloud.items.lock().unwrap(), remote);
+    assert!(cloud.mutations.lock().unwrap().is_empty());
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn excluded_shortcut_change_preserves_unrelated_pinned_target_offline_after_restart() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
+    let cloud = scope_fixture(); let vault = Arc::new(Vault::default());
+    let engine = open(&database, &cloud, &vault);
+    connected(&engine).await; mounted(&engine, &mount).await;
+    pin(&engine, "file-link").await.unwrap(); available(&engine, "file-link").await;
+    {
+        let mut items = cloud.items.lock().unwrap();
+        let source = &mut items.get_mut("team-link").unwrap().0.entry;
+        source.shortcut.as_mut().unwrap().target_id = "external-file".into();
+        cloud.changes.lock().unwrap().push(MetadataChange { id: source.id.clone(), entry: Some(source.clone()), removed: false });
+    }
+    engine.command(Command::Browse { account_id: "account-a".into(), folder_id: "root-a".into(), more: false }).await.unwrap();
+    support::settled(&engine).await;
+    engine.command(Command::SetOffline { account_id: "account-a".into(), offline: true }).await.unwrap();
+    cloud.offline.store(true, Ordering::SeqCst);
+    tokio::task::spawn_blocking({ let path = mount.join("file-link"); move || assert_eq!(std::fs::read(path).unwrap(), PAYLOAD) }).await.unwrap();
+    assert!(engine.shutdown().await); drop(engine);
+    let engine = open(&database, &cloud, &vault);
+    engine.resume_mounts().await.unwrap(); wait(&engine, |snapshot| account(snapshot).mount == MountState::Mounted).await;
+    tokio::task::spawn_blocking(move || assert_eq!(std::fs::read(mount.join("file-link")).unwrap(), PAYLOAD)).await.unwrap();
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(matches!(pin_status(&snapshot, "file-link").unwrap().state, PinState::Available { .. }));
+    assert!(snapshot.search_filenames("team-link").entries.iter().all(|entry| entry.entry_id != "team-link"));
+    assert!(cloud.mutations.lock().unwrap().is_empty());
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_refresh_restores_shortcut_actions_after_ancestry_recovers() {
+    if std::env::var_os("SYNCJETTY_RECOVERY_CHILD").is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap(); let opener = root.path().join("xdg-open");
+        std::fs::write(&opener, "#!/bin/sh\ncat \"$1\" > \"$SYNCJETTY_RECOVERY_ROOT/opened\"\n").unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "discovery_refresh_restores_shortcut_actions_after_ancestry_recovers", "--nocapture"])
+            .env("SYNCJETTY_RECOVERY_CHILD", "1").env("SYNCJETTY_RECOVERY_ROOT", root.path())
+            .env("PATH", format!("{}:{}", root.path().display(), std::env::var("PATH").unwrap())).output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read(root.path().join("opened")).unwrap(), PAYLOAD);
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap(); let cloud = scope_fixture();
+    let vault = Arc::new(Vault::default()); let database = temp.path().join("state.sqlite");
+    let engine = open(&database, &cloud, &vault);
+    let snapshot = metadata_inventory(&engine, &temp.path().join("drive")).await;
+    wait(&engine, |snapshot| account(snapshot).mount == MountState::Mounted).await;
+    let found = snapshot.search_filenames("unknown-link");
+    assert!(!found.entries.iter().find(|entry| entry.entry_id == "unknown-link").unwrap().can_open);
+    let parent = entry("missing-ancestor", "Recovered parent", "root-a", FOLDER);
+    cloud.items.lock().unwrap().insert(parent.id.clone(), (RemoteFile { entry: parent, revision: "etag-1".into(), can_edit: true, can_add_children: true }, vec![]));
+    engine.command(Command::Browse { account_id: "account-a".into(), folder_id: "root-a".into(), more: false }).await.unwrap();
+    let snapshot = support::settled(&engine).await;
+    let found = snapshot.search_filenames("unknown-link");
+    let result = found.entries.iter().find(|entry| entry.entry_id == "unknown-link").unwrap();
+    assert!(result.can_open && result.can_reveal && result.can_pin, "successful automatic discovery verification must restore actions: {}", result.status);
+    assert!(!account(&snapshot).shortcut_errors.contains_key("unknown-link"));
+    engine.command(Command::Open { account_id: "account-a".into(), entry_id: "unknown-link".into() }).await.unwrap();
+    wait(&engine, |snapshot| snapshot.notice.as_ref().is_some_and(|notice| notice.starts_with("Open requested") && notice.contains("unknown-link"))).await;
+    pin(&engine, "unknown-link").await.unwrap(); available(&engine, "unknown-link").await;
+    engine.command(Command::SetOffline { account_id: "account-a".into(), offline: true }).await.unwrap();
+    cloud.offline.store(true, Ordering::SeqCst);
+    tokio::task::spawn_blocking({ let path = temp.path().join("drive/unknown-link"); move || assert_eq!(std::fs::read(path).unwrap(), PAYLOAD) }).await.unwrap();
+    assert!(engine.shutdown().await);
+    drop(engine);
+    let engine = open(&database, &cloud, &vault);
+    engine.resume_mounts().await.unwrap(); wait(&engine, |snapshot| account(snapshot).mount == MountState::Mounted).await;
+    tokio::task::spawn_blocking({ let path = temp.path().join("drive/unknown-link"); move || assert_eq!(std::fs::read(path).unwrap(), PAYLOAD) }).await.unwrap();
     assert!(engine.shutdown().await);
 }

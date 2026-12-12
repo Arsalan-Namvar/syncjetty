@@ -113,14 +113,6 @@ impl Drive for DriveFixture {
     }
     
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
-        if matches!(folder, "shared-edit" | "shared-read" | "shared-child" | "shared-read-child") {
-            let entries = if matches!(folder, "shared-child" | "shared-read-child") {
-                let mut entry = shared_entry("shared-file", "shared-note.txt", folder, false, false);
-                entry.mime_type = "text/plain".into();
-                vec![entry]
-            } else { vec![shared_entry(if folder == "shared-edit" { "shared-child" } else { "shared-read-child" }, "Shared nested", folder, folder == "shared-edit", false)] };
-            return Ok(Page { entries, next_page: None, incomplete: false });
-        }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let (id, name, mime, next) = if folder == "deep" { ("deep-first", "viewport-first.txt", "text/plain", None) }
             else if folder == "folder" { ("nested", "nested.txt", "text/plain", None) }

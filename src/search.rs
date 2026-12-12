@@ -17,8 +17,7 @@ impl Snapshot {
             let mut known = HashMap::new();
             for listing in &account.listings {
                 for entry in &listing.entries {
-                    let current = known.entry(entry.id.as_str()).or_insert((Some(listing), entry));
-                    if listing.folder_id == SHARED_FOLDER_ID { *current = (Some(listing), entry); }
+                    known.entry(entry.id.as_str()).or_insert((Some(listing), entry));
                 }
             }
             for entry in &account.shortcut_targets {
@@ -90,7 +89,6 @@ fn inventory_status(account: &Account) -> String {
     if account.needs_reconnect { status.push("Reconnect required; metadata may be stale".into()); }
     if account.checking { status.push("Checking metadata".into()); }
     if let Some(error) = &account.check_error { status.push(format!("Last check failed: {error}")); }
-    if let Some(error) = &account.shared_drive_error { status.push(format!("Shared Drives unavailable: {error}")); }
     let incomplete = account.listings.iter().filter(|listing| listing.state != Discovery::Complete || listing.incomplete || listing.replay_pending).count();
     status.push(format!("{} discovered directories; {incomplete} incomplete/failed", account.listings.len()));
     for listing in &account.listings {
@@ -117,13 +115,6 @@ fn location<'a>(account: &Account, id: &'a str, known: &HashMap<&str, (Option<&'
                 if let Some(reason) = account.shortcut_errors.get(&source.id) { hold = Some(reason.clone()); }
                 break;
             }
-        }
-        if folder == SHARED_FOLDER_ID { parts.push("Shared with you".into()); break; }
-        if folder == SHARED_DRIVES_ROOT { parts.push("Shared Drives".into()); break; }
-        if let Some(drive) = account.shared_drives.iter().find(|drive| drive.id == folder) {
-            parts.push(drive.name.clone()); parts.push("Shared Drives".into());
-            if !drive.available { hold = Some("Shared Drive unavailable; last-known metadata".into()); }
-            break;
         }
         if !visited.insert(folder) { hold = Some("Metadata path cycle; refresh before acting".into()); parts.push("Unknown location".into()); break; }
         let Some(&(parent_listing, parent)) = known.get(folder) else {

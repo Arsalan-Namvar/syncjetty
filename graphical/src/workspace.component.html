@@ -172,9 +172,9 @@
           }
           @if (route() === 'overview' && recoveryContext(); as context) {
             <section class="state-note" aria-label="Requested account recovery">
-              <p>{{ context.kind === 'download' ? 'Download recovery' : 'Shared Drive discovery recovery' }} · {{ account.identity.email }}</p>
+              <p>Download recovery · {{ account.identity.email }}</p>
               @if (context.entryId) { <p>Requested item: {{ context.entryId }}</p> }
-              <p>{{ context.kind === 'download' ? 'Open the item in your file manager to retry. Partial contents are not available.' : 'Use the Syncjetty TUI to retry Shared Drive discovery. Unavailable storage is not an empty drive or permission to delete.' }}</p>
+              <p>Open the item in your file manager to retry. Partial contents are not available.</p>
               <button mat-stroked-button (click)="openStorage()" [disabled]="actionBusy()">Open streamed storage in file manager</button>
             </section>
           }

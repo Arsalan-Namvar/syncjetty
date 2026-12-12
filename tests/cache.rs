@@ -172,10 +172,7 @@ impl Drive for Cloud {
         if let Some(error) = self.failures.lock().unwrap().get(&(id.into(), folder.into())).cloned() { return Err(error); }
         Ok(Page { entries: self.items.lock().unwrap().iter().filter(|((account, _), item)| account == id && item.file.entry.parents.iter().any(|parent| parent == folder)).map(|(_, item)| item.file.entry.clone()).collect(), next_page: None, incomplete: false })
     }
-    async fn list_shared(&self, c: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
-        self.id(c)?;
-        Ok(Page { entries: vec![], next_page: None, incomplete: false })
-    }
+    
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.id(c)?; Ok("baseline".into()) }
     async fn changes(&self, c: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         let id = self.id(c)?;

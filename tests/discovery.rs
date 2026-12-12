@@ -5,6 +5,50 @@ use discovery_support::*;
 use syncjetty::*;
 
 #[tokio::test]
+async fn external_shortcut_is_omitted_before_search_or_browsing() {
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    cloud.add("external", "External target");
+    cloud.add("link", "External shortcut");
+    {
+        let mut state = cloud.0.lock().unwrap();
+        state.items.get_mut("external").unwrap().metadata.entry.parents.clear();
+        let source = &mut state.items.get_mut("link").unwrap().metadata.entry;
+        source.mime_type = "application/vnd.google-apps.shortcut".into();
+        source.shortcut = Some(ShortcutDetails { target_id: "external".into(), target_mime_type: "application/octet-stream".into(), target_resource_key: None });
+    }
+    let engine = open(&temp.path().join("state"), &cloud);
+    connect_metadata(&engine, &temp.path().join("mount")).await;
+    let snapshot = browse(&engine, "root", false).await;
+    assert!(!ids(&snapshot, "root").iter().any(|id| id == "link"));
+    assert!(snapshot.search_filenames("External shortcut").entries.is_empty());
+    assert_eq!(cloud.item("external").bytes, ORIGINAL);
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test]
+async fn external_shared_change_cannot_create_a_searchable_or_browsable_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&temp.path().join("state"), &cloud);
+    connect_metadata(&engine, &temp.path().join("mount")).await;
+    browse(&engine, "root", false).await;
+    cloud.add("external", "External shared folder");
+    {
+        let mut state = cloud.0.lock().unwrap();
+        let item = state.items.get_mut("external").unwrap();
+        item.metadata.entry.mime_type = "application/vnd.google-apps.folder".into();
+        item.metadata.entry.parents.clear();
+        item.metadata.entry.access = Some(EntryAccess { shared_with_me: true, owners: vec!["Someone else".into()], can_edit: true, can_add_children: true });
+    }
+    let snapshot = browse(&engine, "root", false).await;
+    assert!(snapshot.search_filenames("External shared folder").entries.is_empty());
+    assert!(engine.command(Command::Browse { account_id: "alice".into(), folder_id: "external".into(), more: false }).await.is_err());
+    assert_eq!(cloud.item("external").metadata.entry.name, "External shared folder");
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test]
 async fn baseline_precedes_paginated_listing_and_replay_survives_page_failure_and_restart() {
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("state.sqlite");

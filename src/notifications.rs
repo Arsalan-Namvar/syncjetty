@@ -59,7 +59,6 @@ pub(crate) fn reconcile(snapshot: &mut Snapshot) {
         }
         for operation in &a.namespace_changes { if operation.error.is_some() { add("namespace", Some(&operation.entry_id), "A file operation is blocked. Review permissions or the pending operation; no completion is claimed."); } }
         if a.check_error.is_some() && !a.work_offline && !a.paused && !a.needs_reconnect { add("check", None, "Drive synchronization could not complete its check. Review account status and retry."); }
-        if a.shared_drive_error.is_some() { add("shared-drives", None, "Shared Drive discovery is blocked. Review account access; missing storage does not authorize deletion."); }
         for scope in a.discovery_holds.keys() { add("scope", Some(scope), "Storage access or discovery is uncertain. Pending work is held, not deleted."); }
         for listing in &a.listings { for entry in &listing.entries {
             if a.entry_name_problem(listing, entry).is_some() { add("name", Some(&entry.id), "A cloud name cannot be exposed safely. Review naming conflicts and permissions in this account."); }

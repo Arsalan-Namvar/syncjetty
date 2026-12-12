@@ -198,24 +198,6 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await tray('bob', 'Account settings');
   await page.getByRole('heading', { name: 'Account settings', exact: true }).waitFor();
   assert.equal(await page.locator('[data-selected-account-id]').getAttribute('data-selected-account-id'), 'bob');
-  // Shared Drive failures are account health, not an empty pending-work queue.
-  await external('marker', { name: 'fail-drives', value: true });
-  await external('discover-shared-drives', { id: 'bob' });
-  let sharedNotification;
-  await until('real shared drive notification', async () => {
-    sharedNotification = (await external('notifications')).find(item => item.summary.includes('bob@example.test') && item.body.includes('Shared Drive discovery is blocked'));
-    return !!sharedNotification;
-  });
-  const sharedBefore = account(await snapshot(), 'bob');
-  await external('notification-action', { notification: sharedNotification.id });
-  await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
-  assert.equal(await page.locator('[data-selected-account-id]').getAttribute('data-selected-account-id'), 'bob');
-  await text('Shared Drives:');
-  assert.deepEqual(account(await snapshot(), 'bob').conflicts, sharedBefore.conflicts);
-  assert.deepEqual(account(await snapshot(), 'bob').uploads, sharedBefore.uploads);
-  await external('marker', { name: 'fail-drives', value: false });
-  await external('discover-shared-drives', { id: 'bob' });
-  await until('explicit shared drive discovery recovery', async () => account(await snapshot(), 'bob').shared_drive_error === null);
   await button('Overview').click();
   await external('revoke', { id: 'bob' });
   await tray('bob', 'Reconnect Google — review account');

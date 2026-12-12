@@ -15,7 +15,7 @@ impl Drive for NamespaceCloud {
     async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { self.cloud.refresh(credentials).await }
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> { self.cloud.verify_scope(credentials, folder).await }
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list(credentials, folder, page).await }
-    async fn list_shared(&self, credentials: &Credentials, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list_shared(credentials, page).await }
+    
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> { self.cloud.start_changes(credentials).await }
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> { self.cloud.changes(credentials, cursor).await }
     async fn inspect(&self, credentials: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> { if id.starts_with("reserved-") && self.block_reserved.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); } self.cloud.inspect(credentials, id).await }

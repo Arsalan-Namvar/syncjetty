@@ -24,12 +24,7 @@ def stable_snapshot(snapshot):
     stable = deepcopy(snapshot)
     stable.pop("notice", None)
     for account in stable["accounts"]:
-        account.pop("shared_drive_check", None)
         account.pop("last_successful_check", None)
-        for drive in account.get("shared_drives", []):
-            drive.pop("last_success", None)
-        if "shared_drives" in account:
-            account["shared_drives"].sort(key=lambda drive: drive["id"])
         if "shortcut_targets" in account:
             account["shortcut_targets"].sort(key=lambda target: target["id"])
         if "pinned_shortcuts" in account:
@@ -241,7 +236,7 @@ def public_snapshot(raw):
         boolean(removal["credentials_removed"])
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "paused", "checking", "last_successful_check", "check_error", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "shared_drives", "shared_drive_check", "shared_drive_error", "change_scopes", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
+               ("work_offline", "paused", "checking", "last_successful_check", "check_error", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
         public_identity(account["identity"])
         text(account["mount_path"])
         if type(account["cache_bytes"]) is not int or account["cache_bytes"] < 0:
@@ -297,17 +292,6 @@ def public_snapshot(raw):
         for identifier, reason in shortcut_errors.items():
             text(identifier)
             text(reason)
-        text(account.get("shared_drive_error"), nullable=True)
-        if account.get("shared_drive_check") is not None:
-            natural(account["shared_drive_check"])
-        for drive in sequence(account.get("shared_drives", [])):
-            fields(drive, ("id", "name", "available", "last_success", "error"))
-            text(drive["id"])
-            text(drive["name"])
-            boolean(drive["available"])
-            text(drive["error"], nullable=True)
-            if drive["last_success"] is not None:
-                natural(drive["last_success"])
         holds = account.get("discovery_holds", {})
         if not isinstance(holds, dict):
             raise ValueError("invalid discovery holds")

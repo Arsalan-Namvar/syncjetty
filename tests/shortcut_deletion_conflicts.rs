@@ -67,7 +67,7 @@ impl Drive for Cloud {
     async fn list(&self, _: &Credentials, parent: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         Ok(Page { entries: self.items.lock().unwrap().values().filter(|(remote, _)| remote.entry.parents.iter().any(|id| id == parent)).map(|(remote, _)| remote.entry.clone()).collect(), next_page: None, incomplete: false })
     }
-    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> { Ok(Page { entries: vec![], next_page: None, incomplete: false }) }
+    
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("cursor".into()) }
     async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("cursor".into()) }) }
     async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {

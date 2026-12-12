@@ -17,16 +17,16 @@ struct PermissionCloud {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Scope { MyDrive, SharedFolder, SharedDrive }
+enum Scope { MyDrive, OtherOwnedFolder, SharedWithOthersFolder }
 impl Scope {
     fn root(self) -> &'static str {
-        match self { Self::MyDrive => "root", Self::SharedFolder => "shared", Self::SharedDrive => "team" }
+        match self { Self::MyDrive => "root", Self::OtherOwnedFolder => "shared", Self::SharedWithOthersFolder => "team" }
     }
     fn path(self) -> &'static str {
-        match self { Self::MyDrive => "existing.bin", Self::SharedFolder => "Shared with you/Shared folder/existing.bin", Self::SharedDrive => "Shared Drives/Team [team]/existing.bin" }
+        match self { Self::MyDrive => "existing.bin", Self::OtherOwnedFolder => "Other-owned folder/existing.bin", Self::SharedWithOthersFolder => "Shared folder/existing.bin" }
     }
 }
-const SCOPES: [Scope; 3] = [Scope::MyDrive, Scope::SharedFolder, Scope::SharedDrive];
+const SCOPES: [Scope; 3] = [Scope::MyDrive, Scope::OtherOwnedFolder, Scope::SharedWithOthersFolder];
 
 impl PermissionCloud {
     fn new(scope: Scope) -> Arc<Self> {
@@ -34,8 +34,8 @@ impl PermissionCloud {
         {
             let mut state = cloud.0.lock().unwrap();
             if scope.root() != "root" {
-                let mut root = entry(scope.root(), if matches!(scope, Scope::SharedFolder) { "Shared folder" } else { "Team" }, "", true);
-                root.access = Some(EntryAccess { shared_with_me: matches!(scope, Scope::SharedFolder), owners: vec!["owner@example.test".into()], can_edit: true, can_add_children: true });
+                let mut root = entry(scope.root(), if matches!(scope, Scope::OtherOwnedFolder) { "Other-owned folder" } else { "Shared folder" }, "root", true);
+                root.access = Some(EntryAccess { shared_with_me: matches!(scope, Scope::OtherOwnedFolder), owners: vec!["owner@example.test".into()], can_edit: true, can_add_children: true });
                 state.items.insert(root.id.clone(), Item { metadata: RemoteFile { entry: root, revision: "etag-root".into(), can_edit: true, can_add_children: true }, bytes: vec![] });
             }
             for id in ["existing", "safe", "folder"] {
@@ -68,16 +68,13 @@ impl Drive for PermissionCloud {
     async fn refresh(&self, credentials: &Credentials) -> Result<Credentials, ProviderError> { self.cloud.refresh(credentials).await }
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> { self.check(folder)?; self.cloud.verify_scope(credentials, folder).await }
     async fn list(&self, credentials: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> { self.check(folder)?; self.cloud.list(credentials, folder, page).await }
-    async fn list_shared(&self, credentials: &Credentials, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list_shared(credentials, page).await }
-    async fn shared_drives(&self, _: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
-        let drives = self.cloud.0.lock().unwrap().items.contains_key("team").then(|| SharedDrive { id: "team".into(), name: "Team".into(), available: true, last_success: None, error: None }).into_iter().collect();
-        Ok(SharedDrivesPage { drives, next_page: None })
-    }
-    async fn list_in_drive(&self, credentials: &Credentials, folder: &str, page: Option<&str>, _: Option<&str>) -> Result<Page, ProviderError> { self.list(credentials, folder, page).await }
+    
+    
+    
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> { self.cloud.start_changes(credentials).await }
-    async fn start_drive_changes(&self, credentials: &Credentials, _: Option<&str>) -> Result<String, ProviderError> { self.start_changes(credentials).await }
+    
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> { self.cloud.changes(credentials, cursor).await }
-    async fn drive_changes(&self, credentials: &Credentials, cursor: &str, _: Option<&str>) -> Result<ChangesPage, ProviderError> { self.changes(credentials, cursor).await }
+    
     async fn inspect(&self, credentials: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> { self.check(id)?; self.cloud.inspect(credentials, id).await }
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> { self.check(&entry.id)?; self.cloud.download(credentials, entry, destination).await }
     async fn reserve_id(&self, credentials: &Credentials) -> Result<String, ProviderError> { self.cloud.reserve_id(credentials).await }
@@ -116,8 +113,6 @@ async fn setup(engine: &Engine, mount: &Path, scope: Scope, fuse: bool) {
     connect_metadata(engine, mount).await;
     if fuse { mounted(engine).await; }
     browse(engine, "root", false).await;
-    if matches!(scope, Scope::SharedFolder) { browse(engine, SHARED_FOLDER_ID, false).await; }
-    if matches!(scope, Scope::SharedDrive) { browse(engine, SHARED_DRIVES_ROOT, false).await; }
     if scope.root() != "root" { browse(engine, scope.root(), false).await; }
     browse(engine, "folder", false).await;
 }
@@ -372,11 +367,11 @@ async fn accepted_save_and_remote_edit_remain_conflicting_after_write_permission
 async fn accepted_upload_visibility_loss_survives_restart_without_inventing_a_conflict() {
     if !fuse_enabled() { return; }
     let temp = tempfile::tempdir().unwrap();
-    let cloud = PermissionCloud::new(Scope::SharedFolder);
+    let cloud = PermissionCloud::new(Scope::OtherOwnedFolder);
     let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
     let engine = open_engine(&database, &cloud);
-    setup(&engine, &mount, Scope::SharedFolder, true).await;
-    let path = mount.join(Scope::SharedFolder.path()); assert_eq!(read(path.clone()).await, ORIGINAL);
+    setup(&engine, &mount, Scope::OtherOwnedFolder, true).await;
+    let path = mount.join(Scope::OtherOwnedFolder.path()); assert_eq!(read(path.clone()).await, ORIGINAL);
     offline(&engine, true).await; save(path.clone(), LOCAL).await;
     cloud.error("existing", Some(ProviderError::NotFound));
     offline(&engine, false).await; sync(&engine).await;

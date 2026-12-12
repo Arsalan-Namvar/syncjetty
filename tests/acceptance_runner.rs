@@ -84,8 +84,6 @@ fn account_snapshot() -> Snapshot {
             }],
             remote_files: vec![remote.clone()],
             discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],
-            shared_drives: vec![], shared_drive_check: None, shared_drive_error: None,
-            change_scopes: Default::default(),
             cache_usage: syncjetty::CacheUsage { evictable_bytes: 10, protected_bytes: 20, reclaimable_bytes: 5 },
             cache_access: [("cached-content".into(), 7)].into_iter().collect(),
             shortcut_targets: vec![], shortcut_errors: Default::default(), pinned_shortcuts: vec![],

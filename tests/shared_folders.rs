@@ -8,8 +8,8 @@ fn shared_cloud() -> std::sync::Arc<Cloud> {
     let cloud = Cloud::new();
     let mut state = cloud.0.lock().unwrap();
     for (id, name, parent, folder, writable) in [
-        ("shared-write", "Editor folder", "inaccessible-owner-parent", true, true),
-        ("shared-read", "Reader folder", "inaccessible-owner-parent", true, false),
+        ("shared-write", "Editor folder", "root", true, true),
+        ("shared-read", "Reader folder", "root", true, false),
         ("edit-file", "edit.bin", "shared-write", false, true),
         ("read-file", "read.bin", "shared-read", false, false),
     ] {
@@ -28,13 +28,12 @@ async fn shared_identity_permissions_and_real_parents_survive_restart_without_do
     let db = temp.path().join("state.db");
     let cloud = shared_cloud();
     let engine = open(&db, &cloud); connect_metadata(&engine, &mount).await;
-    let root = browse(&engine, "root", false).await;
-    assert!(!listing(&root, "root").entries.iter().any(Entry::is_shared_root));
-    let snapshot = browse(&engine, SHARED_FOLDER_ID, false).await;
-    assert_eq!(ids(&snapshot, SHARED_FOLDER_ID), ["shared-read", "shared-write"]);
+    let snapshot = browse(&engine, "root", false).await;
+    assert!(ids(&snapshot, "root").contains(&"shared-read".into()));
+    assert!(ids(&snapshot, "root").contains(&"shared-write".into()));
     assert!(snapshot.accounts[0].downloads.is_empty());
-    for folder in &listing(&snapshot, SHARED_FOLDER_ID).entries {
-        assert_eq!(folder.parents, ["inaccessible-owner-parent"]);
+    for folder in listing(&snapshot, "root").entries.iter().filter(|entry| entry.id.starts_with("shared-")) {
+        assert_eq!(folder.parents, ["root"]);
         assert_eq!(folder.access.as_ref().unwrap().owners, ["owner@example.test"]);
     }
     let read = browse(&engine, "shared-read", false).await;
@@ -44,7 +43,8 @@ async fn shared_identity_permissions_and_real_parents_survive_restart_without_do
     assert!(engine.shutdown().await); drop(engine);
     let restarted = open(&db, &cloud);
     let durable = restarted.command(Command::Snapshot).await.unwrap();
-    assert_eq!(ids(&durable, SHARED_FOLDER_ID), ["shared-read", "shared-write"]);
+    assert!(ids(&durable, "root").contains(&"shared-read".into()));
+    assert!(ids(&durable, "root").contains(&"shared-write".into()));
     assert_eq!(ids(&durable, "shared-read"), ["read-file"]);
     assert!(durable.accounts[0].downloads.is_empty());
 }
@@ -56,14 +56,14 @@ async fn real_mount_reads_read_only_shared_bytes_and_syncs_only_authorized_edits
     let mount = temp.path().join("drive"); std::fs::create_dir(&mount).unwrap();
     let cloud = shared_cloud(); let engine = open(&temp.path().join("state.db"), &cloud);
     connect(&engine).await; activate(&engine, &mount).await;
-    let reader = mount.join("Shared with you/Reader folder/read.bin");
+    let reader = mount.join("Reader folder/read.bin");
     assert_eq!(read(reader.clone()).await, ORIGINAL);
     let read_dir = reader.parent().unwrap().to_path_buf();
     tokio::task::spawn_blocking(move || {
         assert_eq!(std::fs::OpenOptions::new().write(true).open(reader).unwrap_err().raw_os_error(), Some(libc::EACCES));
         assert_eq!(std::fs::write(read_dir.join("forbidden.bin"), b"denied").unwrap_err().raw_os_error(), Some(libc::EACCES));
     }).await.unwrap();
-    let editor = mount.join("Shared with you/Editor folder/edit.bin");
+    let editor = mount.join("Editor folder/edit.bin");
     assert_eq!(read(editor.clone()).await, ORIGINAL);
     cloud.0.lock().unwrap().inspections_unavailable = true;
     cloud.0.lock().unwrap().changes_error = Some(ProviderError::Unavailable);
@@ -78,7 +78,7 @@ async fn real_mount_reads_read_only_shared_bytes_and_syncs_only_authorized_edits
     wait_for(&engine, |s| s.accounts[0].uploads.iter().any(|u| u.entry_id == "edit-file" && matches!(u.state, UploadState::Uploaded))).await;
     assert_eq!(cloud.item("edit-file").bytes, LOCAL);
     assert_eq!(cloud.item("read-file").bytes, ORIGINAL);
-    assert_eq!(cloud.item("shared-write").metadata.entry.parents, ["inaccessible-owner-parent"]);
+    assert_eq!(cloud.item("shared-write").metadata.entry.parents, ["root"]);
     assert_eq!(read(editor).await, LOCAL);
     assert!(engine.shutdown().await);
 }
@@ -90,12 +90,12 @@ async fn revoked_shared_folder_retains_acknowledged_local_work_and_cached_reads_
     let mount = temp.path().join("drive"); std::fs::create_dir(&mount).unwrap();
     let db = temp.path().join("state.db"); let cloud = shared_cloud();
     let engine = open(&db, &cloud); connect(&engine).await; activate(&engine, &mount).await;
-    let path = mount.join("Shared with you/Editor folder/edit.bin");
+    let path = mount.join("Editor folder/edit.bin");
     assert_eq!(read(path.clone()).await, ORIGINAL);
     cloud.0.lock().unwrap().uploads_unavailable = true;
     save(path.clone(), LOCAL).await;
     cloud.remove("shared-write", false);
-    let lost = browse(&engine, SHARED_FOLDER_ID, false).await;
+    let lost = browse(&engine, "root", false).await;
     assert!(lost.accounts[0].discovery_holds.contains_key("shared-write"));
     assert!(lost.accounts[0].pending_deletions.is_empty());
     assert!(lost.accounts[0].uploads.iter().any(|upload| upload.entry_id == "edit-file" && !matches!(upload.state, UploadState::Uploaded)));
@@ -118,11 +118,11 @@ async fn shared_remote_moves_preserve_cached_identity_and_concurrent_edits_hold_
     let mount = temp.path().join("drive"); std::fs::create_dir(&mount).unwrap();
     let db = temp.path().join("state.db"); let cloud = shared_cloud();
     let engine = open(&db, &cloud); connect(&engine).await; activate(&engine, &mount).await;
-    let old = mount.join("Shared with you/Editor folder/edit.bin");
+    let old = mount.join("Editor folder/edit.bin");
     assert_eq!(read(old.clone()).await, ORIGINAL);
-    cloud.move_to("shared-write", "Renamed editor", "different-inaccessible-parent");
-    browse(&engine, SHARED_FOLDER_ID, false).await;
-    let path = mount.join("Shared with you/Renamed editor/edit.bin");
+    cloud.move_to("shared-write", "Renamed editor", "root");
+    browse(&engine, "root", false).await;
+    let path = mount.join("Renamed editor/edit.bin");
     cloud.0.lock().unwrap().downloads_unavailable = true;
     assert_eq!(read(path.clone()).await, ORIGINAL);
     cloud.0.lock().unwrap().uploads_unavailable = true;
@@ -155,8 +155,8 @@ async fn shared_offline_saves_and_creates_survive_restart_without_bypassing_onli
     let mount = temp.path().join("drive"); std::fs::create_dir(&mount).unwrap();
     let db = temp.path().join("state.db"); let cloud = shared_cloud();
     let engine = open(&db, &cloud); connect(&engine).await; activate(&engine, &mount).await;
-    let editor = mount.join("Shared with you/Editor folder/edit.bin");
-    let created = mount.join("Shared with you/Editor folder/offline.bin");
+    let editor = mount.join("Editor folder/edit.bin");
+    let created = mount.join("Editor folder/offline.bin");
     assert_eq!(read(editor.clone()).await, ORIGINAL);
     engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
     save(editor.clone(), LOCAL).await;
@@ -183,7 +183,7 @@ async fn shared_offline_saves_and_creates_survive_restart_without_bypassing_onli
     let created = uploaded.accounts[0].uploads.iter().find(|upload| upload.entry.name == "offline.bin").unwrap();
     assert_eq!(cloud.item(created.remote_id.as_deref().unwrap()).bytes, REMOTE);
     cloud.0.lock().unwrap().items.get_mut("shared-write").unwrap().metadata.can_add_children = false;
-    let denied = mount.join("Shared with you/Editor folder/denied.bin");
+    let denied = mount.join("Editor folder/denied.bin");
     tokio::task::spawn_blocking(move || {
         assert_eq!(std::fs::write(denied, b"not authorized").unwrap_err().raw_os_error(), Some(libc::EACCES));
     }).await.unwrap();

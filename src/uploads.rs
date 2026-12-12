@@ -132,22 +132,17 @@ impl Engine {
     pub(crate) async fn filesystem_entry(&self, account: &str, entry: &str) -> Result<Entry, i32> {
         let state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account).ok_or(libc::ENOENT)?;
-        if entry == SHARED_DRIVES_ROOT { return Ok(shared_drives::folder_entry(entry, &shared_drives::shared_drives_basename(account), &account.identity.root_id)); }
         if entry == shortcuts::PORTAL_ID { return Ok(shortcuts::portal_entry(&account.identity.root_id)); }
         if namespace::hidden(account, entry) { return Err(libc::ENOENT); }
-        if entry == SHARED_FOLDER_ID { return Ok(discovery::shared_section(&account.identity.root_id)); }
         if let Some(entry) = account.namespace_changes.iter().find(|change| change.entry_id == entry).and_then(|change| change.desired.clone()) { return Ok(entry); }
         account.uploads.iter().find(|u| u.entry_id == entry && !matches!(u.state, UploadState::Uploaded)).map(|u| u.entry.clone())
             .or_else(|| account.listings.iter().flat_map(|l| &l.entries).chain(&account.shortcut_targets).find(|e| e.id == entry).cloned()).ok_or(libc::ENOENT)
     }
 
     pub(super) async fn write_permission(&self, account_id: &str, entry_id: &str, folder: bool) -> Result<Option<RemoteFile>, i32> {
-        if entry_id == SHARED_FOLDER_ID { return Err(libc::EACCES); }
         let (remote_id, reviewed_version, baseline, known_remote) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
-            if entry_id == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
-            if shared_drives::containing_drive(account, entry_id).is_some_and(|drive| !drive.available) { return Err(libc::EACCES); }
             if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id)
                 .and_then(|entry| entry.access.as_ref()).is_some_and(|access| if folder { !access.can_add_children } else { !access.can_edit }) { return Err(libc::EACCES); }
             let upload = account.uploads.iter().find(|u| u.entry_id == entry_id);
@@ -203,16 +198,10 @@ impl Engine {
         let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err(libc::EINVAL); }
         if parent == shortcuts::PORTAL_ID || name == shortcuts::PORTAL_NAME { return Err(libc::EOPNOTSUPP); }
-        if parent == SHARED_DRIVES_ROOT { return Err(libc::EOPNOTSUPP); }
-        {
-            let state = self.0.state.lock().await;
-            if parent == SHARED_FOLDER_ID || (name == "Shared with you" && state.snapshot.accounts.iter().any(|account| account.identity.id == account_id && account.identity.root_id == parent)) { return Err(libc::EACCES); }
-        }
         self.filesystem_listing(account_id, parent).await.map_err(filesystem_errno)?;
         {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).ok_or(libc::ENOENT)?;
-            if parent == account.identity.root_id && name == shared_drives::shared_drives_basename(account) { return Err(libc::EOPNOTSUPP); }
             let listing = account.listings.iter().find(|l| l.folder_id == parent).ok_or(libc::EIO)?;
             if listing.entries.iter().any(|entry| entry.name == name) { return Err(libc::EEXIST); }
         }
@@ -284,7 +273,6 @@ impl Engine {
         if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|known| known.id == entry)
             .and_then(|known| known.access.as_ref()).is_some_and(|access| !access.can_edit) { return Err(libc::EACCES); }
         if account.conflicts.iter().any(|c| c.entry_id == entry) { return Err(libc::EBUSY); }
-        if shared_drives::containing_drive(account, entry).is_some_and(|drive| !drive.available) { return Err(libc::EACCES); }
         let remote_id = remote_entry_id(account, entry).unwrap_or(entry);
         if account.remote_files.iter().any(|r| r.entry.id == remote_id && !r.can_edit) { return Err(libc::EACCES); }
         if account.uploads.iter().any(|u| u.entry_id == entry && u.write_denied) { return Err(libc::EACCES); }
@@ -397,6 +385,7 @@ impl Engine {
                 parent.remote_id.clone().context("Parent identity unavailable")?
             } else { upload.parent_id.clone() }
         };
+        self.verify_conflict_ancestry(account_id, &credentials, &parent).await?;
         if upload.baseline.is_none() && upload.write_denied {
             let remote = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &parent)).await?;
             let mut state = self.0.state.lock().await;
@@ -419,6 +408,7 @@ impl Engine {
         let remote_id = upload.remote_id.clone().context("Missing remote identity")?;
         let expected = match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_id)).await {
             Ok(remote) => {
+                self.require_my_drive_entry(account_id, &credentials, &remote.entry).await?;
                 {
                     let mut state = self.0.state.lock().await;
                     let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Missing account")?;

@@ -1,14 +1,5 @@
 use super::*;
 
-pub(super) fn shared_section(root: &str) -> Entry {
-    Entry { shortcut: None, id: SHARED_FOLDER_ID.into(), name: "Shared with you".into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![root.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
-}
-
-pub(super) fn in_shared_scope(account: &Account, id: &str) -> bool {
-    account.shortcut_targets.iter().filter(|entry| entry.is_folder()).any(|entry| entry.id == id || affected_entries(account, &entry.id).contains(id))
-        || id == SHARED_FOLDER_ID || account.listings.iter().find(|listing| listing.folder_id == SHARED_FOLDER_ID)
-            .is_some_and(|listing| listing.entries.iter().any(|entry| affected_entries(account, &entry.id).contains(id)))
-}
 
 // Checksums identify bytes; Drive's version/ETag also changes for names and permissions.
 pub(super) fn same_content(left: &Entry, right: &Entry) -> bool {
@@ -99,7 +90,6 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
 }
 
 pub(crate) fn scope_held(account: &Account, id: &str) -> bool {
-    if shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available || account.shared_drive_error.is_some()) { return true; }
     let held = account.discovery_holds.keys().map(|held| mount_entry_id(account, held))
         .chain(account.listings.iter().filter(|listing| listing.incomplete).map(|listing| listing.folder_id.as_str()))
         .collect::<HashSet<_>>();
@@ -154,7 +144,6 @@ fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
         listing.entries.retain(|entry| !affected.contains(&entry.id));
     }
     account.listings.retain(|listing| !affected.contains(&listing.folder_id));
-    account.change_scopes.retain(|folder, _| !affected.contains(folder));
     account.downloads.retain(|download| !affected.contains(&download.entry_id));
     let remote_ids = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id)).filter_map(|upload| upload.remote_id.clone()).collect::<HashSet<_>>();
     account.remote_files.retain(|remote| !affected.contains(&remote.entry.id) && !remote_ids.contains(&remote.entry.id));
@@ -165,22 +154,15 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
     // An idle changes page cannot alter namespace or local deletion visibility.
     // Avoid rebuilding every folder's name indexes on each idle poll.
     if changes.is_empty() { return; }
-    // A membership event anywhere in a page invalidates destructive authority
-    // for its whole scope, even when file events precede it in provider order.
-    for change in &changes {
-        if change.removed && account.shared_drives.iter().any(|drive| drive.id == change.id) {
-            account.discovery_holds.insert(change.id.clone(), "Shared Drive root unavailable or membership changed; local data retained".into());
-        }
-    }
     for change in changes {
         let id = mount_entry_id(account, &change.id).to_owned();
         let known = account.listings.iter().any(|listing| listing.folder_id == id || listing.entries.iter().any(|entry| entry.id == id));
         if change.removed {
-            if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == id || affected_entries(account, &listing.folder_id).contains(&id))) || shared_drives::containing_drive(account, &id).is_some_and(|drive| !drive.available || account.shared_drive_error.is_some()) {
+            if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == id || affected_entries(account, &listing.folder_id).contains(&id))) {
                 account.discovery_holds.insert(id, "Incomplete or unavailable inventory cannot confirm destructive changes; retry complete discovery".into());
                 continue;
             }
-            if id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == id) {
+            if id == account.identity.root_id {
                 account.discovery_holds.insert(id, "Storage root disappeared or access was lost; data retained, reconnect or restore access".into());
             } else if known {
                 if change.entry.is_some() {
@@ -195,10 +177,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
             continue;
         }
         let Some(mut entry) = change.entry else { continue; };
-        if id == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == id) { continue; }
-        if entry.is_shared_root() && !account.listings.iter().any(|listing| listing.folder_id == SHARED_FOLDER_ID) {
-            account.listings.push(Listing { folder_id: SHARED_FOLDER_ID.into(), entries: vec![], state: Discovery::NotStarted, next_page: None, last_success: None, incomplete: false, change_cursor: None, retry_cursor: None, replay_pending: false, namespace_verified: false, duplicate_names: Default::default(), verified_names: Default::default(), represented_collisions: Default::default() });
-        }
+        if id == account.identity.root_id { continue; }
         if !account.listings.iter().any(|listing| listing.folder_id == id && listing.incomplete) {
             account.discovery_holds.remove(&id);
         }
@@ -213,11 +192,9 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
                 }
             }
         }
-        // Only identities reachable from this account's streamed root enter its namespace.
-        let in_scope = entry.is_shared_root() || entry.parents.iter().any(|parent| {
-            let local = mount_entry_id(account, parent);
-            local == account.identity.root_id || account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|entry| entry.id == local && entry.is_folder())
-        });
+        // resolve_change_ancestry proved placement; inspected ancestors remain
+        // evidence only, not additional browsable inventory roots.
+        let in_scope = !outside.contains(&change.id);
         if !in_scope {
             if let Some(upload) = account.uploads.iter().find(|upload| upload.entry_id == id && !matches!(upload.state, UploadState::Uploaded)
                 && upload.baseline.as_ref().is_some_and(|baseline| baseline.entry.content_revision.is_none() && !same_upload_metadata(&baseline.entry, &entry))) {
@@ -226,6 +203,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
             }
             if known && outside.contains(&id) && !scope_held(account, &id) {
                 remove_observed_entry(account, &id, "Drive move outside streamed scope versus local edit; pending upload retained for review");
+                account.discovery_holds.insert(id.clone(), "Item left My Drive; pending local work retained, external access withheld".into());
             } else if known {
                 account.discovery_holds.insert(id, "Drive placement is uncertain; local data retained until ancestry is accessible".into());
             }
@@ -234,7 +212,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
         reconcile_observed_entry(account, &mut entry);
         // A moved item disappears from the old parent without changing identity.
         for listing in &mut account.listings {
-            if entry.parents.contains(&listing.folder_id) || (listing.folder_id == SHARED_FOLDER_ID && entry.is_shared_root()) {
+            if entry.parents.contains(&listing.folder_id) {
                 merge_entries(&mut listing.entries, vec![entry.clone()]);
             } else {
                 listing.entries.retain(|known| known.id != entry.id);
@@ -247,51 +225,76 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
 }
 
 impl Engine {
-    pub(super) async fn resolve_change_ancestry(&self, account_id: &str, credentials: &Credentials, changes: Vec<MetadataChange>) -> Result<(Vec<MetadataChange>, HashSet<String>), ProviderError> {
-        let (root, mut known) = {
-            let state = self.0.state.lock().await;
-            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-            (account.identity.root_id.clone(), account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).filter(|entry| entry.is_folder()).map(|entry| remote_entry_id(account, &entry.id).unwrap_or(&entry.id).to_owned()).collect::<HashSet<_>>())
-        };
-        known.insert(root);
-        {
-            let state = self.0.state.lock().await;
-            if let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id) {
-                known.extend(account.shared_drives.iter().map(|drive| drive.id.clone()));
+    pub(super) async fn require_my_drive_entry(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<(), ProviderError> {
+        if self.my_drive_ancestry(account_id, credentials, entry).await?.is_none() {
+            return Err(ProviderError::Configuration("Item is outside this account's My Drive; local work retained".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn admit_shortcut_metadata(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<bool, ProviderError> {
+        if !entry.is_shortcut() { return Ok(true); }
+        match self.shortcut_in_my_drive(account_id, credentials, entry).await {
+            Ok(supported) => Ok(supported),
+            Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => Err(error),
+            Err(error) => {
+                let mut state = self.0.state.lock().await;
+                let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                account.shortcut_errors.insert(entry.id.clone(), format!("Incomplete My Drive shortcut scope check: {error}"));
+                Ok(true)
             }
         }
+    }
+
+    /// Inspected metadata proves placement but is not an alternative root.
+    pub(super) async fn my_drive_ancestry(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<Option<Vec<Entry>>, ProviderError> {
+        let root = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == account_id)
+            .ok_or(ProviderError::InvalidResponse)?.identity.root_id.clone();
+        if entry.id == root { return Ok(Some(Vec::new())); }
+        let mut next = entry.parents.clone();
+        let mut visited = HashSet::new();
+        let mut ancestors = Vec::new();
+        let mut connected = false;
+        while let Some(parent) = next.pop() {
+            if parent == root { connected = true; continue; }
+            if !visited.insert(parent.clone()) { return Err(ProviderError::Configuration("Incomplete My Drive scope check: parent cycle".into())); }
+            let remote = self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &parent)).await
+                .map_err(|error| match error {
+                    ProviderError::NotFound | ProviderError::PermissionDenied(_) => ProviderError::Configuration("Incomplete My Drive scope check: ancestry unavailable".into()),
+                    other => other,
+                })?;
+            if remote.entry.id != parent || !remote.entry.is_folder() { return Err(ProviderError::InvalidResponse); }
+            next.extend(remote.entry.parents.iter().cloned());
+            ancestors.push(remote.entry);
+        }
+        Ok(connected.then_some(ancestors))
+    }
+
+    pub(super) async fn resolve_change_ancestry(&self, account_id: &str, credentials: &Credentials, changes: Vec<MetadataChange>) -> Result<(Vec<MetadataChange>, HashSet<String>), ProviderError> {
         let mut resolved = Vec::new();
         let mut outside = HashSet::new();
         for change in changes {
             if !change.removed {
                 if let Some(entry) = &change.entry {
-                    let mut parents = entry.parents.clone();
-                    let mut ancestors = Vec::new();
-                    let mut visited = HashSet::new();
-                    let mut accessible = true;
-                    let mut connected = false;
-                    if entry.is_shared_root() { connected = true; parents.clear(); }
-                    while let Some(parent) = parents.pop() {
-                        if known.contains(&parent) { connected = true; continue; }
-                        if !visited.insert(parent.clone()) { accessible = false; break; }
-                        match self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &parent)).await {
-                            Ok(remote) if remote.entry.id == parent && remote.entry.is_folder() => {
-                                parents.extend(remote.entry.parents.iter().cloned());
-                                ancestors.push(remote.entry);
-                                if ancestors.last().is_some_and(Entry::is_shared_root) { connected = true; parents.clear(); }
-                            }
-                            Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => return Err(error),
-                            _ => { accessible = false; break; }
-                        }
+                    match self.my_drive_ancestry(account_id, credentials, entry).await {
+                        Ok(Some(_)) => {},
+                        Ok(None) => { outside.insert(change.id.clone()); },
+                        Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => return Err(error),
+                        Err(_) => {
+                            let mut state = self.0.state.lock().await;
+                            let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                            account.discovery_holds.insert(change.id.clone(), "Incomplete My Drive scope check: ancestry unavailable; local data retained".into());
+                            continue;
+                        },
                     }
-                    if connected && accessible {
-                        for ancestor in ancestors.into_iter().rev() {
-                            known.insert(ancestor.id.clone());
-                            resolved.push(MetadataChange { id: ancestor.id.clone(), entry: Some(ancestor), removed: false });
-                        }
-                        if entry.is_folder() { known.insert(entry.id.clone()); }
-                    } else if accessible {
-                        outside.insert(change.id.clone());
+                }
+                if let Some(entry) = &change.entry {
+                    if !self.admit_shortcut_metadata(account_id, credentials, entry).await? {
+                        let mut state = self.0.state.lock().await;
+                        let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                        for listing in &mut account.listings { listing.entries.retain(|known| known.id != change.id); }
+                        account.shortcut_targets.clear();
+                        continue;
                     }
                 }
             }
@@ -329,16 +332,14 @@ impl Engine {
     pub(super) async fn poll_discovery(&self, account_id: &str) -> Result<()> {
         self.network_available(account_id).await?;
         self.finish_remote_deletions(account_id).await?;
-        self.refresh_shared_drives(account_id).await;
         let mut visited = HashSet::new();
         loop {
             let next = {
                 let state = self.0.state.lock().await;
                 let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated).context("Unknown activated account")?;
                 anyhow::ensure!(!account.listings.iter().any(|listing| listing.state == Discovery::Loading), "Account discovery is already loading; retry after it completes");
-                [account.identity.root_id.as_str(), SHARED_FOLDER_ID].into_iter().chain(account.listings.iter().flat_map(|listing| &listing.entries).chain(account.shortcut_targets.iter().filter(|target| account.listings.iter().any(|listing| listing.folder_id == target.id))).filter(|entry| entry.is_folder()).map(|entry| entry.id.as_str()))
-                    .find(|id| *id != SHARED_DRIVES_ROOT && !visited.contains(*id) && remote_entry_id(account, id).is_some()
-                        && !shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available)
+                std::iter::once(account.identity.root_id.as_str()).chain(account.listings.iter().flat_map(|listing| &listing.entries).filter(|entry| entry.is_folder()).map(|entry| entry.id.as_str()))
+                    .find(|id| !visited.contains(*id) && remote_entry_id(account, id).is_some()
                         // Do not consume a page the browser/IPC consumer owns.
                         // Explicit Sync now can finish an interrupted inventory.
                         && (!BACKGROUND_WORK.try_with(|background| *background).unwrap_or(false)
@@ -350,10 +351,6 @@ impl Engine {
                 let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account unavailable")?;
                 anyhow::ensure!(!account.work_offline, "Work offline is enabled; no complete online check was performed");
                 anyhow::ensure!(!account.needs_reconnect, "Reconnect this account in the browser");
-                if let Some(error) = &account.shared_drive_error { bail!("Shared Drive check failed: {error}"); }
-                if let Some(drive) = account.shared_drives.iter().find(|drive| !drive.available || drive.error.is_some()) {
-                    bail!("Shared Drive {} unavailable or held: {}", drive.name, drive.error.as_deref().unwrap_or("Restore membership/access, then retry"));
-                }
                 if let Some(listing) = account.listings.iter().find(|listing| listing.state != Discovery::Complete || listing.incomplete) {
                     bail!("Folder {} check incomplete: {:?}", listing.folder_id, listing.state);
                 }

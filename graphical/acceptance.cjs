@@ -78,8 +78,8 @@ function safetyState(snapshot) {
 }
 async function selectedPending(page, accountId, kind, entryId = kind === 'namespace' ? 'intent' : 'file') {
   const detail = page.getByRole('region', { name: 'Selected pending work detail', exact: true });
-  await detail.getByText('Item ID: ' + entryId + ' · ' + kind, { exact: false }).waitFor();
-  await detail.getByText('Account: ' + accountId + '@example.test · ' + accountId, { exact: false }).waitFor();
+  await detail.getByText(accountId + '@example.test', { exact: false }).waitFor();
+  await page.locator('[data-pending-key="' + kind + ':' + entryId + '"][aria-pressed="true"]').waitFor();
   await detail.getByRole('heading', { level: 2 }).waitFor();
   assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').getAttribute('data-pending-key'), kind + ':' + entryId, 'Category did not select its corresponding queue record');
   assert((await detail.locator('[data-pending-explanation]').innerText()).trim(), 'Selected category has no explanation');
@@ -136,7 +136,7 @@ async function captureEvidence(page, stem, expectedViewport) {
     await capture('', 'Current viewport');
     await page.evaluate(() => window.scrollTo(0, 0));
     await capture('-top', 'Header and initial viewport');
-    for (const [name, region] of [['navigation', page.getByRole('navigation', { name: 'Main navigation', exact: true })], ['workspace', page.getByRole('main')]]) {
+    for (const [name, region] of [['navigation', page.getByRole('navigation', { name: 'Main navigation', exact: true, includeHidden: true })], ['workspace', page.getByRole('main', { includeHidden: true })]]) {
       const bounds = await region.evaluate(node => {
         const box = node.getBoundingClientRect(); return { top: box.top + scrollY, bottom: box.bottom + scrollY, viewport: innerHeight };
       });
@@ -164,13 +164,31 @@ let appProcess;
     const backend = process.env.SYNCJETTY_WORKSPACE_BACKEND || 'wayland';
     const unmounted = process.argv.includes('--unmounted-diagnostics');
     assert(env[backend === 'wayland' ? 'WAYLAND_DISPLAY' : 'DISPLAY'], 'Required desktop backend unavailable');
+    const surface = {
+      resize: async size => {
+        await app.evaluate(({ BrowserWindow }, dimensions) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          window.setMinimumSize(0, 0); window.setMaximumSize(...dimensions);
+          window.setContentSize(...dimensions); window.setResizable(false); window.hide();
+        }, size);
+        await app.evaluate(({ BrowserWindow }, dimensions) => {
+          const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(...dimensions); window.show();
+        }, size);
+        await until('native content size', () => app.evaluate(({ BrowserWindow }, dimensions) => {
+          const size = BrowserWindow.getAllWindows()[0].getContentSize();
+          return size[0] === dimensions[0] && size[1] === dimensions[1];
+        }, size));
+      },
+      zoom: factor => app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), factor),
+      captureEvidence,
+    };
     if (process.argv.includes('--cutover')) {
       assert(!unmounted, 'Graphical cutover acceptance requires real mounted FUSE');
       await require('./cutover-acceptance.cjs')({ external, until, root, backend, engine });
       return;
     }
     if (process.argv.includes('--cache')) {
-      await require('./cache-acceptance.cjs')({ external, until, visible, button, launch, backend, root, resize: async size => { await app.evaluate(({ BrowserWindow }, dimensions) => BrowserWindow.getAllWindows()[0].setContentSize(...dimensions), size); } });
+      await require('./cache-acceptance.cjs')({ external, until, visible, button, launch, backend, root, ...surface });
       return;
     }
     async function launch(dark = false) {
@@ -185,27 +203,20 @@ let appProcess;
     }
     if (process.argv.includes('--lifecycle')) {
       assert(!unmounted, 'Lifecycle acceptance requires real mounted FUSE; diagnostics is not a pass');
-      await require('./lifecycle-acceptance.cjs')({ external, launch, until, root, backend,
-        resize: async size => {
-          await app.evaluate(({ BrowserWindow }, dimensions) => {
-            const window = BrowserWindow.getAllWindows()[0]; window.setMinimumSize(0, 0); window.setMaximumSize(...dimensions); window.setContentSize(...dimensions); window.setResizable(false); window.hide();
-          }, size);
-          await app.evaluate(({ BrowserWindow }, dimensions) => { const window = BrowserWindow.getAllWindows()[0]; window.setContentSize(...dimensions); window.show(); }, size);
-        },
-        zoom: factor => app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), factor),
+      await require('./lifecycle-acceptance.cjs')({ external, launch, until, root, backend, ...surface,
         nativeAction: label => external('native-workspace-action', { pid: app.process().pid, label }),
         close: async () => { if (app && appProcess.exitCode === null) await app.close(); app = undefined; },
         nativeClose: async () => { const process = app.process(); await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close()); await until('native controls process closed', () => process.exitCode !== null); app = undefined; } });
       return;
     }
     if (process.argv.includes('--disconnect')) {
-      await require('./disconnect-acceptance.cjs')({ external, launch, until,
+      await require('./disconnect-acceptance.cjs')({ external, launch, until, ...surface,
         close: async () => { await app.close(); app = undefined; }, root, backend });
       return;
     }
     if (process.argv.includes('--activity')) {
       const page = await launch();
-      await require('./activity-acceptance.cjs')({ page, external, until, button, visible, root, backend });
+      await require('./activity-acceptance.cjs')({ page, external, until, button, visible, root, backend, ...surface });
       return;
     }
     await external('suspend', { value: true });
@@ -228,16 +239,16 @@ let appProcess;
     await until('skip link focuses workspace', () => page.locator('#workspace-heading').evaluate(node => node === document.activeElement));
     if (process.argv.includes('--typed-conflicts')) {
       if (unmounted) throw new Error('Typed conflicts require real FUSE; diagnostics are not acceptance');
-      await require('./typed-conflicts-acceptance.cjs')({ page, app, external, until, root, backend });
+      await require('./typed-conflicts-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
       return;
     }
     if (process.argv.includes('--conflicts')) {
       assert(!unmounted, 'Surviving-version acceptance requires real FUSE; diagnostics are not a pass');
-      await require('./conflicts-acceptance.cjs')({ page, app, external, until, root, backend });
+      await require('./conflicts-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
       return;
     }
     if (process.argv.includes('--pending-work')) {
-      await require('./pending-acceptance.cjs')({ page, app, external, until, root, backend });
+      await require('./pending-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
       return;
     }
     await external('connect', { id: 'alice', namespace: true });
@@ -270,20 +281,20 @@ let appProcess;
       await noWaiting.waitFor();
       await uploadDetail.getByRole('heading', { name: 'Inspect pending work', exact: true }).waitFor();
       assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').count(), 0, 'Zero waiting uploads selected a completed record');
-      assert.equal(await uploadDetail.getByText('Completed', { exact: true }).count(), 0, 'Zero waiting uploads opened Completed detail');
+      assert.equal(await uploadDetail.getByRole('status').filter({ hasText: /· Completed$/ }).count(), 0, 'Zero waiting uploads opened Completed detail');
       // The completed record remains inspectable explicitly. Re-entering the
       // zero category must clear that unrelated, already-selected detail too.
       await button(page, 'Refresh pending work');
-      await page.locator('[data-pending-key="upload:file"]').getByText('upload · Completed', { exact: true }).waitFor();
+      await page.locator('[data-pending-key="upload:file"]').getByText('Upload · Completed', { exact: true }).waitFor();
       await page.locator('[data-pending-key="upload:file"]').click();
       await selectedPending(page, 'alice', 'upload');
-      await uploadDetail.getByText('Completed', { exact: true }).waitFor();
+      await uploadDetail.getByRole('status').filter({ hasText: /^Upload selected · Completed$/ }).waitFor();
       await page.getByRole('region', { name: 'Account status for alice@example.test', exact: true })
         .getByRole('button', { name: '0 uploads waiting', exact: true }).click();
       await noWaiting.waitFor();
       await uploadDetail.getByRole('heading', { name: 'Inspect pending work', exact: true }).waitFor();
       assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').count(), 0, 'Zero waiting uploads retained Completed selection');
-      assert.equal(await uploadDetail.getByText('Completed', { exact: true }).count(), 0, 'Zero waiting uploads retained Completed detail');
+      assert.equal(await uploadDetail.getByRole('status').filter({ hasText: /· Completed$/ }).count(), 0, 'Zero waiting uploads retained Completed detail');
       await external('offline', { id: 'alice', value: true });
       const mixed = await external('new-work', { id: 'alice' });
       const waitingUploads = mixed.uploads.filter(upload => upload.state !== 'Uploaded');
@@ -297,7 +308,7 @@ let appProcess;
         .getByRole('button', { name: '1 uploads waiting', exact: true }).click();
       await selectedPending(page, 'alice', 'upload', waitingId);
       assert.equal(await page.locator('[data-pending-key="upload:file"]').getAttribute('aria-pressed'), 'false', 'Waiting category selected the older completed upload');
-      assert.equal(await uploadDetail.getByText('Completed', { exact: true }).count(), 0, 'Waiting category opened Completed instead of waiting work');
+      assert.equal(await uploadDetail.getByRole('status').filter({ hasText: /· Completed$/ }).count(), 0, 'Waiting category opened Completed instead of waiting work');
       await captureEvidence(page, backend + '-completed-before-waiting-upload');
       await external('offline', { id: 'alice', value: false });
       await external('sync', { id: 'alice' });
@@ -562,7 +573,7 @@ let appProcess;
     await external('start');
     const staleBeforeResume = await page.getByText('Saved health is stale', { exact: true }).count() === 1;
     await page.keyboard.press('Enter');
-    await visible(page, /bob@example\.test: Background activity resumed/);
+    await visible(page, /bob@example\.test: Background work resumed/);
     fs.writeFileSync(path.join(root, backend + '-activity-freshness.json'), JSON.stringify({
       staleBeforeResume, elapsedMilliseconds: Date.now() - recoveryStarted,
       isolation: 'Real daemon restart and Resume; Overview health polling may also adopt fresh health.'

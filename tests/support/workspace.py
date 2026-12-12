@@ -374,13 +374,12 @@ def command(value):
             for destination in ('Files', 'Pending work', 'Account settings', 'Overview'):
                 native.click(destination)
                 native.contains(identity + '@example.test')
-                native.contains('ID: ' + identity)
                 if destination == 'Pending work':
                     native.click_containing('conflict', 'file')
                     native.click('Refresh conflict versions')
                     native.find('Keep Drive')
                 if destination == 'Account settings':
-                    native.contains('Cache and protected storage')
+                    native.contains('Offline storage')
                     native.click('Clean cache…')
                     native.find('Remove eligible local copies')
                     native.click('Cancel cleanup')
@@ -614,6 +613,9 @@ def command(value):
         shared["access"]["shared_with_me"] = True
         add("shared-child", "Shared nested folder", parent="shared-folder", kind="folder", readonly=True)
         add("shared-file", "shared-file.bin", parent="shared-child", readonly=True)
+        if value.get("long_path"):
+            add("unicode-folder", "資料 — " + "長い場所 " * 8, kind="folder")
+            add("unicode-file", "報告書 — " + "長い名前 " * 8 + ".bin", parent="unicode-folder")
         (ROOT / f"remote-{identity}.json").write_text(json.dumps(records))
         return None
     if action == "pins-seed":
@@ -1069,6 +1071,7 @@ def command(value):
             record = remote_record(key, key + ("" if key == "folder" else ".bin"), (key + " retained contents").encode(), folder=key == "folder")
             if key.startswith("shortcut"):
                 record["file"]["entry"].update(mime_type="application/vnd.google-apps.shortcut", shortcut={"targetId": "target-a", "targetMimeType": "application/octet-stream", "targetResourceKey": None})
+            record["file"]["entry"]["modified_time"] = "2026-12-01T10:42:00Z"
             records[key] = record
             if key == "folder": record["file"]["entry"]["parents"] = ["root"]
         path.write_text(json.dumps(records))

@@ -42,6 +42,7 @@ module.exports = async ({ page, app, external, until, root, backend, resize, zoo
       'Keep Drive': /replacing the local file contents/,
       'Keep both': /separate file on Drive and locally[\s\S]*No existing sibling is overwritten/,
     };
+    await until('selected choice consequences rendered', async () => consequences[choice].test(await detail.innerText()));
     assert.match(await detail.innerText(), consequences[choice], 'Choice did not explain replacement/preservation before confirmation');
     await click('Review conflict confirmation'); await dialog.waitFor();
     await until('modal initially focuses Cancel', () => focused(dialog.getByRole('button', { name: 'Cancel conflict confirmation', exact: true })));

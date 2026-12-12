@@ -1184,8 +1184,9 @@ impl Engine {
                 if listing.retry_cursor.is_none() { listing.retry_cursor = Some(cursor.clone()); }
             }
             apply_observations(account, observed, &outside);
+            let scope_held = !account.discovery_holds.is_empty() && discovery::scope_held(account, folder_id);
             let paused = account.discovery_holds.iter().find(|(held, reason)| {
-                discovery::scope_held(account, folder_id)
+                scope_held
                     || account.listings.iter().find(|listing| listing.folder_id == folder_id).is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == **held && (!entry.is_folder() || reason.starts_with("Change-log scope changed;"))))
             }).map(|(_, reason)| reason.clone());
             let listing = account.listings.iter_mut().find(|l| l.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?;

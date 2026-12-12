@@ -200,7 +200,7 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   assert.equal(await page.locator('[data-selected-account-id]').getAttribute('data-selected-account-id'), 'bob');
   // Shared Drive failures are account health, not an empty pending-work queue.
   await external('marker', { name: 'fail-drives', value: true });
-  await button('Files').click(); await button('Shared Drives').click();
+  await external('discover-shared-drives', { id: 'bob' });
   let sharedNotification;
   await until('real shared drive notification', async () => {
     sharedNotification = (await external('notifications')).find(item => item.summary.includes('bob@example.test') && item.body.includes('Shared Drive discovery is blocked'));
@@ -214,7 +214,7 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   assert.deepEqual(account(await snapshot(), 'bob').conflicts, sharedBefore.conflicts);
   assert.deepEqual(account(await snapshot(), 'bob').uploads, sharedBefore.uploads);
   await external('marker', { name: 'fail-drives', value: false });
-  await button('Files').click(); await button('Shared Drives').click();
+  await external('discover-shared-drives', { id: 'bob' });
   await until('explicit shared drive discovery recovery', async () => account(await snapshot(), 'bob').shared_drive_error === null);
   await button('Overview').click();
   await external('revoke', { id: 'bob' });

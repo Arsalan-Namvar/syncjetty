@@ -100,11 +100,28 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
 
 pub(crate) fn scope_held(account: &Account, id: &str) -> bool {
     if shared_drives::containing_drive(account, id).is_some_and(|drive| !drive.available || account.shared_drive_error.is_some()) { return true; }
-    if account.listings.iter().any(|listing| listing.incomplete && affected_entries(account, &listing.folder_id).contains(id)) { return true; }
-    account.discovery_holds.keys().any(|held| {
-        let local = mount_entry_id(account, held);
-        affected_entries(account, local).contains(id)
-    })
+    let held = account.discovery_holds.keys().map(|held| mount_entry_id(account, held))
+        .chain(account.listings.iter().filter(|listing| listing.incomplete).map(|listing| listing.folder_id.as_str()))
+        .collect::<HashSet<_>>();
+    if held.is_empty() { return false; }
+    // Follow the same membership/parent edges as affected_entries in reverse,
+    // once per lookup rather than rebuilding the graph for every held root.
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for listing in &account.listings {
+        for entry in &listing.entries {
+            let ancestors = parents.entry(&entry.id).or_default();
+            ancestors.push(&listing.folder_id);
+            ancestors.extend(entry.parents.iter().filter(|parent| *parent != &listing.folder_id).map(String::as_str));
+        }
+    }
+    let mut pending = vec![id];
+    let mut visited = HashSet::new();
+    while let Some(entry) = pending.pop() {
+        if !visited.insert(entry) { continue; }
+        if held.contains(entry) { return true; }
+        if let Some(ancestors) = parents.get(entry) { pending.extend(ancestors.iter().copied()); }
+    }
+    false
 }
 
 fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {

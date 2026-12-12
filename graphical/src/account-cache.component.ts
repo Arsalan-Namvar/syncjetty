@@ -61,11 +61,6 @@ import { HealthAccount } from './bridge';
       @if (message()) { <p #cleanupOutcome tabindex="-1" class="action-notice" role="status">{{ message() }}</p> }
       @if (failure()) { <p #cleanupOutcome tabindex="-1" class="failure-banner" role="alert">{{ failure() }}</p> }
       @if (account().errors.length) {
-        <section aria-label="Storage and account problems"><h3>Current account problems</h3>
-          @for (error of account().errors; track $index) { <p class="state-note">{{ error }}</p> }
-        </section>
-      }
-      @if (account().errors.length) {
         <p class="supporting">If disk space is low, free space outside protected contents, then retry the failed download or save. Cleanup cannot discard protected work or guarantee enough space.</p>
       }
     </mat-card-content></mat-card>

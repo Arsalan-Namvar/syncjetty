@@ -230,23 +230,12 @@ let appProcess;
     await connect.waitFor();
     assert.equal(await connect.count(), 1, 'Connect Google is duplicated in the initial workspace');
     await page.getByRole('heading', { name: 'All accounts', exact: true }).waitFor();
-    await visible(page, 'Less noise. More focus.');
     await pendingTotal(page, 0);
     assert.equal(await page.getByRole('button', { name: 'Help', exact: true }).count(), 0);
     const skip = page.getByRole('link', { name: 'Skip to workspace', exact: true });
     await skip.focus();
     await page.keyboard.press('Enter');
     await until('skip link focuses workspace', () => page.locator('#workspace-heading').evaluate(node => node === document.activeElement));
-    if (process.argv.includes('--typed-conflicts')) {
-      if (unmounted) throw new Error('Typed conflicts require real FUSE; diagnostics are not acceptance');
-      await require('./typed-conflicts-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
-      return;
-    }
-    if (process.argv.includes('--conflicts')) {
-      assert(!unmounted, 'Surviving-version acceptance requires real FUSE; diagnostics are not a pass');
-      await require('./conflicts-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
-      return;
-    }
     if (process.argv.includes('--pending-work')) {
       await require('./pending-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
       return;
@@ -258,6 +247,31 @@ let appProcess;
     await pendingTotal(page, 0);
     await openAccount(page, 'alice@example.test');
     await selectedAccount(page, 'alice', 'Overview');
+    assert.equal(await page.getByRole('button', { name: 'Files', exact: true }).count(), 0, 'Settings still exposes a file browser');
+    assert.equal(await page.evaluate(() => ['files', 'search', 'fileAction'].some(key => key in window.syncjetty)), false, 'Settings still exposes per-file operations');
+    const statusDisclosure = page.locator('sj-account-health details').filter({ hasText: 'Account status details' });
+    const statusSummary = statusDisclosure.locator('summary');
+    assert.equal(await statusDisclosure.getAttribute('open'), null, 'Support disclosure starts expanded');
+    await statusSummary.focus(); await page.keyboard.press('Enter');
+    await until('support disclosure expanded with keyboard', () => statusDisclosure.getAttribute('open').then(value => value !== null));
+    const retainedDisclosure = await statusDisclosure.elementHandle();
+    await button(page, 'Refresh health');
+    await until('health refresh complete with disclosure open', () => page.getByRole('button', { name: 'Refresh health', exact: true }).getAttribute('aria-busy').then(value => value === 'false'));
+    assert(await retainedDisclosure.evaluate(node => node.isConnected && node.open), 'Health refresh resets disclosure state');
+    await statusSummary.focus(); await page.keyboard.press('Space');
+    await until('support disclosure collapsed with keyboard', () => statusDisclosure.getAttribute('open').then(value => value === null));
+    assert.equal(await statusDisclosure.locator('p').first().isVisible(), false, 'Collapsed support content remains visible');
+    const refreshHealth = page.getByRole('button', { name: 'Refresh health', exact: true });
+    await until('initial Overview refresh settled', () => refreshHealth.getAttribute('aria-busy').then(value => value === 'false'));
+    const accountTop = await page.locator('sj-account-health').evaluate(node => node.getBoundingClientRect().top + scrollY);
+    await external('suspend', { value: true });
+    try {
+      await until('periodic Overview refresh started', () => refreshHealth.getAttribute('aria-busy').then(value => value === 'true'));
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.locator('sj-account-health').evaluate(node => node.getBoundingClientRect().top + scrollY), accountTop,
+        'Background health refresh shifts the account content');
+    } finally { await external('suspend', { value: false }); }
+    await until('periodic Overview refresh settled', () => refreshHealth.getAttribute('aria-busy').then(value => value === 'false'));
     await button(page, 'All accounts');
     await captureEvidence(page, backend + '-single-light');
     if (!unmounted) {
@@ -265,6 +279,10 @@ let appProcess;
       // Reconnect afterward so the later named upload:file scenario stays fresh.
       await external('activate', { id: 'alice' });
       await external('hydrate', { id: 'alice' });
+      await openAccount(page, 'alice@example.test');
+      await button(page, 'Open in file manager');
+      await until('file manager receives approved mounted path', async () => (await external('activity-evidence', { id: 'alice' })).opened_paths.includes(path.join(root, 'alice-drive')));
+      await button(page, 'All accounts');
       await external('offline', { id: 'alice', value: true });
       const beforeCompleted = await external('upload-attempts', { id: 'alice' });
       await external('save', { id: 'alice' });
@@ -290,6 +308,7 @@ let appProcess;
       await page.locator('[data-pending-key="upload:file"]').click();
       await selectedPending(page, 'alice', 'upload');
       await uploadDetail.getByRole('status').filter({ hasText: /^Upload selected · Completed$/ }).waitFor();
+      await page.locator('.task-status-details > summary').click();
       await page.getByRole('region', { name: 'Account status for alice@example.test', exact: true })
         .getByRole('button', { name: '0 uploads waiting', exact: true }).click();
       await noWaiting.waitFor();
@@ -392,10 +411,12 @@ let appProcess;
     await visible(page, 'Last successful');
     await external('offline', { id: 'alice', value: true });
     const before = await external('snapshot');
-    for (const [label, heading] of [['Files', 'Files'], ['Pending work', 'Pending work'], ['Account settings', 'Account settings']]) {
+    for (const [label, heading] of [['Pending work', 'Pending work'], ['Account settings', 'Account settings']]) {
       await button(page, label);
       await selectedAccount(page, 'bob', heading);
       const status = page.getByRole('region', { name: 'Account status for bob@example.test', exact: true });
+      const disclosure = status.locator('.task-status-details');
+      if (!await disclosure.evaluate(node => node.open)) await disclosure.locator('summary').click();
       await status.getByRole('button', { name: unmounted ? '0 uploads waiting' : '1 uploads waiting', exact: true }).waitFor();
       await status.getByRole('button', { name: '0 conflicts', exact: true }).waitFor();
       await status.getByRole('button', { name: '0 held operations', exact: true }).waitFor();
@@ -449,6 +470,8 @@ let appProcess;
           await page.locator('[data-pending-key="' + otherKind + ':' + otherId + '"]').click();
           await selectedPending(page, expectedId, otherKind);
           const status = page.getByRole('region', { name: 'Account status for alice@example.test', exact: true });
+          const disclosure = status.locator('.task-status-details');
+          if (!await disclosure.evaluate(node => node.open)) await disclosure.locator('summary').click();
           await status.getByRole('button', { name: label, exact: true }).click();
           await selectedPending(page, expectedId, kind);
         }
@@ -496,6 +519,16 @@ let appProcess;
       }, [width, height]);
       await until('native window resized', () => page.evaluate(size => innerWidth === size[0] && innerHeight === size[1], [width, height]));
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Horizontal overflow at ' + width);
+      const layout = await page.evaluate(() => {
+        const nav = document.querySelector('.navigation').getBoundingClientRect();
+        const hero = document.querySelector('.workspace-hero').getBoundingClientRect();
+        const heading = document.querySelector('.workspace-topline').getBoundingClientRect();
+        const card = document.querySelector('.workspace mat-card').getBoundingClientRect();
+        return { navigationTop: nav.top + scrollY, heroTop: hero.top + scrollY, heroLeft: hero.left, headingLeft: heading.left, cardLeft: card.left };
+      });
+      assert.equal(layout.heroLeft, layout.headingLeft, 'Workspace heading and summary are misaligned');
+      assert.equal(layout.heroLeft, layout.cardLeft, 'Workspace cards have inconsistent outer margins');
+      if (width >= 850) assert.equal(layout.navigationTop, layout.heroTop, 'Sidebar and workspace top margins differ');
       if (width < 850) {
         const { navigation, content } = await page.evaluate(() => {
           const nav = document.querySelector('nav[aria-label="Main navigation"]')?.getBoundingClientRect();
@@ -504,7 +537,7 @@ let appProcess;
         });
         assert(navigation && content && navigation.y + navigation.height <= content.y, 'Narrow navigation did not reflow above the workspace');
       }
-      for (const label of ['All accounts', 'Files', 'Pending work', 'Account settings', 'App preferences']) {
+      for (const label of ['All accounts', 'Pending work', 'Account settings', 'App preferences']) {
         const control = page.getByRole('button', { name: label, exact: true });
         await control.scrollIntoViewIfNeeded();
         const box = await control.boundingBox();

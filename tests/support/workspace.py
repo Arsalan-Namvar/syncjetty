@@ -371,7 +371,7 @@ def command(value):
         try:
             if value.get('desktop'): native.select_account(identity)
             native.contains(identity + '@example.test')
-            for destination in ('Files', 'Pending work', 'Account settings', 'Overview'):
+            for destination in ('Pending work', 'Account settings', 'Overview'):
                 native.click(destination)
                 native.contains(identity + '@example.test')
                 if destination == 'Pending work':
@@ -708,6 +708,9 @@ def command(value):
         if value["value"]: marker.touch()
         else: marker.unlink(missing_ok=True)
         return None
+    if action == "discover-shared-drives":
+        fixture.request(ROOT, {"Browse": {"account_id": identity, "folder_id": "syncjetty-shared-drives", "more": False}})
+        return fixture.wait_account(ROOT, identity, lambda account: all(listing["state"] != "Loading" for listing in account["listings"]))
     if action == "opened":
         path = ROOT / "opened.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []

@@ -10,18 +10,17 @@ import { AccountCardComponent } from './account-card.component';
 import { AccountHealthComponent, PendingCategory } from './account-health.component';
 import { DisconnectComponent } from './disconnect.component';
 import { AccountCacheComponent } from './account-cache.component';
-import { FilesComponent } from './files.component';
 import { AccountActivityComponent } from './account-activity.component';
 import { Health, HealthAccount, Identity, WorkspaceDestination, NavigationTarget, PendingTarget, Startup, needsAttention } from './bridge';
 import { PendingWorkComponent } from './pending-work.component';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
-type Route = 'accounts' | 'overview' | 'files' | 'pending' | 'preferences' | 'account-settings' | 'disconnect';
+type Route = 'accounts' | 'overview' | 'pending' | 'preferences' | 'account-settings' | 'disconnect';
 
 @Component({
   selector: 'sj-workspace',
   standalone: true,
-  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, AccountCacheComponent, FilesComponent, PendingWorkComponent, AppearanceComponent, AccountActivityComponent, DisconnectComponent],
+  imports: [DatePipe, MatButtonModule, MatCardModule, MatDividerModule, MatProgressBarModule, MatDialogModule, AccountHealthComponent, AccountCardComponent, AccountCacheComponent, PendingWorkComponent, AppearanceComponent, AccountActivityComponent, DisconnectComponent],
   templateUrl: './workspace.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -46,6 +45,7 @@ export class WorkspaceComponent {
   readonly startupError = signal<string | null>(null);
   readonly startupBusy = signal(false);
   readonly startupMessage = signal<string | null>(null);
+  readonly taskStatusOpen = signal(false);
   readonly pendingTarget = signal<PendingTarget | null>(null);
   readonly pendingCategory = signal<{ kind: PendingCategory; count: number } | null>(null);
   readonly recoveryContext = signal<{ kind: 'download' | 'shared-drives'; entryId: string | null } | null>(null);
@@ -192,6 +192,16 @@ export class WorkspaceComponent {
     const count = account ? category === 'upload' ? account.pending_uploads : category === 'conflict' ? account.pending_conflicts : account.held_operations : 0;
     this.pendingCategory.set({ kind: category, count });
     this.navigationId.set(-this.categoryRequest);
+  }
+
+  async openStorage(): Promise<void> {
+    const identity = this.selectedIdentity();
+    if (!identity || this.actionBusy()) return;
+    this.actionBusy.set(true);
+    this.actionError.set(null);
+    try { this.adoptHealth(await window.syncjetty.openStorage(identity.id)); }
+    catch (error) { this.actionError.set(this.errorMessage(error)); }
+    finally { this.actionBusy.set(false); }
   }
   async refreshStartup(enabled?: boolean): Promise<void> {
     if (this.startupBusy()) return;

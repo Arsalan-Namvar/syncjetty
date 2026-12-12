@@ -85,6 +85,8 @@ let app;
       const page = await app.firstWindow(); page.setDefaultTimeout(12000);
       await page.getByRole('button', { name: /alice@example.test/ }).first().click();
       await page.getByRole('button', { name: 'App preferences', exact: true }).click();
+      await until('preferences navigation focus settled', () => page.locator('#workspace-heading').evaluate(node => document.activeElement === node));
+      await until('startup controls ready', () => page.getByRole('button', { name: 'Refresh login startup', exact: true }).isEnabled());
       return page;
     }
     let page = await launch();
@@ -319,23 +321,23 @@ print(json.dumps(unpack(reply)[0].get('org.freedesktop.appearance',{})))`], { en
     assert.equal(await page.getByRole('navigation', { name: 'Main navigation', exact: true }).getByRole('button', { name: 'Help', exact: true }).count(), 0, 'Appearance added a dedicated Help destination');
     // A selected, genuinely scrolled task and its focused row survive live inputs.
     const originalHelper = helperProcess();
-    await button('Files').click();
-    const selectedFile = page.locator('[data-item-id="file"]');
-    await selectedFile.click();
-    await selectedFile.scrollIntoViewIfNeeded(); await selectedFile.focus();
-    const retainedRow = await selectedFile.elementHandle();
+    await button('Account settings').click();
+    const selectedFile = page.locator('sj-account-cache details').filter({ has: page.getByText('How offline storage works', { exact: true }) });
+    await selectedFile.locator('summary').click();
+    await selectedFile.locator('summary').scrollIntoViewIfNeeded(); await selectedFile.locator('summary').focus();
+    const retainedRow = await selectedFile.locator('summary').elementHandle();
     const taskScroll = await page.evaluate(() => [scrollX, scrollY]);
     assert(taskScroll[1] > 0, 'Live task case did not exercise a scrolled workspace');
     await external('desktop', { appearance: 2, accent: [0.60, 0.25, 0.40] });
     await until('light task update', () => page.evaluate(() => document.documentElement.dataset.appearance === 'light' && document.documentElement.dataset.accent === 'rose'));
     assert(await retainedRow.evaluate(node => node.isConnected && document.activeElement === node), 'Live theme remounted task content or stole focus');
-    assert.equal(await selectedFile.getAttribute('aria-pressed'), 'true', 'Live theme lost item selection');
+    assert.equal(await selectedFile.getAttribute('open'), '', 'Live theme lost disclosure state');
     assert.deepEqual(await page.evaluate(() => [scrollX, scrollY]), taskScroll, 'Live theme reset task scroll');
     await capture('selected-scrolled-task-light');
     await external('desktop', { appearance: 1, accent: [0, 0.42, 0.38] });
     await until('dark task update', () => page.evaluate(() => document.documentElement.dataset.appearance === 'dark' && document.documentElement.dataset.accent === 'teal'));
     assert(await retainedRow.evaluate(node => node.isConnected && document.activeElement === node));
-    assert.equal(await selectedFile.getAttribute('aria-pressed'), 'true');
+    assert.equal(await selectedFile.getAttribute('open'), '');
     assert.deepEqual(await page.evaluate(() => [scrollX, scrollY]), taskScroll);
     await button('Connect Google').click();
     const liveDialog = page.getByRole('dialog');
@@ -347,7 +349,7 @@ print(json.dumps(unpack(reply)[0].get('org.freedesktop.appearance',{})))`], { en
     assert(await dialogHandle.evaluate(node => node.isConnected && node.contains(document.activeElement)), 'Theme recreated the open dialog or stole modal focus');
     await capture('live-dialog-light');
     await liveDialog.getByRole('button', { name: 'Cancel setup', exact: true }).click();
-    assert.equal(await selectedFile.getAttribute('aria-pressed'), 'true', 'Cancelling themed dialog lost task selection');
+    assert.equal(await selectedFile.getAttribute('open'), '', 'Cancelling themed dialog lost disclosure state');
     assert.equal(helperProcess(), originalHelper, 'Appearance restarted the engine helper');
     await button('App preferences').click();
     // Startup is opt-in, independent from appearance and account activation.
@@ -408,10 +410,10 @@ print(json.dumps(unpack(reply)[0].get('org.freedesktop.appearance',{})))`], { en
     const readAlert = page.getByRole('alert').filter({ hasText: 'Engine bridge disconnected. Retry the connection.' });
     await readAlert.waitFor();
     await until('replacement engine helper', () => { const replacement = helperProcess(); return replacement !== undefined && replacement !== lostHelper; });
-    await readAlert.waitFor({ state: 'hidden' });
     await effective('Dark — manual', 'System accent mapped to Rose');
     const retryHealth = button('Retry connection');
     if (await retryHealth.isVisible()) await retryHealth.click();
+    await readAlert.waitFor({ state: 'hidden' });
     assert.deepEqual(await page.getByRole('radio').evaluateAll(nodes => nodes.filter(node => node.checked).map(node => node.value)), choicesBeforeLoss,
       'Helper recovery changed saved preference selections');
     await page.getByText('Last manual accent: Amber', { exact: true }).waitFor();

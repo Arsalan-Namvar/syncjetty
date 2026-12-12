@@ -1,7 +1,6 @@
 <a class="skip-link" href="#workspace-heading" (click)="$event.preventDefault(); focusWorkspace()">Skip to workspace</a>
 <header class="app-header">
   <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><strong>Syncjetty</strong></div>
-  <span class="header-note">Your drives, at a glance</span>
   <button mat-button (click)="closeWindow()">Close window</button>
   <button mat-button (click)="quit()" [attr.aria-busy]="actionBusy()">Quit Syncjetty</button>
 </header>
@@ -24,7 +23,6 @@
           <strong>{{ identity.name || identity.email }}</strong>
           <span>{{ identity.email }}</span>
           <button mat-button class="nav-button" (click)="navigate('overview')" [attr.aria-current]="route() === 'overview' ? 'page' : null">Overview</button>
-          <button mat-button class="nav-button" (click)="navigate('files')" [attr.aria-current]="route() === 'files' ? 'page' : null">Files</button>
           <button mat-button class="nav-button" (click)="navigate('pending')" [attr.aria-current]="route() === 'pending' ? 'page' : null">Pending work</button>
           <button mat-button class="nav-button" (click)="navigate('account-settings')" [attr.aria-current]="route() === 'account-settings' ? 'page' : null">Account settings</button>
         </section>
@@ -41,7 +39,6 @@
   </aside>
   <main class="workspace" aria-labelledby="workspace-heading">
     <section class="workspace-hero" aria-label="Pending items across accounts">
-      <div><p class="eyebrow">Syncjetty workspace</p><p class="focus-slogan">Less noise. More focus.</p></div>
       <div class="hero-count" role="status" aria-live="polite" aria-atomic="true">
         @if (pendingTotal() !== null) {
           <p>{{ statusError() ? 'Last known · ' : '' }}<strong>{{ pendingTotal() }}</strong> pending items</p>
@@ -53,16 +50,16 @@
     <div class="workspace-topline">
       <div>
         <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : selectedIdentity() && route() !== 'accounts' ? selectedIdentity()!.email : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : route() === 'account-settings' ? 'Account settings' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : route() === 'account-settings' ? 'Account settings' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
     <div class="fetch-status" role="status" aria-live="polite" aria-atomic="true">
-      @if (refreshing()) {
-        <p>{{ health() === null ? 'Loading account health…' : 'Refreshing account health — previous results remain visible.' }}</p>
+      @if (refreshing() && health() === null) {
+        <p>Loading account health…</p>
       }
     </div>
-    @if (refreshing()) { <mat-progress-bar mode="indeterminate" aria-label="Loading account health" /> }
+    @if (refreshing() && health() === null) { <mat-progress-bar mode="indeterminate" aria-label="Loading account health" /> }
     @if (statusError()) {
       <section class="failure-banner" role="alert" aria-label="Connection problem">
         <h2>{{ health() ? 'Saved health is stale' : 'Account health unavailable' }}</h2>
@@ -85,9 +82,15 @@
       }
     }
     @if (selected(); as account) {
-      @if (route() === 'files' || route() === 'pending' || route() === 'account-settings') {
+      @if (route() === 'pending' || route() === 'account-settings') {
         <section class="task-health" [attr.aria-label]="'Account status for ' + account.identity.email">
-          <sj-account-health [account]="account" [compact]="true" (inspectOverview)="navigate('overview')" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />
+          @if (account.errors.length) { <p class="error-text">{{ account.errors[0] }}</p> }
+          <details #taskStatus class="support-disclosure task-status-details" [open]="taskStatusOpen()" (toggle)="taskStatusOpen.set(taskStatus.open)">
+            <summary>Account status · {{ account.held_operations + account.pending_conflicts + account.pending_uploads }} pending items</summary>
+            @if (taskStatusOpen()) {
+              <sj-account-health [account]="account" [compact]="true" (inspectOverview)="navigate('overview')" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />
+            }
+          </details>
         </section>
       }
     }
@@ -159,24 +162,20 @@
             </nav>
           }
         }
-      } @else if (route() === 'files') {
-        @if (selected(); as account) {
-          <sj-files [account]="account" (openDestination)="openDestination(account.identity, $event)" />
-        } @else {
-          <p role="alert">Selected account is no longer connected. No other account was selected in its place.</p>
-        }
       } @else {
         @if (selected(); as account) {
+          @if (route() === 'overview') {
           <div class="overview-identity" [attr.data-account-id]="account.identity.id">
             <h2>{{ account.identity.name || account.identity.email }}</h2>
             <p>{{ account.identity.email }}</p>
           </div>
+          }
           @if (route() === 'overview' && recoveryContext(); as context) {
             <section class="state-note" aria-label="Requested account recovery">
               <p>{{ context.kind === 'download' ? 'Download recovery' : 'Shared Drive discovery recovery' }} · {{ account.identity.email }}</p>
               @if (context.entryId) { <p>Requested item: {{ context.entryId }}</p> }
-              <p>{{ context.kind === 'download' ? 'Open the item again in Files to retry. Partial contents are not available.' : 'Refresh Shared Drives in Files to retry discovery. Unavailable storage is not an empty drive or permission to delete.' }}</p>
-              <button mat-stroked-button (click)="navigate('files')">Open Files for recovery</button>
+              <p>{{ context.kind === 'download' ? 'Open the item in your file manager to retry. Partial contents are not available.' : 'Use the Syncjetty TUI to retry Shared Drive discovery. Unavailable storage is not an empty drive or permission to delete.' }}</p>
+              <button mat-stroked-button (click)="openStorage()" [disabled]="actionBusy()">Open streamed storage in file manager</button>
             </section>
           }
           @if (route() === 'account-settings') {
@@ -197,8 +196,9 @@
             <h2 id="account-actions-heading">Account workspace</h2>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Files</h3>
-                <button mat-stroked-button (click)="navigate('files')">Browse files</button>
+                <h3>Streamed storage</h3>
+                <p>Browse and manage files in your file manager.</p>
+                <button mat-stroked-button (click)="openStorage()" [disabled]="actionBusy()">Open in file manager</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
                 <h3>Pending work</h3>

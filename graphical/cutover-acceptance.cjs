@@ -47,7 +47,7 @@ module.exports = async ({ external, until, root, backend, engine }) => {
   assert.equal(after.accounts.find(account => account.identity.id === 'carol').activated, false, 'Cancelled setup activated an account');
   fs.writeFileSync(path.join(root, `${backend}-cutover.json`), JSON.stringify({ installed, removed, invalidBackend,
     accounts: after.accounts.map(account => account.identity),
-    coverage: ['canonical installed settings CLI', 'actual installed desktop entry', 'same-account Files/Pending work/conflict review/cache review/Overview', 'cancelled disconnect and setup', 'no legacy controls', 'close preserves daemon and real conflict bytes'],
+    coverage: ['canonical installed settings CLI', 'actual installed desktop entry', 'same-account Pending work/conflict review/cache review/Overview', 'cancelled disconnect and setup', 'no legacy controls', 'close preserves daemon and real conflict bytes'],
     companion: 'Run --lifecycle for actual tray and notification route reuse; feature-specific scenarios retain deep safety coverage.' }, null, 2));
   console.log(`PASS ${backend}: installed canonical settings and desktop entry; same-account cross-feature navigation, reviewed conflict/cache, cancelled disconnect/setup, removed command and invalid backend fail explicitly; close preserves mounted durable work. Tray/notification depth: --lifecycle.`);
 };

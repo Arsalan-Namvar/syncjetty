@@ -489,11 +489,8 @@ class Window:
         until(f"{name!r} checked={checked}", lambda: node.get_state_set().contains(Atspi.StateType.CHECKED) == checked)
 
     def select_account(self, identity):
-        self.click("All accounts")
         email = identity + "@example.test"
-        target = until("account navigation for " + email, lambda: next((node for node in walk(self.root)
-            if node.get_name().startswith("Open Overview") and email in node.get_name() and node.get_action_iface()), None))
-        assert target.get_action_iface().do_action(0)
+        self.click("Select account " + email)
         self.contains(email)
 
     def contains(self, fragment):

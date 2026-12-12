@@ -161,6 +161,7 @@ let app;
     fs.writeFileSync(path.join(root, backend + '-motion.json'), JSON.stringify(motion, null, 2));
     const choose = async (group, name) => {
       await page.getByRole('radiogroup', { name: group, exact: true }).getByRole('radio', { name, exact: true }).check();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await until('saved ' + group + ' ' + name, () => page.getByText('Preferences saved.', { exact: true }).isVisible());
       await until('preference controls ready', async () => !(await page.getByRole('radiogroup', { name: group, exact: true }).getByRole('radio', { name, exact: true }).isDisabled()));
     };
@@ -369,6 +370,7 @@ print(json.dumps(unpack(reply)[0].get('org.freedesktop.appearance',{})))`], { en
     await button('Disable login startup').click();
     await page.getByText('Login startup: Disabled', { exact: false }).waitFor();
     await button('Account settings').click();
+    await page.getByRole('heading', { name: 'Account settings', exact: true }).waitFor();
     assert.equal(await page.getByRole('radiogroup', { name: 'Appearance', exact: true }).count(), 0, 'App preferences leaked into account settings');
     assert.equal(await button('Enable login startup').count(), 0);
     await button('App preferences').click();
@@ -408,6 +410,8 @@ print(json.dumps(unpack(reply)[0].get('org.freedesktop.appearance',{})))`], { en
     await until('replacement engine helper', () => { const replacement = helperProcess(); return replacement !== undefined && replacement !== lostHelper; });
     await readAlert.waitFor({ state: 'hidden' });
     await effective('Dark — manual', 'System accent mapped to Rose');
+    const retryHealth = button('Retry connection');
+    if (await retryHealth.isVisible()) await retryHealth.click();
     assert.deepEqual(await page.getByRole('radio').evaluateAll(nodes => nodes.filter(node => node.checked).map(node => node.value)), choicesBeforeLoss,
       'Helper recovery changed saved preference selections');
     await page.getByText('Last manual accent: Amber', { exact: true }).waitFor();

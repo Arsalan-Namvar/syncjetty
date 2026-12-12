@@ -51,7 +51,7 @@ Routine screens show identity, status, useful numbers, and clearly named actions
 
 ## Files and offline availability
 
-Expose My Drive, Shared Drives, and Shared with you within each account.
+Expose only each account's My Drive: its root and items whose real parent ancestry reaches that root, regardless of ownership or sharing permissions, subject to actual capabilities. Workspace Shared Drives and the separate Shared with you section are unsupported end to end, not hidden or deferred. Former synthetic names are ordinary My Drive folder names. Shortcuts require proven My Drive placement at every traversed target within the originating account; omit confirmed external shortcuts and withhold unverified target access with an incomplete scope check. Uncertainty or leaving scope never authorizes cloud deletion or discarding acknowledged work. Preserve same-account access, cycle detection, shortcut-only management, offline availability and bounded/paged inventories. See [ADR-0006](adr/0006-my-drive-only-storage-scope.md).
 
 Provide filename search over discovered metadata. Search defaults to the current account and offers an explicit All accounts option. All-account results retain account identity and location. Incomplete or unavailable discovery must remain visible; search is not file-content indexing.
 

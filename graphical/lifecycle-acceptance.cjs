@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-module.exports = async function lifecycleAcceptance({ external, launch, nativeClose, close, until, root, backend, resize, zoom, nativeAction }) {
+module.exports = async function lifecycleAcceptance({ external, launch, nativeClose, close, until, root, backend, resize, zoom, nativeAction, captureEvidence }) {
   let page = await launch();
   const button = name => page.getByRole('button', { name, exact: true });
   const text = value => page.getByText(value, { exact: false }).first().waitFor();
@@ -48,12 +48,40 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
     });
     await external('tray-action', { item: item[0], id, label });
   }
+  let capturedRefusal = false;
   async function refusesQuit() {
-    await button('Quit Syncjetty').click();
-    await page.getByRole('alert').filter({ hasText: 'Quit refused or failed' }).waitFor();
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches));
+    await button('Quit Syncjetty').focus();
+    await page.keyboard.press('Enter');
+    const refusal = page.getByRole('alert').filter({ hasText: 'Quit refused or failed' });
+    await refusal.waitFor();
+    assert(await button('Quit Syncjetty').evaluate(node => document.activeElement === node), 'Quit refusal stole keyboard focus');
+    assert.match(await refusal.innerText(), /close.*files.*directories.*retry/i, 'Quit refusal offers no safe retry');
     await until('current safe Quit request settled', async () => await button('Quit Syncjetty').getAttribute('aria-busy') === 'false' && (await snapshot()).notice.startsWith('Quit refused:'));
     const state = await snapshot();
     const alice = account(state, 'alice');
+    if (!capturedRefusal) {
+      capturedRefusal = true;
+      for (const [mode, appearance] of [['light', 2], ['dark', 1]]) {
+        await external('desktop', { appearance, accent: null });
+        await until('refusal adopts ' + mode, () => page.evaluate(expected => document.documentElement.dataset.appearance === expected, mode));
+        for (const size of [[360, 640], [640, 480], [1280, 800]]) {
+          await resize(size);
+          await until('refusal native viewport', () => page.evaluate(expected => innerWidth === expected[0] && innerHeight === expected[1], size));
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Quit refusal overflows ' + size);
+          await refusal.scrollIntoViewIfNeeded();
+          assert(await refusal.isVisible(), 'Quit refusal hidden at constrained size');
+          await captureEvidence(page, `${backend}-quit-refusal-${mode}-${size.join('x')}`, size);
+        }
+        await zoom(2);
+        await until('refusal native200 viewport', () => page.evaluate(() => innerWidth === 640 && innerHeight === 400));
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Quit refusal overflows native200');
+        await refusal.scrollIntoViewIfNeeded();
+        await captureEvidence(page, `${backend}-quit-refusal-${mode}-native200`, [640, 400]);
+        await zoom(1);
+      }
+    }
     assert(alice && alice.uploads.length && alice.conflicts.length, 'Refusal lost durable local work or conflict');
     assert.equal(alice.mount, 'Mounted');
     assert.deepEqual(fs.readFileSync(path.join(root, 'alice-drive/file.bin')), Buffer.from('durable workspace local save\0\xff', 'latin1'));
@@ -95,19 +123,30 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await button('App preferences').focus(); await page.keyboard.press('Enter');
   await page.getByRole('heading', { name: 'App preferences', exact: true }).waitFor();
   await external('a11y', { id: 'alice', required: ['Login startup', 'Disable login startup', 'Refresh login startup', 'Quit Syncjetty'] });
-  for (const size of [[360, 640], [640, 480], [1280, 800]]) {
-    await resize(size);
-    await until('lifecycle controls resized', async () => await page.evaluate(() => innerWidth) === size[0]);
-    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Lifecycle horizontal overflow at ' + size);
-    await button('Refresh login startup').focus(); await page.keyboard.press('Enter');
-    assert.equal(await button('Quit Syncjetty').count(), 1);
-    await page.screenshot({ path: path.join(root, `${backend}-lifecycle-${size.join('x')}.png`), fullPage: true });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  for (const [mode, appearance] of [['light', 2], ['dark', 1]]) {
+    await external('desktop', { appearance, accent: null });
+    await until('lifecycle adopts ' + mode, () => page.evaluate(expected => document.documentElement.dataset.appearance === expected, mode));
+    for (const size of [[360, 640], [640, 480], [1280, 800]]) {
+      await resize(size);
+      await until('lifecycle native controls resized', () => page.evaluate(expected => innerWidth === expected[0] && innerHeight === expected[1], size));
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Lifecycle overflow at ' + mode + size);
+      await button('Close window').focus(); await page.keyboard.press('Tab');
+      assert(await button('Quit Syncjetty').evaluate(node => document.activeElement === node), 'Lifecycle keyboard order lost');
+      assert(await button('Quit Syncjetty').evaluate(node => [getComputedStyle(node), getComputedStyle(node, '::after')].some(style => style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 3)), 'Quit focus ring missing');
+      for (const name of ['Close window', 'Quit Syncjetty']) {
+        const target = await button(name).boundingBox();
+        assert(target && target.width >= 40 && target.height >= 40, 'Lifecycle target too small: ' + name);
+      }
+      await captureEvidence(page, `${backend}-lifecycle-${mode}-${size.join('x')}`, size);
+    }
+    await zoom(2);
+    await until('lifecycle native200 geometry', () => page.evaluate(() => innerWidth === 640 && innerHeight === 400));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Lifecycle overflow at native200');
+    await button('Quit Syncjetty').focus();
+    await captureEvidence(page, `${backend}-lifecycle-${mode}-native200`, [640, 400]);
+    await zoom(1);
   }
-  await zoom(2);
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Lifecycle overflow at 200% zoom');
-  await button('Refresh login startup').focus(); await page.keyboard.press('Enter');
-  await page.screenshot({ path: path.join(root, backend + '-lifecycle-200-percent.png'), fullPage: true });
-  await zoom(1);
 
   await external('lifecycle-tray');
   // Closing a native window, unlike Quit, must preserve daemon, mounts, pending
@@ -120,6 +159,20 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   assert.deepEqual(preservedAccounts(closed), beforeAccounts, 'Close changed account work, mounts or policy');
   assert.deepEqual(retainedBytes(closed), beforeBytes, 'Close changed retained mounted bytes');
   assert((await layout())[2].length > 0, 'Close removed tray');
+  page = await launch();
+  const actionClosed = page.waitForEvent('close');
+  await button('Close window').focus();
+  await page.keyboard.press('Enter').catch(error => {
+    if (!page.isClosed() || !/Target page, context or browser has been closed/.test(error.message)) throw error;
+  });
+  await actionClosed;
+  await until('Close window action preserves independently running engine', async () => {
+    const state = await snapshot();
+    return state.authorization_operation?.id === pending.authorization_operation.id;
+  });
+  assert.deepEqual(preservedAccounts(await snapshot()), beforeAccounts, 'Close action changed account work');
+  assert.deepEqual(retainedBytes(await snapshot()), beforeBytes, 'Close action changed saved bytes');
+  await close();
   page = await launch();
   await button('App preferences').click(); await text('Login startup: Enabled');
   await button('Disable login startup').click(); await text('Login startup: Disabled');
@@ -214,6 +267,9 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await page.locator('#pending-detail-heading').waitFor();
   assert.equal(await page.locator('[data-selected-account-id]').getAttribute('data-selected-account-id'), 'alice');
   assert.deepEqual(account(await snapshot(), 'alice').conflicts, conflicts);
+  await until('notification focuses inspection heading', () => page.getByRole('heading', { name: 'Pending work', exact: true }).evaluate(node => document.activeElement === node));
+  assert.equal(await page.getByRole('dialog').count(), 0, 'Notification opened an actionable confirmation');
+  await page.getByRole('region', { name: 'Selected pending work detail', exact: true }).getByText('file', { exact: false }).first().waitFor();
   // Launcher absence is an actionable failure, not a successful fire-and-forget.
   await external('launcher-available', { value: false });
   await tray('alice', 'Pending work — review');
@@ -226,6 +282,8 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await external('launch-target', { id: 'disconnected', problem: 'pending' });
   await text('Requested account disconnected is disconnected');
   assert.deepEqual(account(await snapshot(), 'alice').conflicts, conflicts);
+  await page.getByRole('heading', { name: 'All accounts', exact: true }).waitFor();
+  assert.equal(await page.locator('[data-selected-account-id]').count(), 0, 'Missing-account navigation selected another identity');
 
   // Every blocker uses real mounted handles/openers or the external unmounter;
   // all refusals leave the safe-shutdown control retryable and bytes retained.
@@ -240,6 +298,7 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   await until('held external opener actually started', async () => (await external('activity-evidence', { id: 'alice' })).opened_paths.length > openedBefore);
   await refusesQuit();
   await external('activity-marker', { name: 'hold-opener', value: false });
+  await until('released storage opener completion acknowledged', async () => (await snapshot()).notice === 'Open storage requested for account alice');
   await external('activity-marker', { name: 'fail-unmount', value: true });
   await refusesQuit();
   await external('activity-marker', { name: 'fail-unmount', value: false });
@@ -248,7 +307,7 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   const services = await external('service-evidence');
   assert.equal(services.enabled, false);
   assert(!/StartUnit|StopUnit|RestartUnit/.test(services.calls), 'Startup preference changed engine lifecycle');
-  await page.screenshot({ path: path.join(root, backend + '-lifecycle-refusal.png'), fullPage: true });
+  await captureEvidence(page, backend + '-lifecycle-refusal', [1280, 800]);
   await button('Quit Syncjetty').click();
   await external('wait-stopped');
   assert(fs.existsSync(path.join(root, 'state/syncjetty/metadata.sqlite3')), 'Safe Quit removed persistence');

@@ -468,7 +468,15 @@ class Window:
                 assert xtest.XTestFakeKeyEvent(display, code, False, 0)
                 if mod: assert xtest.XTestFakeKeyEvent(display, mod, False, 0)
                 x11.XFlush(display)
-            key(ord('a'), 0xffe3)
+            # XWayland may deliver the key without the synthetic Control
+            # modifier. Clear with unmodified native keys and observe it before
+            # inserting replacement text; never leave an accidental 'a' prefix.
+            existing = text(node)
+            if existing:
+                key(0xff57)  # End
+                for _ in existing:
+                    key(0xff08)  # BackSpace
+                until('owned X11 entry cleared', lambda: text(node) == '')
             xkb = ctypes.CDLL('libxkbcommon.so.0')
             for index, character in enumerate(value, 1):
                 assert focused(), 'Native X11 entry lost keyboard focus'
@@ -489,11 +497,8 @@ class Window:
         until(f"{name!r} checked={checked}", lambda: node.get_state_set().contains(Atspi.StateType.CHECKED) == checked)
 
     def select_account(self, identity):
-        self.click("All accounts")
         email = identity + "@example.test"
-        target = until("account navigation for " + email, lambda: next((node for node in walk(self.root)
-            if node.get_name().startswith("Open Overview") and email in node.get_name() and node.get_action_iface()), None))
-        assert target.get_action_iface().do_action(0)
+        self.click("Select account " + email)
         self.contains(email)
 
     def contains(self, fragment):

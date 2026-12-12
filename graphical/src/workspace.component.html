@@ -1,7 +1,6 @@
-<a class="skip-link" href="#workspace-heading" (click)="focusWorkspace()">Skip to workspace</a>
+<a class="skip-link" href="#workspace-heading" (click)="$event.preventDefault(); focusWorkspace()">Skip to workspace</a>
 <header class="app-header">
   <div class="brand"><span class="brand-mark" aria-hidden="true">S</span><strong>Syncjetty</strong></div>
-  <span class="header-note">Your drives, at a glance</span>
   <button mat-button (click)="closeWindow()">Close window</button>
   <button mat-button (click)="quit()" [attr.aria-busy]="actionBusy()">Quit Syncjetty</button>
 </header>
@@ -9,54 +8,89 @@
   <aside class="navigation" aria-label="Workspace navigation">
     <nav aria-label="Main navigation">
       <button mat-button class="nav-button" (click)="navigate('accounts')" [attr.aria-current]="route() === 'accounts' ? 'page' : null">All accounts</button>
+      <section class="account-list" aria-label="Connected accounts">
+        @for (account of accounts(); track account.identity.id) {
+          <button mat-button class="nav-button account-choice" (click)="select(account)" [attr.aria-label]="'Select account ' + account.identity.email" [attr.aria-current]="selectedIdentity()?.id === account.identity.id && route() !== 'accounts' && route() !== 'preferences' ? 'true' : null">
+            <span class="account-choice-text"><strong>{{ account.identity.name || account.identity.email }}</strong><span>{{ account.identity.email }}</span></span>
+          </button>
+        }
+      </section>
+      <button mat-stroked-button class="nav-button" (click)="setup()" [disabled]="health() === null || accounts().length >= 4 || health()?.authorizing">Connect Google</button>
+      @if (accounts().length >= 4) { <p class="supporting" role="status">Four-account limit reached.</p> }
       @if (selectedIdentity(); as identity) {
         <section class="selected-identity" aria-label="Selected account" [attr.data-selected-account-id]="identity.id">
           <span class="eyebrow">Selected account</span>
           <strong>{{ identity.name || identity.email }}</strong>
           <span>{{ identity.email }}</span>
-          <span class="account-id">ID: {{ identity.id }}</span>
           <button mat-button class="nav-button" (click)="navigate('overview')" [attr.aria-current]="route() === 'overview' ? 'page' : null">Overview</button>
-          <button mat-button class="nav-button" (click)="navigate('account-settings')" [attr.aria-current]="route() === 'account-settings' ? 'page' : null">Account settings</button>
           <button mat-button class="nav-button" (click)="navigate('pending')" [attr.aria-current]="route() === 'pending' ? 'page' : null">Pending work</button>
-          <button mat-button class="nav-button" (click)="navigate('files')" [attr.aria-current]="route() === 'files' ? 'page' : null">Files</button>
+          <button mat-button class="nav-button" (click)="navigate('account-settings')" [attr.aria-current]="route() === 'account-settings' ? 'page' : null">Account settings</button>
         </section>
       }
       <mat-divider />
       <button mat-button class="nav-button" (click)="navigate('preferences')" [attr.aria-current]="route() === 'preferences' ? 'page' : null">App preferences</button>
     </nav>
-    <p class="navigation-note">Closing this window keeps the background engine, mounts, pending sign-in and work, and tray running. Quit requests safe shutdown, not cloud completion.</p>
+    <button mat-button class="workspace-jump" (click)="focusWorkspace()">Read workspace</button>
+    <details class="support-disclosure navigation-support">
+      <summary>Window and support details</summary>
+      <p>Close window leaves the background engine, mounts, pending sign-in and work, and tray running. Quit requests safe shutdown, not cloud completion.</p>
+      @if (selectedIdentity(); as identity) { <p>Account ID: {{ identity.id }}</p> }
+    </details>
   </aside>
   <main class="workspace" aria-labelledby="workspace-heading">
+    <section class="workspace-hero" aria-label="Pending items across accounts">
+      <div class="hero-count" role="status" aria-live="polite" aria-atomic="true">
+        @if (pendingTotal() !== null) {
+          <p>{{ statusError() ? 'Last known · ' : '' }}<strong>{{ pendingTotal() }}</strong> pending items</p>
+        } @else { <p>Pending items unavailable</p> }
+        <p class="supporting">Uploads + conflicts + held operations · All accounts</p>
+        @if (statusError() && fetchedAt(); as time) { <p class="supporting">As of {{ time | date:'medium' }} · Current counts unknown</p> }
+      </div>
+    </section>
     <div class="workspace-topline">
       <div>
-        <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : 'Account health' }}</p>
-        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : route() === 'account-settings' ? 'Account settings' : route() === 'files' ? 'Files' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
+        <p class="eyebrow">{{ route() === 'preferences' ? 'Application' : selectedIdentity() && route() !== 'accounts' ? selectedIdentity()!.email : 'Account health' }}</p>
+        <h1 #workspaceHeading id="workspace-heading" tabindex="-1">{{ route() === 'accounts' ? 'All accounts' : route() === 'overview' ? 'Overview' : route() === 'disconnect' ? 'Disconnect account' : route() === 'account-settings' ? 'Account settings' : route() === 'pending' ? 'Pending work' : 'App preferences' }}</h1>
       </div>
       <button mat-stroked-button (click)="refresh()" [attr.aria-busy]="refreshing()">{{ statusError() ? 'Retry connection' : 'Refresh health' }}</button>
     </div>
     <div class="fetch-status" role="status" aria-live="polite" aria-atomic="true">
-      @if (refreshing()) {
-        <p>{{ health() === null ? 'Loading account health…' : 'Refreshing account health — previous results remain visible.' }}</p>
+      @if (refreshing() && health() === null) {
+        <p>Loading account health…</p>
       }
     </div>
-    @if (refreshing()) { <mat-progress-bar mode="indeterminate" aria-label="Loading account health" /> }
+    @if (refreshing() && health() === null) { <mat-progress-bar mode="indeterminate" aria-label="Loading account health" /> }
     @if (statusError()) {
       <section class="failure-banner" role="alert" aria-label="Connection problem">
         <h2>{{ health() ? 'Saved health is stale' : 'Account health unavailable' }}</h2>
         <p>{{ statusError() }}</p>
-        @if (fetchedAt(); as time) { <p>Showing the last successful health snapshot from {{ time | date:'medium' }}. Current account state is unknown.</p> }
-        <p>Use Retry connection to request current state. No account data was discarded.</p>
+        @if (fetchedAt(); as time) { <p>Last known health: {{ time | date:'medium' }}. Current account state is unknown.</p> }
+        <p>Retry connection to check current state. Account data is retained.</p>
       </section>
     }
     @if (actionMessage()) { <p class="action-notice" role="status">{{ actionMessage() }}</p> }
     @if (actionError()) { <p class="failure-banner" role="alert">{{ actionError() }}</p> }
     @if (health()?.notice; as notice) { <p class="state-note" role="status" aria-live="polite">{{ notice }}</p> }
-    @if (health()?.authorizing) { <p class="state-note" role="status">Google authorization is in progress in the system browser. Existing accounts remain connected; sign-in does not activate a new drive.</p> }
+    @if (health()?.authorizing) { <p class="state-note" role="status">Google sign-in in progress in your browser. Activation still requires review.</p> }
     @if (health()?.authorization_operation; as operation) {
       @if (operation.reconnect === null) {
         <section aria-label="Pending Google sign-in">
-          <p>Pending new-account Google sign-in · Operation ID: {{ operation.id }}. Closing controls keeps this operation running.</p>
+          <p>New-account Google sign-in pending.</p>
+          <details class="support-disclosure"><summary>Sign-in details</summary><p>Operation ID: {{ operation.id }}. Closing controls keeps sign-in running.</p></details>
           <button mat-stroked-button (click)="cancelPendingAuthorization()" [disabled]="actionBusy()" [attr.aria-busy]="actionBusy()">Cancel pending Google sign-in</button>
+        </section>
+      }
+    }
+    @if (selected(); as account) {
+      @if (route() === 'pending' || route() === 'account-settings') {
+        <section class="task-health" [attr.aria-label]="'Account status for ' + account.identity.email">
+          @if (account.errors.length) { <p class="error-text">{{ account.errors[0] }}</p> }
+          <details #taskStatus class="support-disclosure task-status-details" [open]="taskStatusOpen()" (toggle)="taskStatusOpen.set(taskStatus.open)">
+            <summary>Account status · {{ account.held_operations + account.pending_conflicts + account.pending_uploads }} pending items</summary>
+            @if (taskStatusOpen()) {
+              <sj-account-health [account]="account" [compact]="true" (inspectOverview)="navigate('overview')" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />
+            }
+          </details>
         </section>
       }
     }
@@ -69,30 +103,33 @@
           <sj-appearance />
           <mat-divider />
           <h2>Login startup</h2>
-          <p>App-wide login startup uses the installed syncjetty.service user service. Changing startup never starts or stops the engine.</p>
+          <p>Start Syncjetty when you sign in.</p>
           @if (startupBusy()) { <p role="status">Checking login startup…</p> }
           @if (startup(); as state) {
-            <p role="status">Login startup: {{ state.enabled ? 'Enabled' : 'Disabled' }}. User service running state: {{ state.active_state }}.</p>
+            <p role="status">Login startup: {{ state.enabled ? 'Enabled' : 'Disabled' }}.</p>
             <button mat-stroked-button (click)="refreshStartup(!state.enabled)" [disabled]="startupBusy()">{{ state.enabled ? 'Disable login startup' : 'Enable login startup' }}</button>
           }
           @if (startupMessage()) { <p role="status">{{ startupMessage() }}</p> }
-          @if (startupError()) { <p role="alert">{{ startupError() }}</p> }
+          @if (startupError()) { <p class="failure-banner" role="alert">{{ startupError() }}</p> }
           <button mat-button (click)="refreshStartup()" [disabled]="startupBusy()">Refresh login startup</button>
-          <p class="supporting">If unavailable, install the documented user service and reload the user-service manager, then retry. Disabling startup leaves running mounts and pending work alone. Use Quit Syncjetty for safe shutdown; busy drives can refuse.</p>
+          <details class="support-disclosure"><summary>Login startup details</summary>@if (startup(); as state) { <p>User service: {{ state.active_state }} · {{ state.unit_state }}</p> }<p>Uses the installed syncjetty.service user service. Changing startup never starts or stops the engine or mounts. If unavailable, install the documented user service, reload the user-service manager, and retry. Use Quit Syncjetty for safe shutdown; busy drives can refuse.</p></details>
         </mat-card-content>
       </mat-card>
     } @else if (route() === 'pending' && selectedIdentity()) {
-      <sj-pending-work [identity]="selectedIdentity()!" [initialTarget]="pendingTarget()" [navigationId]="navigationId()" (reviewReady)="pendingReviewReady($event)" (openDestination)="openDestination(selectedIdentity()!, $event)" />
+      @if (selected(); as account) {
+        <sj-pending-work [identity]="account.identity" [initialTarget]="pendingTarget()" [category]="pendingCategory()" [navigationId]="navigationId()" (reviewReady)="pendingReviewReady($event)" (openDestination)="openDestination(account.identity, $event)" />
+      } @else {
+        <p role="alert">Selected account is no longer connected. No other account was selected in its place.</p>
+        <button mat-stroked-button (click)="navigate('accounts')">Back to all accounts</button>
+      }
     } @else if (health() !== null) {
       @if (route() === 'accounts') {
-          <section aria-labelledby="notification-delivery-heading">
-            <h2 id="notification-delivery-heading">Desktop notification delivery</h2>
-            <p>{{ health()?.notification_status }}</p>
-            <p class="supporting">Delivery status does not mean pending work was resolved or uploaded.</p>
-          </section>
+        <details class="support-disclosure">
+          <summary>Account health and notification details</summary>
+          <p>{{ health()?.notification_status }}</p>
+          <p>Counts report pending uploads, conflicts and held operations, not cloud completion. A successful metadata check is not proof that every upload has completed. Notification delivery does not resolve or upload work.</p>
+        </details>
         @if (accounts().length > 0) {
-          <button mat-flat-button (click)="setup()" [disabled]="accounts().length >= 4 || health()?.authorizing">Connect Google</button>
-          @if (accounts().length >= 4) { <p role="status">Four-account limit reached. Up to four Google accounts can be connected.</p> }
           @for (account of accounts(); track account.identity.id) {
             @if (!account.activated) { <button mat-stroked-button (click)="setup(account)">Review activation for {{ account.identity.email }}</button> }
           }
@@ -101,11 +138,9 @@
           <mat-card appearance="outlined" class="empty-state"><mat-card-content>
             <span class="empty-mark" aria-hidden="true">＋</span>
             <h2>No accounts connected.</h2>
-            <p>Connect Google to review your exact identity, dedicated empty mount location, cache budget and permanent-deletion policy before activation.</p>
-            <button mat-flat-button (click)="setup()" [disabled]="health()?.authorizing">Connect Google</button>
+            <p>Add your Google account to review setup.</p>
           </mat-card-content></mat-card>
         } @else {
-          <p class="supporting health-qualification">Health is reported by the background engine. A successful metadata check does not mean uploads are cloud-complete.</p>
           <section class="account-group" aria-label="Account health summaries">
             <div class="account-grid">
               @for (account of groupedAccounts(); track account.identity.id; let index = $index) {
@@ -115,7 +150,7 @@
                 @if (index === attentionAccounts().length && routineAccounts().length > 0) {
                   <h2 class="group-heading">{{ attentionAccounts().length ? 'Other accounts' : 'Connected accounts' }}</h2>
                 }
-                <sj-account-card [account]="account" (selectAccount)="select(account)" (openDestination)="openDestination(account.identity, $event)" />
+                <sj-account-card [account]="account" (selectAccount)="select(account)" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />
               }
             </div>
           </section>
@@ -127,55 +162,50 @@
             </nav>
           }
         }
-      } @else if (route() === 'files') {
-        @if (selected(); as account) {
-          <sj-files [account]="account" (openDestination)="openDestination(account.identity, $event)" />
-        } @else {
-          <p role="alert">Selected account is no longer connected. No other account was selected in its place.</p>
-        }
       } @else {
         @if (selected(); as account) {
+          @if (route() === 'overview') {
           <div class="overview-identity" [attr.data-account-id]="account.identity.id">
             <h2>{{ account.identity.name || account.identity.email }}</h2>
-            <p>{{ account.identity.email }}</p><p class="account-id">ID: {{ account.identity.id }}</p>
+            <p>{{ account.identity.email }}</p>
           </div>
+          }
           @if (route() === 'overview' && recoveryContext(); as context) {
             <section class="state-note" aria-label="Requested account recovery">
-              <p>{{ context.kind === 'download' ? 'Download recovery' : 'Shared Drive discovery recovery' }} · {{ account.identity.email }} · Account ID: {{ account.identity.id }}</p>
-              @if (context.entryId) { <p>Requested item ID: {{ context.entryId }}</p> }
-              <p>Review the account errors below. {{ context.kind === 'download' ? 'Open Files, find this item identity and explicitly open it again to retry. Partial contents are not available.' : 'Open Files and refresh Shared Drives to retry discovery. Unavailable storage is not an empty drive or permission to delete.' }} Navigation alone retries nothing and resolves no pending work.</p>
-              <button mat-stroked-button (click)="navigate('files')">Open Files for recovery</button>
+              <p>{{ context.kind === 'download' ? 'Download recovery' : 'Shared Drive discovery recovery' }} · {{ account.identity.email }}</p>
+              @if (context.entryId) { <p>Requested item: {{ context.entryId }}</p> }
+              <p>{{ context.kind === 'download' ? 'Open the item in your file manager to retry. Partial contents are not available.' : 'Use the Syncjetty TUI to retry Shared Drive discovery. Unavailable storage is not an empty drive or permission to delete.' }}</p>
+              <button mat-stroked-button (click)="openStorage()" [disabled]="actionBusy()">Open streamed storage in file manager</button>
             </section>
           }
           @if (route() === 'account-settings') {
-            <sj-account-health [account]="account" [details]="false" (openDestination)="openDestination(account.identity, $event)" />
             @for (cacheAccount of [account]; track cacheAccount.identity.id) {
               <sj-account-cache [account]="cacheAccount" [stale]="statusError() !== null" (refresh)="refresh()" />
             }
-            <p class="supporting">Mount, authentication, and reviewed disconnect are available on Overview. Pending work contains supported storage, naming, permissions and offline-pin recovery.</p>
-            <button mat-stroked-button (click)="navigate('overview')">Account activity on Overview</button>
-            <button mat-stroked-button (click)="navigate('pending')">Review pending work</button>
-            @if (!account.activated) { <button mat-stroked-button (click)="setup(account)">Review activation</button> }
+            <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="adoptHealth($event)" (activationRequested)="setup(account)" />
+            <section aria-label="Account management" class="migration-actions">
+              <button mat-stroked-button (click)="navigate('pending')">Review pending work</button>
+              <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
+            </section>
           } @else {
           <mat-card appearance="outlined"><mat-card-content>
-            <sj-account-health [account]="account" [details]="true" (openDestination)="openDestination(account.identity, $event)" />
-            <p class="supporting">A successful metadata check does not mean uploads are cloud-complete.</p>
+            <sj-account-health [account]="account" [details]="true" (inspectOverview)="navigate('overview')" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />
           </mat-card-content></mat-card>
-          <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="health.set($event)" (activationRequested)="setup(account)" />
+          <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="adoptHealth($event)" (activationRequested)="setup(account)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">
             <h2 id="account-actions-heading">Account workspace</h2>
-            <p>Browse Files, inspect pending work, manage cache and protected storage, and review disconnect here. Account activity and streamed storage controls above act only on the identified account.</p>
             <div class="destination-grid">
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Files</h3><p>Browse supported storage and open items through your system applications.</p>
-                <button mat-stroked-button (click)="navigate('files')">Browse files</button>
+                <h3>Streamed storage</h3>
+                <p>Browse and manage files in your file manager.</p>
+                <button mat-stroked-button (click)="openStorage()" [disabled]="actionBusy()">Open in file manager</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Pending work</h3><p>Inspect uploads, conflicts, held operations and retained offline pins.</p>
+                <h3>Pending work</h3>
                 <button mat-stroked-button (click)="navigate('pending')">Inspect pending work</button>
               </mat-card-content></mat-card>
               <mat-card appearance="outlined"><mat-card-content>
-                <h3>Account settings</h3><p>Manage this account’s cache budget and protected storage, or review disconnect.</p>
+                <h3>Account settings</h3>
                 <button mat-stroked-button (click)="navigate('account-settings')">Manage cache and storage</button>
                 <button #disconnectAction mat-stroked-button (click)="navigate('disconnect')">Review disconnect</button>
               </mat-card-content></mat-card>

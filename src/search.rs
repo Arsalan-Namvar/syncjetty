@@ -27,6 +27,8 @@ impl Snapshot {
                 if namespace::hidden(account, id) || !entry.name.to_lowercase().contains(&query) { continue; }
                 let (location, path_hold) = location(account, id, &known);
                 let hold = listing.and_then(|listing| account.entry_hold(listing, entry)).or(path_hold)
+                    .or_else(|| account.discovery_holds.get(id).map(|reason| format!("Storage/access uncertain: {reason}")))
+                    .or_else(|| account.shortcut_errors.get(id).cloned())
                     .or_else(|| discovery::scope_held(account, id).then(|| "Storage/access uncertain; refresh or reconnect this account".into()));
                 let native = entry.native_kind();
                 let supported = entry.is_folder() || entry.is_shortcut() || !entry.mime_type.starts_with("application/vnd.google-apps.");
@@ -71,7 +73,7 @@ impl Snapshot {
                     status: status.join("; "),
                     can_open: available && matches!(account.mount, MountState::Mounted) && (supported || native.is_some()),
                     can_reveal: available && matches!(account.mount, MountState::Mounted),
-                    can_pin: (available && supported) || pinned,
+                    can_pin: (available && supported) || (pinned && !account.shortcut_errors.contains_key(id) && !discovery::scope_held(account, id)),
                     pinned, shortcut: entry.is_shortcut(),
                 });
             }

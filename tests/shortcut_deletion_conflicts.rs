@@ -31,7 +31,7 @@ impl Cloud {
     fn new() -> Arc<Self> {
         let mut link = entry("link", "original-link", "root", SHORTCUT);
         link.shortcut = Some(ShortcutDetails { target_id: "target".into(), target_mime_type: "application/octet-stream".into(), target_resource_key: Some("original-key".into()) });
-        let entries = [entry("root", "Root", "", FOLDER), entry("outside", "Outside", "", FOLDER),
+        let entries = [entry("root", "Root", "", FOLDER), entry("outside", "Destination", "root", FOLDER),
             entry("target", "target.bin", "outside", "application/octet-stream"),
             entry("new-target", "new-target.bin", "outside", "application/octet-stream"), link];
         Arc::new(Self { items: Mutex::new(entries.into_iter().map(|entry| {

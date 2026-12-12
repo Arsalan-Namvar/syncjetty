@@ -16,18 +16,21 @@ fn cycle() -> anyhow::Error {
     std::io::Error::from_raw_os_error(libc::ELOOP).into()
 }
 
+fn validate_hop(source: &Entry, target: &Entry, visited: &mut HashSet<String>) -> Result<()> {
+    if !visited.insert(source.id.clone()) || visited.len() > 40 || visited.contains(&target.id) { return Err(cycle()); }
+    let details = source.shortcut.as_ref().context("Shortcut target metadata is missing; refresh discovery")?;
+    anyhow::ensure!(target.id == details.target_id && target.mime_type == details.target_mime_type, "Shortcut target identity/type changed; refresh discovery");
+    Ok(())
+}
+
 impl Engine {
     pub(super) async fn shortcut_in_my_drive(&self, account_id: &str, credentials: &Credentials, source: &Entry) -> Result<bool, ProviderError> {
         let mut current = source.clone();
         let mut visited = HashSet::new();
         while current.is_shortcut() {
-            if !visited.insert(current.id.clone()) || visited.len() > 40 {
-                return Err(ProviderError::Configuration("Shortcut traversal cycle".into()));
-            }
             let target = self.provider_call(account_id, self.0.dependencies.drive.shortcut_target(credentials, &current)).await?;
-            let details = current.shortcut.as_ref().ok_or(ProviderError::InvalidResponse)?;
-            if target.id != details.target_id || target.mime_type != details.target_mime_type { return Err(ProviderError::InvalidResponse); }
-            if self.my_drive_ancestry(account_id, credentials, &target).await?.is_none() { return Ok(false); }
+            validate_hop(&current, &target, &mut visited).map_err(|error| ProviderError::Configuration(format!("Shortcut traversal cycle or invalid target: {error}")))?;
+            if !self.my_drive_ancestry(account_id, credentials, &target).await? { return Ok(false); }
             current = target;
         }
         Ok(true)
@@ -107,7 +110,6 @@ impl Engine {
         let credentials = if offline { None } else { Some(self.write_credentials(account_id).await?) };
         let mut visited = HashSet::new();
         while current.is_shortcut() {
-            if !visited.insert(current.id.clone()) || visited.len() > 40 { return Err(cycle()); }
             let details = current.shortcut.as_ref().context("Shortcut target metadata is missing; refresh discovery")?;
             let target = if let Some(credentials) = &credentials {
                 self.provider_call(account_id, self.0.dependencies.drive.shortcut_target(credentials, &current)).await?
@@ -116,18 +118,15 @@ impl Engine {
                 let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
                 known_entry(account, &details.target_id).ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENETDOWN))?
             };
-            anyhow::ensure!(target.id == details.target_id && target.mime_type == details.target_mime_type, "Shortcut target identity/type changed; refresh discovery");
-            if visited.contains(&target.id) || (target.is_folder() && ancestors.contains(&target.id)) { return Err(cycle()); }
+            validate_hop(&current, &target, &mut visited)?;
+            if target.is_folder() && ancestors.contains(&target.id) { return Err(cycle()); }
             if let Some(credentials) = &credentials {
                 match self.my_drive_ancestry(account_id, credentials, &target).await? {
-                    Some(_) => {},
-                    None => {
+                    true => {},
+                    false => {
                         let mut state = self.0.state.lock().await;
                         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
-                        for listing in &mut account.listings { listing.entries.retain(|entry| entry.id != source); }
-                        account.shortcut_targets.retain(|entry| entry.id != target.id);
-                        account.listings.retain(|listing| listing.folder_id != target.id);
-                        account.discovery_holds.insert(target.id.clone(), "Shortcut target left My Drive; local work retained, external access withheld".into());
+                        discovery::invalidate_scope(account, &target.id);
                         state.persist()?;
                         bail!("Shortcut target is outside this account's My Drive");
                     },

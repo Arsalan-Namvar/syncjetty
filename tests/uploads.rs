@@ -582,6 +582,11 @@ async fn version_maturation_requires_the_same_tag_and_unchanged_baseline_metadat
         if change != "version-before-save" { save(mount.join("maturing.txt"), b"next local save").await; }
         {
             let mut items = cloud.items.lock().unwrap();
+            if change == "parents" {
+                items.insert(("alice".into(), "other-parent".into()), CloudItem {
+                    metadata: RemoteFile { entry: entry("other-parent", "Other folder", "root", true), revision: "etag-parent".into(), can_edit: true, can_add_children: true }, bytes: vec![],
+                });
+            }
             let item = items.get_mut(&("alice".into(), id.clone())).unwrap();
             item.metadata.entry.version = Some("matured-version".into());
             match change {

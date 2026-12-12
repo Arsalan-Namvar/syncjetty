@@ -77,6 +77,12 @@ fn affected_entries(account: &Account, id: &str) -> HashSet<String> {
             }
         }
     }
+    for entry in &account.shortcut_targets {
+        for parent in &entry.parents { children.entry(parent).or_default().push(&entry.id); }
+    }
+    for entry in account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets) {
+        if let Some(shortcut) = &entry.shortcut { children.entry(&shortcut.target_id).or_default().push(&entry.id); }
+    }
     let mut affected = HashSet::from([id.to_owned()]);
     let mut pending = vec![id];
     while let Some(parent) = pending.pop() {
@@ -112,6 +118,22 @@ pub(crate) fn scope_held(account: &Account, id: &str) -> bool {
         if let Some(ancestors) = parents.get(entry) { pending.extend(ancestors.iter().copied()); }
     }
     false
+}
+
+pub(super) fn invalidate_scope(account: &mut Account, id: &str) {
+    let affected = affected_entries(account, id);
+    let pending = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id) && upload.state != UploadState::Uploaded)
+        .map(|upload| upload.entry_id.clone()).collect::<Vec<_>>();
+    for id in pending { hold_conflict(account, &id, "Drive move outside streamed scope versus local edit; pending upload retained for review"); }
+    // Scope revocation is not deletion evidence. Keep cached bytes, upload
+    // baselines and namespace journals for explicit review/export, not browsing.
+    let local_work = account.uploads.iter().filter(|upload| affected.contains(&upload.entry_id) && upload.state != UploadState::Uploaded).map(|upload| upload.entry_id.as_str())
+        .chain(account.namespace_changes.iter().filter(|change| affected.contains(&change.entry_id)).map(|change| change.entry_id.as_str())).collect::<HashSet<_>>();
+    for listing in &mut account.listings { listing.entries.retain(|entry| !affected.contains(&entry.id) || (!entry.is_shortcut() && local_work.contains(entry.id.as_str()))); }
+    account.listings.retain(|listing| !affected.contains(&listing.folder_id) || !listing.entries.is_empty());
+    account.shortcut_targets.retain(|entry| !affected.contains(&entry.id));
+    account.downloads.retain(|download| !affected.contains(&download.entry_id));
+    for id in affected { account.discovery_holds.insert(id, "Item left My Drive; pending local work retained, external access withheld".into()); }
 }
 
 fn remove_observed_entry(account: &mut Account, id: &str, reason: &str) {
@@ -156,7 +178,8 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
     if changes.is_empty() { return; }
     for change in changes {
         let id = mount_entry_id(account, &change.id).to_owned();
-        let known = account.listings.iter().any(|listing| listing.folder_id == id || listing.entries.iter().any(|entry| entry.id == id));
+        let known = account.listings.iter().any(|listing| listing.folder_id == id || listing.entries.iter().any(|entry| entry.id == id))
+            || account.shortcut_targets.iter().any(|entry| entry.id == id);
         if change.removed {
             if account.listings.iter().any(|listing| listing.incomplete && (listing.folder_id == id || affected_entries(account, &listing.folder_id).contains(&id))) {
                 account.discovery_holds.insert(id, "Incomplete or unavailable inventory cannot confirm destructive changes; retry complete discovery".into());
@@ -201,9 +224,8 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
                 let id = upload.entry_id.clone();
                 hold_conflict(account, &id, "Drive placement changed without a verifiable content baseline; pending local edit retained for review");
             }
-            if known && outside.contains(&id) && !scope_held(account, &id) {
-                remove_observed_entry(account, &id, "Drive move outside streamed scope versus local edit; pending upload retained for review");
-                account.discovery_holds.insert(id.clone(), "Item left My Drive; pending local work retained, external access withheld".into());
+            if known && outside.contains(&id) {
+                invalidate_scope(account, &id);
             } else if known {
                 account.discovery_holds.insert(id, "Drive placement is uncertain; local data retained until ancestry is accessible".into());
             }
@@ -226,7 +248,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
 
 impl Engine {
     pub(super) async fn require_my_drive_entry(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<(), ProviderError> {
-        if self.my_drive_ancestry(account_id, credentials, entry).await?.is_none() {
+        if !self.my_drive_ancestry(account_id, credentials, entry).await? {
             return Err(ProviderError::Configuration("Item is outside this account's My Drive; local work retained".into()));
         }
         Ok(())
@@ -235,7 +257,14 @@ impl Engine {
     pub(super) async fn admit_shortcut_metadata(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<bool, ProviderError> {
         if !entry.is_shortcut() { return Ok(true); }
         match self.shortcut_in_my_drive(account_id, credentials, entry).await {
-            Ok(supported) => Ok(supported),
+            Ok(supported) => {
+                if supported {
+                    let mut state = self.0.state.lock().await;
+                    let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
+                    account.shortcut_errors.remove(&entry.id);
+                }
+                Ok(supported)
+            },
             Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => Err(error),
             Err(error) => {
                 let mut state = self.0.state.lock().await;
@@ -247,13 +276,12 @@ impl Engine {
     }
 
     /// Inspected metadata proves placement but is not an alternative root.
-    pub(super) async fn my_drive_ancestry(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<Option<Vec<Entry>>, ProviderError> {
+    pub(super) async fn my_drive_ancestry(&self, account_id: &str, credentials: &Credentials, entry: &Entry) -> Result<bool, ProviderError> {
         let root = self.0.state.lock().await.snapshot.accounts.iter().find(|account| account.identity.id == account_id)
             .ok_or(ProviderError::InvalidResponse)?.identity.root_id.clone();
-        if entry.id == root { return Ok(Some(Vec::new())); }
+        if entry.id == root { return Ok(true); }
         let mut next = entry.parents.clone();
         let mut visited = HashSet::new();
-        let mut ancestors = Vec::new();
         let mut connected = false;
         while let Some(parent) = next.pop() {
             if parent == root { connected = true; continue; }
@@ -265,9 +293,8 @@ impl Engine {
                 })?;
             if remote.entry.id != parent || !remote.entry.is_folder() { return Err(ProviderError::InvalidResponse); }
             next.extend(remote.entry.parents.iter().cloned());
-            ancestors.push(remote.entry);
         }
-        Ok(connected.then_some(ancestors))
+        Ok(connected)
     }
 
     pub(super) async fn resolve_change_ancestry(&self, account_id: &str, credentials: &Credentials, changes: Vec<MetadataChange>) -> Result<(Vec<MetadataChange>, HashSet<String>), ProviderError> {
@@ -277,8 +304,8 @@ impl Engine {
             if !change.removed {
                 if let Some(entry) = &change.entry {
                     match self.my_drive_ancestry(account_id, credentials, entry).await {
-                        Ok(Some(_)) => {},
-                        Ok(None) => { outside.insert(change.id.clone()); },
+                        Ok(true) => {},
+                        Ok(false) => { outside.insert(change.id.clone()); },
                         Err(error @ (ProviderError::Unauthorized | ProviderError::Unavailable)) => return Err(error),
                         Err(_) => {
                             let mut state = self.0.state.lock().await;
@@ -292,8 +319,7 @@ impl Engine {
                     if !self.admit_shortcut_metadata(account_id, credentials, entry).await? {
                         let mut state = self.0.state.lock().await;
                         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-                        for listing in &mut account.listings { listing.entries.retain(|known| known.id != change.id); }
-                        account.shortcut_targets.clear();
+                        invalidate_scope(account, &change.id);
                         continue;
                     }
                 }

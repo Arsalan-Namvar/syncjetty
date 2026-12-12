@@ -105,12 +105,8 @@ import type { TypedConflictReview, ReviewedEntry } from './bridge';
             <dt>Name</dt><dd>{{ side.entry.name }}</dd>
             <dt>Type</dt><dd>{{ side.entry.mime_type }}</dd>
             <dt>Size in bytes</dt><dd>{{ side.entry.size ?? 'Unavailable' }}</dd>
-            <dt>Metadata version</dt><dd>{{ side.entry.version ?? 'Unavailable' }}</dd>
-            <dt>Content revision</dt><dd>{{ side.entry.content_revision ?? 'Unavailable' }}</dd>
             <dt>Modified time (saved metadata)</dt><dd>{{ side.entry.modified_time ?? 'Unavailable' }}</dd>
-            <dt>Parent identities / placement</dt><dd>{{ side.entry.parents.join(', ') || 'Unavailable' }}</dd>
             @if (side.entry.shortcut) {
-              <dt>Shortcut target identity (not the item being resolved)</dt><dd>{{ shortcutDetail(side.entry, 'targetId') }}</dd>
               <dt>Shortcut target type</dt><dd>{{ shortcutDetail(side.entry, 'targetMimeType') }}</dd>
             }
           </dl>
@@ -119,7 +115,7 @@ import type { TypedConflictReview, ReviewedEntry } from './bridge';
     </div>
     @if (review().kind === 'namespace') { <p>Only name and placement are being resolved. Contents remain unchanged.</p> }
     @if (restored(); as entry) {
-      <p>Restoration already started · {{ entry.name }} · replacement Drive identity: {{ entry.id }} · metadata version: {{ entry.version ?? 'Unavailable' }}.</p>
+      <p>Restoration already started · {{ entry.name }} · the existing replacement will be revalidated before retrying.</p>
     }
     <p>Saved metadata only · no content preview. Shortcut choices affect the shortcut, never its target or target contents.</p>`,
   styles: [`:host { display:block; min-width:0; overflow-wrap:anywhere; } .version-comparison { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } section { min-width:0; } dt { font-weight:600; } dd { margin:4px 0 12px; white-space:pre-wrap; user-select:text; } @media(max-width:520px) { .version-comparison { grid-template-columns:minmax(0,1fr); } }`],
@@ -185,14 +181,14 @@ export class PendingWorkComponent {
     const scope = ' Only this account and this reviewed item resolution are affected. Shortcut targets and target contents are never modified; access is never borrowed from another account.';
     if (review.kind === 'namespace') return (choice === 'KeepLocal' ? 'Apply the reviewed local name and parent placement to the reviewed Drive identity; contents remain unchanged.' : 'Discard the reviewed local rename/move intent and restore the reviewed Drive name and placement locally; contents remain unchanged.') + scope;
     const r = review.review;
-    if (choice === 'DeleteBoth') return `Permanently remove local and Drive identity ${r.local.id} / ${r.remote.file.entry.id}, including surviving contents. No Trash or recovery copy. Remote folders remain held: deletion is unsupported even for empty folders.` + scope;
-    if (r.local_deleted) return `Preserve edited Drive survivor ${r.remote.file.entry.id} (${r.remote.file.entry.name}), content revision ${r.remote.file.entry.content_revision ?? 'unavailable'}, and restore the reviewed synchronized name and placement on both sides. The surviving Drive identity is retained; shortcut target details are preserved.` + scope;
+    if (choice === 'DeleteBoth') return 'Permanently remove the reviewed local and Drive item, including surviving contents. No Trash or recovery copy. Remote folders remain held: deletion is unsupported even for empty folders.' + scope;
+    if (r.local_deleted) return `Preserve edited Drive survivor (${r.remote.file.entry.name}) and restore the reviewed synchronized name and placement on both sides. The surviving Drive identity is retained; shortcut target details are preserved.` + scope;
     const destination = r.restored
-      ? `Continue the interrupted restoration using already restored Drive identity ${r.restored.entry.id} (${r.restored.entry.name}), validator ${r.restored.revision}; the engine revalidates it before retrying.`
+      ? `Continue the interrupted restoration using the already restored replacement (${r.restored.entry.name}); the engine revalidates it before retrying.`
       : r.remote.trashed
-        ? `Create a replacement with a fresh Drive identity at the reviewed synchronized location. Deleted Drive identity ${r.remote.file.entry.id} is not restored or reused.`
-        : `Bring moved-out Drive identity ${r.remote.file.entry.id} back to the reviewed synchronized location, then apply the reviewed local contents.`;
-    return `Preserve edited local survivor ${r.local.id} (${r.local.name}) on both sides. ${destination} Local digest: ${r.local_digest ?? 'unavailable'}.` + scope;
+        ? 'Create a replacement with a fresh Drive identity at the reviewed synchronized location. The deleted Drive identity is not restored or reused.'
+        : 'Bring the moved-out Drive item back to the reviewed synchronized location, then apply the reviewed local contents. The existing Drive identity is retained.';
+    return `Preserve edited local survivor (${r.local.name}) on both sides. ${destination}` + scope;
   }
   async reviewTyped(item: PendingItem): Promise<void> {
     if (this.busy() || this.stale() || this.missing()) return;
@@ -308,13 +304,7 @@ export class PendingWorkComponent {
         this.categorySelection.set(category);
         this.resolveCategoryPage = true;
         clearTimeout(this.timer);
-        if (category?.count === 0) {
-          const label = category.kind === 'upload' ? 'uploads waiting' : category.kind === 'conflict' ? 'conflicts' : 'held operations';
-          this.message.set('No ' + label + ' reported for ' + this.identity().email + ' in the latest account status. No recovery was requested.');
-          this.loading.set(false);
-        } else {
-          void this.refresh();
-        }
+        void this.refresh();
       });
     });
     inject(DestroyRef).onDestroy(() => { this.disposed = true; ++this.serial; clearTimeout(this.timer); this.contentDialog?.close(false); });
@@ -354,17 +344,15 @@ export class PendingWorkComponent {
       if (this.disposed || serial !== this.serial) return;
       this.page.set(page); this.offset.set(page.offset); this.stale.set(null); this.fetchedAt.set(new Date());
       const category = this.categorySelection();
-      const resolveCategory = category !== null && this.resolveCategoryPage;
+      const resolveCategory = category !== null && (this.resolveCategoryPage || this.target() === null);
       if (category && resolveCategory) {
         this.resolveCategoryPage = false;
-        const item = category.count === 0 ? undefined : page.rows.find(row => category.kind === 'held'
+        const item = page.rows.find(row => category.kind === 'held'
           ? ['namespace', 'scope', 'name'].includes(row.target.kind)
           : row.target.kind === category.kind && (category.kind !== 'upload' || row.state !== 'Completed'));
         this.target.set(item?.target ?? null); this.selected.set(item ?? null); this.missing.set(false);
         const label = category.kind === 'upload' ? 'uploads waiting' : category.kind === 'conflict' ? 'conflicts' : 'held operations';
-        this.message.set(item ? null : category.count === 0
-          ? 'No ' + label + ' reported in the latest account status. No recovery was requested.'
-          : 'No ' + label + ' on this queue page. Use Next pending work to inspect another page when available. No recovery was requested.');
+        this.message.set(item ? null : 'No ' + label + ' on this queue page. Use Next pending work to inspect another page when available. No recovery was requested.');
       }
       if (!resolveCategory && this.target()) {
         this.missing.set(page.selected === null);

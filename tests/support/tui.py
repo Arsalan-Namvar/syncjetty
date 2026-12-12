@@ -99,6 +99,8 @@ def close():
 
 
 try:
+    expect("Syncjetty | My Drive")
+    expect("Backspace parent")
     expect("No connected accounts")
     key(b"c")
     expect("Authorizing:")

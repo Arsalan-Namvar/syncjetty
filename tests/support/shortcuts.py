@@ -99,7 +99,7 @@ try:
     os.write(master, b"q")
     process.wait(timeout=5)
     assert process.returncode == 0, buffer[-8000:]
-    print("Actual PTY p pinned target bytes; Enter opened an outside-root shortcut child through its mounted portal; native mounted shortcut and portal opened validated URLs and rejected an external symlink.")
+    print("Actual PTY p pinned exact My Drive target bytes; Enter opened an internal shortcut child through its mounted portal; native mounted shortcuts opened validated URLs and rejected an external symlink.")
 finally:
     if process.poll() is None:
         os.write(master, b"q")

@@ -128,7 +128,7 @@ impl DesktopDrive {
             "denied" => ("denied.bin", "mixed", "file", None),
             "cycle" => ("Cycle shortcut", "mixed", "shortcut", Some("cycle")),
             "link" => ("Target shortcut", "root", "shortcut", Some("target")),
-            "target" => ("target.bin", "", "file", None),
+            "target" => ("target.bin", "root", "file", None),
             "space" => ("low-space.bin", "root", "file", None),
             "slow" => ("slow.bin", "root", "file", None),
             "demand" => ("on-demand.bin", "root", "file", None),
@@ -444,5 +444,18 @@ fn graphical_settings_on_real_desktop() {
         panic!("Desktop acceptance failed; private child evidence retained at {}\n{}\n{}",
             evidence.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn graphical_my_drive_navigation_on_real_desktop() {
+    if std::env::var("SYNCJETTY_TEST_DESKTOP").as_deref() != Ok("1") {
+        eprintln!("SKIPPED My Drive graphical navigation: opt in with SYNCJETTY_TEST_DESKTOP=1; this is not desktop evidence");
+        return;
+    }
+    let output = Process::new("node").arg("graphical/acceptance.cjs").arg("--my-drive")
+        .env("SYNCJETTY_ENGINE", env!("CARGO_BIN_EXE_syncjetty"))
+        .env("SYNCJETTY_SETTINGS_FIXTURE", std::env::current_exe().unwrap()).output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     eprint!("{}", String::from_utf8_lossy(&output.stdout));
 }

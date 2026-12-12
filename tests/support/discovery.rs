@@ -28,6 +28,9 @@ pub fn entry(id: &str, name: &str, parent: &str, folder: bool) -> Entry {
 struct Event { id: String, removed: bool, confirmed: Option<Entry> }
 pub struct State {
     pub items: HashMap<String, Item>,
+    pub injected_entries: Vec<Entry>,
+    pub downloaded_ids: Vec<String>,
+    pub mutations: Vec<String>,
     events: Vec<Event>,
     pub scope_error: Option<ProviderError>,
     pub list_error: Option<ProviderError>,
@@ -49,7 +52,7 @@ impl Cloud {
         for (id, name, parent, folder) in [("root", "Root", "", true), ("folder", "Folder", "root", true), ("existing", "existing.bin", "root", false), ("safe", "safe.bin", "root", false)] {
             items.insert(id.into(), Item { metadata: RemoteFile { entry: entry(id, name, parent, folder), revision: "etag-1".into(), can_edit: true, can_add_children: true }, bytes: if folder { vec![] } else { ORIGINAL.to_vec() } });
         }
-        Arc::new(Self(Mutex::new(State { items, events: vec![], scope_error: None, list_error: None, changes_error: None, fail_cursor: None, downloads_unavailable: false, uploads_unavailable: false, inspections_unavailable: false, paginate: false, incomplete: false, race_on_first_page: false, listing: None, next_id: 0 })))
+        Arc::new(Self(Mutex::new(State { items, injected_entries: vec![], downloaded_ids: vec![], mutations: vec![], events: vec![], scope_error: None, list_error: None, changes_error: None, fail_cursor: None, downloads_unavailable: false, uploads_unavailable: false, inspections_unavailable: false, paginate: false, incomplete: false, race_on_first_page: false, listing: None, next_id: 0 })))
     }
     pub fn item(&self, id: &str) -> Item { self.0.lock().unwrap().items[id].clone() }
     pub fn add(&self, id: &str, name: &str) {
@@ -102,6 +105,7 @@ impl Drive for Cloud {
         let mut s = self.0.lock().unwrap();
         if let Some(error) = &s.list_error { return Err(error.clone()); }
         let mut entries: Vec<_> = s.items.values().filter(|i| i.metadata.entry.parents.iter().any(|p| p == folder)).map(|i| i.metadata.entry.clone()).collect();
+        entries.extend(s.injected_entries.iter().cloned());
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         if s.paginate && folder == "root" {
             if page.is_none() { s.listing = Some(entries); }
@@ -146,7 +150,8 @@ impl Drive for Cloud {
     }
     async fn download(&self, _: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
         let bytes = {
-            let s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap();
+            s.downloaded_ids.push(entry.id.clone());
             if s.downloads_unavailable { return Err(ProviderError::Unavailable); }
             s.items.get(&entry.id).ok_or(ProviderError::NotFound)?.bytes.clone()
         };
@@ -158,7 +163,11 @@ impl Drive for Cloud {
         Ok(format!("reserved-{}", state.next_id))
     }
     async fn upload(&self, _: &Credentials, request: &UploadRequest, source: &Path) -> Result<RemoteFile, ProviderError> {
-        if self.0.lock().unwrap().uploads_unavailable { return Err(ProviderError::Unavailable); }
+        {
+            let mut state = self.0.lock().unwrap();
+            state.mutations.push(format!("upload:{}", request.entry.id));
+            if state.uploads_unavailable { return Err(ProviderError::Unavailable); }
+        }
         let bytes = tokio::fs::read(source).await.map_err(|_| ProviderError::Unavailable)?;
         let mut s = self.0.lock().unwrap();
         if request.expected_revision.is_none() {
@@ -180,6 +189,7 @@ impl Drive for Cloud {
     }
     async fn mutate_namespace(&self, _: &Credentials, expected: &RemoteFile, desired: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
         let mut state = self.0.lock().unwrap();
+        state.mutations.push(format!("namespace:{}", expected.entry.id));
         let item = state.items.get(&expected.entry.id).ok_or(ProviderError::NotFound)?;
         if item.metadata.revision != expected.revision { return Err(ProviderError::Conflict); }
         if desired.is_some() || expected.entry.is_folder() { return Err(ProviderError::Conflict); }

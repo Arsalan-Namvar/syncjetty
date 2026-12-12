@@ -459,10 +459,9 @@ impl Engine {
     }
     pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
         if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
-        let (entry, remote_entry, cached) = {
+        let (entry, remote_entry, cached, held) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
-            anyhow::ensure!(!discovery::scope_held(account, entry_id), "Entry scope is held; cloud contents withheld, accepted local work retained");
             let entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).context("File not discovered in this account")?.clone();
             anyhow::ensure!(!entry.is_folder() && !entry.mime_type.starts_with("application/vnd.google-apps."), "Only ordinary file targets have downloadable contents");
             if let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|entry| entry.id == entry_id)) {
@@ -476,7 +475,8 @@ impl Engine {
                 let id = remote_entry_id(account, parent).context("Parent identity is still pending upload")?;
                 if id != parent.as_str() { *parent = id.to_owned(); }
             }
-            (entry, remote_entry, cached)
+            let held = discovery::scope_held(account, entry_id);
+            (entry, remote_entry, cached, held)
         };
         let key = cache::content_key(account_id, &entry);
         let complete = self.0.cache.join(&key);
@@ -489,6 +489,7 @@ impl Engine {
                 }
             }
         }
+        anyhow::ensure!(!held, "Entry scope is held; cloud contents withheld, accepted local work retained");
         self.network_available(account_id).await?;
         let expected = entry.size.as_deref().context("Missing file size")?.parse::<u64>()?;
         let _reservation = self.reserve_space(account_id, entry_id, expected, true).await?;
@@ -564,6 +565,7 @@ impl Engine {
         let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && matches!(account.mount, MountState::Mounted)).context("Mount this account before opening")?;
         anyhow::ensure!(!discovery::scope_held(account, entry_id), "Entry access is held; refresh this account before opening");
         anyhow::ensure!(!namespace::hidden(account, entry_id), "Entry is no longer available in this account");
+        if let Some(reason) = account.shortcut_errors.get(entry_id) { bail!("{reason}"); }
         if let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|entry| entry.id == entry_id)) {
             let entry = listing.entries.iter().find(|entry| entry.id == entry_id).unwrap();
             if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }

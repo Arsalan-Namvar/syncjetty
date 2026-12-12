@@ -1,5 +1,7 @@
 # Ship streaming-only storage with TUI and desktop controls
 
+The My Drive-only scope decision in [ADR-0006](0006-my-drive-only-storage-scope.md) supersedes this ADR's support for Workspace Shared Drives, the separate shared-with-you section, and shortcut access to targets outside My Drive. Other decisions below remain in force.
+
 The first release will provide on-demand streamed storage rather than mirrored folder pairs, superseding the earlier mirrored-folder design and single-account restriction. The user chose broader Google Drive for Windows-style functionality and then explicitly selected streaming only, with up to four simultaneous Google accounts, offline pinning and edits, filename search across accounts including cloud-only entries, and support for both shared folders and Workspace Shared Drives.
 
 The product includes a Rust/Linux TUI, a tray menu, and a graphical settings window; the latter two were explicitly selected together rather than limiting desktop integration to notifications and opening files. Google Docs/Sheets/Slides appear as browser-opening entries, not exported local documents or a Syncjetty-native offline editor. File-content search remains outside the confirmed search scope.

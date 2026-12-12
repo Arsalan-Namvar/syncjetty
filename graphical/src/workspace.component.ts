@@ -69,6 +69,7 @@ export class WorkspaceComponent {
   private disposed = false;
   private navigationReview: number | null = null;
   private categoryRequest = 0;
+  private disconnectReturnRoute: Route = 'overview';
 
   constructor() {
     this.destroyRef.onDestroy(() => {
@@ -125,6 +126,7 @@ export class WorkspaceComponent {
   navigate(route: Route, focusAction?: 'reconnect'): void {
     ++this.categoryRequest;
     this.recoveryContext.set(null);
+    if (route === 'disconnect') this.disconnectReturnRoute = this.route();
     this.route.set(route);
     if (route === 'overview') void this.refresh();
     if (route === 'preferences') void this.refreshStartup();
@@ -159,9 +161,10 @@ export class WorkspaceComponent {
     } else {
       const accountId = this.selectedIdentity()?.id;
       if (this.focusFrame !== undefined) cancelAnimationFrame(this.focusFrame);
-      this.route.set('overview');
+      const returnRoute = this.disconnectReturnRoute;
+      this.route.set(returnRoute);
       afterNextRender(() => {
-        if (this.disposed || this.route() !== 'overview' || this.selectedIdentity()?.id !== accountId) return;
+        if (this.disposed || this.route() !== returnRoute || this.selectedIdentity()?.id !== accountId) return;
         this.disconnectAction()?.nativeElement.focus();
       }, { injector: this.injector });
     }
@@ -206,8 +209,11 @@ export class WorkspaceComponent {
   private async openNavigation(target: NavigationTarget): Promise<void> {
     this.navigationReview = null;
     try {
-      if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open setup dialog, then retry this review. Pending Google sign-in was not cancelled.');
+      if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open dialog, then retry. Sign-in and local work are unchanged.');
       const health = await window.syncjetty.status();
+      if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open dialog, then retry. Sign-in and local work are unchanged.');
+      this.actionError.set(null);
+      this.actionMessage.set(null);
       this.adoptHealth(health);
       if (!target.accountId) {
         this.selection.set(null); this.navigate('accounts');
@@ -223,6 +229,7 @@ export class WorkspaceComponent {
         if (pending && target.entryId) {
           const item = { kind: target.problem, id: target.entryId };
           const review = await window.syncjetty.pending(account.identity.id, 0, item, 0);
+          if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open dialog, then retry. No recovery was executed.');
           if (!review.selected) {
             this.navigate('pending');
             throw new Error('Requested pending review is no longer available for ' + account.identity.email + '. Refresh Pending work to inspect current work; no resolution was executed.');
@@ -255,10 +262,10 @@ export class WorkspaceComponent {
     const operation = this.health()?.authorization_operation;
     if (this.actionBusy() || !operation || operation.reconnect !== null) return;
     this.actionBusy.set(true); this.actionError.set(null);
-    this.actionMessage.set('Waiting for Google sign-in cancellation; credential publication must settle before cancellation is acknowledged.');
+    this.actionMessage.set('Cancelling Google sign-in… Waiting for credential publication.');
     try {
       this.adoptHealth(await window.syncjetty.cancelSetup(operation.id));
-      this.actionMessage.set('Google sign-in cancellation acknowledged. Existing accounts and pending local work were retained.');
+      this.actionMessage.set('Google sign-in cancellation acknowledged. Accounts and local work are unchanged.');
     } catch (error) {
       this.actionMessage.set(null);
       this.actionError.set('Google sign-in cancellation was not acknowledged. Refresh health and retry: ' + this.errorMessage(error));
@@ -267,20 +274,20 @@ export class WorkspaceComponent {
 
   async closeWindow(): Promise<void> {
     try { await window.syncjetty.closeWindow(); }
-    catch (error) { this.actionError.set('Could not close the window: ' + this.errorMessage(error)); }
+    catch (error) { this.actionError.set('Could not close the window. Try Close window again; Quit Syncjetty requests safe shutdown instead. ' + this.errorMessage(error)); }
   }
 
   async quit(): Promise<void> {
     if (this.actionBusy()) return;
     this.actionBusy.set(true);
     this.actionError.set(null);
-    this.actionMessage.set('Requesting safe shutdown…');
+    this.actionMessage.set('Safely unmounting drives and stopping background work…');
     try {
       await window.syncjetty.quit();
       this.actionMessage.set('Safe shutdown acknowledged.');
     } catch (error: unknown) {
       this.actionMessage.set(null);
-      this.actionError.set('Quit refused or failed. Close this account’s open files, directories and storage openers, then retry Quit Syncjetty. The window remains open and retained work is not cloud-complete: ' + this.errorMessage(error));
+      this.actionError.set('Quit refused or failed. Close open files, directories and storage openers, then retry Quit Syncjetty. The window stays open; local work is retained. ' + this.errorMessage(error));
     } finally {
       this.actionBusy.set(false);
     }

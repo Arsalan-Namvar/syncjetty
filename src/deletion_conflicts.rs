@@ -210,6 +210,9 @@ impl Engine {
         self.save_deletion_review(account_id, id, Some(current.clone())).await?;
         let Some((review, choice)) = resolution else { return Ok(()); };
         anyhow::ensure!(review == current, "Reviewed deletion conflict changed; explicitly confirm the refreshed states");
+        if !current.remote.trashed {
+            self.require_my_drive_entry(account_id, &credentials, &current.remote.file.entry).await?;
+        }
         if current.local.is_shortcut() {
             self.resolve_shortcut_deletion(account_id, id, &current, choice, &credentials).await?;
             drop(_content);

@@ -91,7 +91,7 @@ struct State {
 }
 impl State {
     fn new() -> Self { Self { snapshot: Snapshot::default(), connected: false, connection_error: Some("Connecting to daemon…".into()), action_error: None, infrastructure: Some("Waiting for a StatusNotifier host".into()), account_ids: HashMap::new(), next_id: 100, revision: 0, emitted_revision: Cell::new(u32::MAX), root: Node::new(0, "Syncjetty", true), actions: HashMap::new(), busy: false } }
-    fn attention(&self) -> bool { self.connection_error.is_some() || self.action_error.is_some() || self.infrastructure.is_some() || self.snapshot.accounts.iter().any(|a| a.needs_reconnect || a.check_error.is_some() || a.shared_drive_error.is_some() || !a.conflicts.is_empty() || !a.discovery_holds.is_empty() || a.pins.iter().any(|p| matches!(p.state, PinState::Error(_))) || a.downloads.iter().any(|d| matches!(d.state, ContentState::Failed(_))) || a.namespace_changes.iter().any(|n| n.error.is_some()) || a.uploads.iter().any(|u| matches!(u.state, UploadState::Failed(_)))) }
+    fn attention(&self) -> bool { self.connection_error.is_some() || self.action_error.is_some() || self.infrastructure.is_some() || self.snapshot.accounts.iter().any(|a| a.needs_reconnect || a.check_error.is_some() || !a.conflicts.is_empty() || !a.discovery_holds.is_empty() || a.pins.iter().any(|p| matches!(p.state, PinState::Error(_))) || a.downloads.iter().any(|d| matches!(d.state, ContentState::Failed(_))) || a.namespace_changes.iter().any(|n| n.error.is_some()) || a.uploads.iter().any(|u| matches!(u.state, UploadState::Failed(_)))) }
     fn summary(&self) -> String {
         if let Some(error) = &self.connection_error { return format!("Daemon unavailable — {error}"); }
         if let Some(error) = &self.action_error { return format!("Action failed — {error}"); }
@@ -151,7 +151,6 @@ fn account_state(a: &Account) -> String {
     let pending = a.uploads.iter().filter(|u| u.state != UploadState::Uploaded).count() + a.namespace_changes.len();
     parts.push(format!("{pending} pending · {} conflicts", a.conflicts.len()));
     if let Some(error) = &a.check_error { parts.push(error.clone()); }
-    if let Some(error) = &a.shared_drive_error { parts.push(error.clone()); }
     for upload in &a.uploads { if let UploadState::Failed(error) = &upload.state { parts.push(error.clone()); } }
     for change in &a.namespace_changes { if let Some(error) = &change.error { parts.push(error.clone()); } }
     for pin in &a.pins { if let PinState::Error(reason) = &pin.state { parts.push(format!("Offline pin {} incomplete: {reason} — review/retry in settings", pin.entry_id)); } }

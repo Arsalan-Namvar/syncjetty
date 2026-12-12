@@ -97,13 +97,7 @@ impl Drive for Cloud {
         if s.items.get(folder).is_some_and(|i| i.metadata.entry.id == folder && i.metadata.entry.is_folder()) { Ok(()) } else { Err(ProviderError::NotFound) }
     }
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok(self.0.lock().unwrap().events.len().to_string()) }
-    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
-        let s = self.0.lock().unwrap();
-        if let Some(error) = &s.list_error { return Err(error.clone()); }
-        let mut entries = s.items.values().filter(|item| item.metadata.entry.is_shared_root()).map(|item| item.metadata.entry.clone()).collect::<Vec<_>>();
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(Page { entries, next_page: None, incomplete: s.incomplete })
-    }
+    
     async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
         let mut s = self.0.lock().unwrap();
         if let Some(error) = &s.list_error { return Err(error.clone()); }
@@ -145,6 +139,10 @@ impl Drive for Cloud {
         // Google v2 inspection has validators/capabilities but no v3 presentation metadata.
         remote.entry.access = None;
         Ok(remote)
+    }
+    async fn shortcut_target(&self, credentials: &Credentials, shortcut: &Entry) -> Result<Entry, ProviderError> {
+        let target = &shortcut.shortcut.as_ref().ok_or(ProviderError::InvalidResponse)?.target_id;
+        Ok(self.inspect(credentials, target).await?.entry)
     }
     async fn download(&self, _: &Credentials, entry: &Entry, destination: &Path) -> Result<(), ProviderError> {
         let bytes = {

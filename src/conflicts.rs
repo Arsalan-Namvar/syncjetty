@@ -206,21 +206,15 @@ impl Engine {
     }
 
     pub(super) async fn verify_conflict_ancestry(&self, account_id: &str, credentials: &Credentials, parent: &str) -> Result<()> {
-        let (root, shared_roots) = {
+        let root = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id).context("Unknown account")?;
-            (account.identity.root_id.clone(), account.listings.iter().filter(|listing| listing.folder_id == SHARED_FOLDER_ID)
-                .flat_map(|listing| &listing.entries).filter(|entry| entry.is_shared_root()).map(|entry| entry.id.clone())
-                .chain(account.shared_drives.iter().filter(|drive| drive.available && account.shared_drive_error.is_none()).map(|drive| drive.id.clone())).collect::<HashSet<_>>())
+            account.identity.root_id.clone()
         };
         let mut next = parent.to_owned();
         let mut visited = HashSet::new();
         while next != root {
             anyhow::ensure!(visited.insert(next.clone()), "Drive ancestry is cyclic or uncertain");
-            if shared_roots.contains(&next) {
-                self.provider_call(account_id, self.0.dependencies.drive.verify_scope(credentials, &next)).await?;
-                return Ok(());
-            }
             let remote = self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &next)).await?;
             anyhow::ensure!(remote.entry.id == next && remote.entry.is_folder() && remote.entry.parents.len() == 1, "Drive ancestry is outside this account's streamed scope or uncertain");
             next = remote.entry.parents[0].clone();

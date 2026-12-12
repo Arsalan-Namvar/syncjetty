@@ -1,4 +1,4 @@
-use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Discovery, MountState, PinState, SHARED_DRIVES_ROOT, SHARED_FOLDER_ID, Snapshot, UploadState, ipc::Client};
+use crate::{Account, Command, ConflictChoice, ConflictReview, ContentState, DELETION_WARNING, DeletionChoice, DeletionReview, Discovery, MountState, PinState, Snapshot, UploadState, ipc::Client};
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{Hide, MoveTo, Show}, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -583,16 +583,6 @@ impl View {
                 }
             }
             KeyCode::Tab | KeyCode::BackTab => self.cycle_account(key.code == KeyCode::BackTab),
-            KeyCode::Char('h') => {
-                if let Some(account) = self.account() {
-                    let shared = self.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID);
-                    let root = if shared { (account.identity.root_id.clone(), "My Drive".into()) }
-                        else { (SHARED_FOLDER_ID.to_owned(), "Shared with you".into()) };
-                    self.folders.insert(account.identity.id.clone(), vec![root]);
-                    self.selected = 0;
-                    self.browse(sender, false);
-                }
-            }
             KeyCode::Char('m') => {
                 if self.review.is_none() {
                     if let Some(account) = self.account().filter(|account| !matches!(account.mount, MountState::Mounted | MountState::Mounting)) {
@@ -639,18 +629,6 @@ impl View {
                     };
                     let command = Command::Activate { account_id: review.account_id.clone(), mount_path: PathBuf::from(&review.mount), cache_bytes, accept_deletion: true };
                     if self.send(sender, command) { self.review.as_mut().unwrap().submitting = true; }
-                }
-            }
-            KeyCode::Char('g') => {
-                if let Some(account) = self.account().filter(|account| account.activated) {
-                    let id = account.identity.id.clone();
-                    let root = account.identity.root_id.clone();
-                    let stack = self.folders.entry(id).or_insert_with(|| vec![(root, "My Drive".into())]);
-                    if stack.last().is_none_or(|(folder, _)| folder != SHARED_DRIVES_ROOT) {
-                        stack.push((SHARED_DRIVES_ROOT.into(), "Shared Drives".into()));
-                    }
-                    self.selected = 0;
-                    self.browse(sender, false);
                 }
             }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
@@ -905,7 +883,6 @@ fn accounts_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
         wrap(&mut block, &account_progress(account), width);
         wrap(&mut block, &pin_summary(account), width);
         if let Some(status) = sync_status(account) { wrap(&mut block, &status, width); }
-        if let Some(error) = &account.shared_drive_error { wrap(&mut block, &format!("Shared Drives: {error}"), width); }
         for (identity, reason) in &account.discovery_holds { wrap(&mut block, &format!("Discovery paused | ID: {identity} | {reason}"), width); }
         for listing in &account.listings {
             if let Discovery::Failed(error) = &listing.state { wrap(&mut block, &format!("Discovery failed | ID: {} | {error}", listing.folder_id), width); }
@@ -1026,28 +1003,6 @@ fn pending_lines(view: &mut View, width: usize, height: usize) -> Vec<String> {
     lines
 }
 
-fn shared_status(view: &View, account: &Account, folder: &str, selected: Option<&crate::Entry>) -> Vec<String> {
-    let stack = view.folders.get(&account.identity.id);
-    let drive = selected.and_then(|entry| account.shared_drives.iter().find(|drive| drive.id == entry.id))
-        .or_else(|| account.shared_drives.iter().find(|drive| drive.id == folder))
-        .or_else(|| {
-            if folder == SHARED_DRIVES_ROOT { return None; }
-            stack.and_then(|stack| stack.iter().rev().find_map(|(id, _)| account.shared_drives.iter().find(|drive| drive.id == *id)))
-        });
-    if folder != SHARED_DRIVES_ROOT && drive.is_none() { return Vec::new(); }
-    let mut lines = Vec::new();
-    if let Some(drive) = drive {
-        lines.push(format!("Shared Drive: {}", drive.name));
-        lines.push(format!("Stable drive ID: {} | available: {}", drive.id, drive.available));
-        lines.push(format!("Drive error: {}", drive.error.as_deref().unwrap_or("none")));
-        lines.push(format!("Drive last successful check (Unix seconds): {}", checked(drive.last_success)));
-        let root_check = account.listings.iter().find(|listing| listing.folder_id == drive.id).and_then(|listing| listing.last_success);
-        lines.push(format!("Drive root listing last successful check (Unix seconds): {}", checked(root_check)));
-    }
-    lines.push(format!("Membership error: {}", account.shared_drive_error.as_deref().unwrap_or("none")));
-    lines.push(format!("Membership last successful check (Unix seconds): {}", checked(account.shared_drive_check)));
-    lines
-}
 
 fn entry_hold(account: &Account, _folder: &str, listing: &crate::Listing, entry: &crate::Entry) -> Option<String> {
     account.entry_hold(listing, entry)
@@ -1285,9 +1240,9 @@ fn draw(view: &mut View) -> Result<()> {
     let width = usize::from(width.saturating_sub(1));
     let height = usize::from(height);
     let mut lines = Vec::new();
-    for heading in ["Syncjetty | My Drive, Shared with you and Shared Drives | durable local saves and background uploads",
-        "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | h My Drive/Shared with you | q close interface | Q Quit app",
-        "/ search filenames | g Shared Drives | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache | X disconnect review"] {
+    for heading in ["Syncjetty | My Drive | durable local saves and background uploads",
+        "c connect | Esc cancel | b Pause/Resume | o Work offline/online | r reconnect | Tab account | A accounts overview | q close interface | Q Quit app",
+        "/ search filenames | Up/Down select | Enter open/folder | p pin/unpin/retry offline | u unpin | Backspace parent | n next | f refresh | s Sync now | P pending work | C conflicts | M mount/retry | U safe unmount | m reapprove location | B cache budget | E clean cache | X disconnect review"] {
         // Keep each key and its action together across terminal widths.
         // Character wrapping can otherwise split labels such as C conflicts.
         let mut row = String::new();
@@ -1315,13 +1270,12 @@ fn draw(view: &mut View) -> Result<()> {
         for (identity, reason) in &account.discovery_holds {
             wrap(&mut lines, &format!("Discovery paused | ID: {identity} | {reason}"), width);
         }
-        if let Some(error) = &account.shared_drive_error { wrap(&mut lines, &format!("Membership error: {error}"), width); }
         account_control_lines(&mut lines, account, width);
         wrap(&mut lines, &account_progress(account), width);
         wrap(&mut lines, &pin_summary(account), width);
         if let Some(review) = &view.review {
             wrap(&mut lines, "PENDING ACTIVATION - explicit approval required", width);
-            wrap(&mut lines, "Exposed storage: My Drive plus Shared with you folders and Workspace Shared Drives streamed filesystem. My Drive paths are preserved. Reads download on demand; ordinary-file saves require actual capabilities, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for explicit review. Permissions use inspected capabilities, not guessed membership roles.", width);
+            wrap(&mut lines, "Exposed storage: this account's My Drive streamed filesystem. Shortcuts stay inside My Drive. Reads download on demand; ordinary-file saves require actual capabilities, are retained locally and uploaded in the background. Pending upload is not cloud completion; conflicts hold uploads for explicit review.", width);
             wrap(&mut lines, DELETION_WARNING, width);
             wrap(&mut lines, &format!("Mount location (dedicated empty directory): {}", review.mount), width);
             wrap(&mut lines, &format!("Evictable cache budget: {} GiB (default 10 GiB); clean unpinned contents are reclaimed least-recently-used first. Pinned contents and pending work are protected separately.", review.cache_gib), width);
@@ -1346,22 +1300,11 @@ fn draw(view: &mut View) -> Result<()> {
                 .map(|stack| stack.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / "))
                 .unwrap_or_else(|| name.to_owned());
             wrap(&mut lines, &format!("Folder: {hierarchy} | stable ID: {folder}"), width);
-            if view.folders.get(&account.identity.id).and_then(|stack| stack.first()).is_some_and(|(id, _)| id == SHARED_FOLDER_ID) {
-                wrap(&mut lines, &format!("Shared mount location: {} / Shared with you", account.mount_path.display()), width);
-            }
             let listing = account.listings.iter().find(|listing| listing.folder_id == folder);
             let selected_entry = listing.and_then(|listing| listing.entries.get(view.selected.min(listing.entries.len().saturating_sub(1))));
-            let shared = shared_status(view, account, folder, selected_entry);
-            for status in &shared { wrap(&mut lines, status, width); }
             match listing {
                 None => {
                     wrap(&mut lines, "Not discovered yet; f starts discovery.", width);
-                    if !shared.is_empty() && lines.len() > height {
-                        lines = vec!["g Shared Drives | Backspace parent | f refresh".into()];
-                        account_control_lines(&mut lines, account, width);
-                        lines.extend(shared);
-                        lines.push("Not discovered yet; f starts discovery.".into());
-                    }
                 }
                 Some(listing) => {
                     let status = match &listing.state {
@@ -1413,8 +1356,6 @@ fn draw(view: &mut View) -> Result<()> {
                         let notice = view.error.as_ref().or(view.snapshot.notice.as_ref()).map(|message| format!("Status: {message}"));
                         let discovery = account.discovery_holds.iter().next().map(|(identity, reason)| format!("Discovery paused | ID: {identity} | {reason}"));
                         if let Some(hold) = &discovery { lines.push(hold.clone()); }
-                        if let Some(error) = &account.shared_drive_error { lines.push(format!("Membership error: {error}")); }
-                        for context in &shared { lines.push(context.clone()); }
                         if let Some(error) = &view.error { lines.push(format!("Error: {error}")); }
                         lines.push("p pin/unpin/retry | u unpin | b Pause/Resume | o offline | s Sync now".into());
                         lines.push(connection_status(account).into());
@@ -1422,7 +1363,7 @@ fn draw(view: &mut View) -> Result<()> {
                             if account.checking { "Checking metadata" } else { "Not checking" }));
                         lines.push(format!("Last successful check (Unix seconds): {}", checked(account.last_successful_check)));
                         if let Some(error) = &account.check_error { lines.push(format!("Check failed: {error} | s retry; o online; r reconnect")); }
-                        let listing_check = (!shared.is_empty()).then_some(listing_check);
+                        let listing_check = Some(listing_check);
                         for context in selected_capabilities.into_iter().chain(listing_check)
                             .chain(sync).chain(selected_status).chain(notice)
                             .chain([format!("Folder: {hierarchy} | stable ID: {folder}"), status,

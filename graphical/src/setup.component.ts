@@ -50,7 +50,7 @@ import { Health, HealthAccount } from './bridge';
       } @else if (step() === 'review') {
         <h3>Storage to expose</h3>
         <dl><div><dt>Mount location</dt><dd>{{ mountPath }}</dd></div><div><dt>Evictable cache budget</dt><dd>{{ cacheValue }} {{ cacheUnit }}</dd></div></dl>
-        <p>My Drive, accessible Shared Drives and Shared with you folders for this account.</p>
+        <p>Only this account's My Drive. Shortcuts must stay inside the same My Drive hierarchy.</p>
         <p>Initial discovery reads filenames and metadata. It does not bulk download, upload or delete pre-existing contents.</p>
         <p>Pinned contents, pending uploads and conflicts remain protected outside this cache budget.</p>
         <h3>Permanent deletion — no recovery copy</h3>

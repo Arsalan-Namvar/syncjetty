@@ -105,7 +105,7 @@ impl StreamedFs {
             else { opened.ok_or(libc::EBADF)?.file.metadata().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?.len() }
         } else if let Some(bytes) = self.links.get(&ino) { bytes.len() as u64 } else if entry.mime_type.starts_with("application/vnd.google-apps.") { 0 } else { entry.size.as_ref().and_then(|s| s.parse().ok()).ok_or(libc::EOPNOTSUPP)? };
         Ok(FileAttr { ino, size, blocks: size.div_ceil(512), atime: UNIX_EPOCH, mtime: UNIX_EPOCH, ctime: UNIX_EPOCH, crtime: UNIX_EPOCH,
-            kind: if entry.is_shortcut() { FileType::Symlink } else if entry.is_folder() { FileType::Directory } else { FileType::RegularFile }, perm: if entry.is_shortcut() { 0o777 } else if entry.is_folder() { if entry.id == crate::SHARED_FOLDER_ID || entry.access.as_ref().is_some_and(|access| !access.can_add_children) { 0o555 } else { 0o755 } } else if entry.native_kind().is_some() || entry.access.as_ref().is_some_and(|access| !access.can_edit) { 0o444 } else { 0o644 },
+            kind: if entry.is_shortcut() { FileType::Symlink } else if entry.is_folder() { FileType::Directory } else { FileType::RegularFile }, perm: if entry.is_shortcut() { 0o777 } else if entry.is_folder() { if entry.access.as_ref().is_some_and(|access| !access.can_add_children) { 0o555 } else { 0o755 } } else if entry.native_kind().is_some() || entry.access.as_ref().is_some_and(|access| !access.can_edit) { 0o444 } else { 0o644 },
             nlink: if entry.is_folder() { 2 } else { 1 }, uid: unsafe { libc::geteuid() }, gid: unsafe { libc::getegid() }, rdev: 0, blksize: 4096, flags: 0 })
     }
     fn add(&mut self, parent: u64, entry: Entry) -> u64 {

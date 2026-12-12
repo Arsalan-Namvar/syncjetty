@@ -142,7 +142,6 @@ struct FileItem<'a> {
     pin: Option<OfflinePin>,
     hold: Option<String>,
     shortcut_error: Option<&'a str>,
-    membership_available: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -192,11 +191,6 @@ fn folder_location(account: &Account, folder_id: &str) -> String {
     let mut visited = std::collections::HashSet::new();
     loop {
         if current == account.identity.root_id { parts.push("My Drive".to_owned()); break; }
-        if current == crate::SHARED_FOLDER_ID { parts.push("Shared with you".to_owned()); break; }
-        if current == crate::SHARED_DRIVES_ROOT { parts.push("Shared Drives".to_owned()); break; }
-        if let Some(drive) = account.shared_drives.iter().find(|drive| drive.id == current) {
-            parts.push(drive.name.clone()); parts.push("Shared Drives".to_owned()); break;
-        }
         if !visited.insert(current) { parts.push("Unknown location (metadata cycle)".to_owned()); break; }
         let parent = account.listings.iter().find_map(|listing| listing.entries.iter().find(|entry| entry.id == current).map(|entry| (listing, entry)));
         let Some((listing, entry)) = parent else { parts.push(format!("Undiscovered folder [{current}]")); break; };
@@ -208,7 +202,7 @@ fn folder_location(account: &Account, folder_id: &str) -> String {
 fn storage_hold(account: &Account, entry_id: &str) -> Option<String> {
     crate::engine::discovery::scope_held(account, entry_id).then(|| {
         account.discovery_holds.get(entry_id).cloned().unwrap_or_else(||
-            "Storage access or discovery is uncertain; last-known rows and local contents retained. Refresh discovery or restore permissions/membership.".into())
+            "Storage access or discovery is uncertain; last-known rows and local contents retained. Refresh discovery or restore permissions.".into())
     })
 }
 
@@ -216,7 +210,7 @@ impl<'a> Files<'a> {
     fn project(snapshot: &'a Snapshot, account_id: &str, folder_id: &'a str, offset: usize) -> Result<Self> {
         let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account is no longer connected")?;
         let listing = account.listings.iter().find(|listing| listing.folder_id == folder_id);
-        ensure!(folder_id == account.identity.root_id || folder_id == crate::SHARED_FOLDER_ID || folder_id == crate::SHARED_DRIVES_ROOT || account.shared_drives.iter().any(|drive| drive.id == folder_id) || account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|entry| entry.id == folder_id && entry.is_folder()), "Folder not discovered in this account");
+        ensure!(folder_id == account.identity.root_id || account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|entry| entry.id == folder_id && entry.is_folder()), "Folder not discovered in this account");
         let location = folder_location(account, folder_id);
         let hold = storage_hold(account, folder_id);
         let total_discovered = listing.map_or(0, |listing| listing.entries.len());
@@ -255,7 +249,6 @@ impl<'a> Files<'a> {
                 access: if entry_hold.is_some() { "Access held" } else { match &entry.access { Some(access) if access.can_edit => "Writable", Some(_) => "Read-only", None => "Access unknown" } },
                 offline, pin: pin.map(|pin| OfflinePin::project(pin, entry, entry_hold.is_some())), hold: entry_hold,
                 shortcut_error: account.shortcut_errors.get(&entry.id).map(String::as_str),
-                membership_available: crate::engine::shared_drives::containing_drive(account, &entry.id).map(|drive| drive.available && account.shared_drive_error.is_none()),
             }
         }).collect();
         let state = match (listing.map_or(crate::Discovery::NotStarted, |listing| listing.state.clone()), &hold) {
@@ -357,7 +350,6 @@ impl<'a> HealthAccount<'a> {
         if let MountState::Failed(reason) = &account.mount { add_error(&mut errors, "Mount: ", reason); }
         if let Some(reason) = snapshot.drive_unmount_errors.get(&account.identity.id) { add_error(&mut errors, "Safe unmount: ", reason); }
         if let Some(reason) = &account.check_error { add_error(&mut errors, "Metadata check: ", reason); }
-        if let Some(reason) = &account.shared_drive_error { add_error(&mut errors, "Shared Drives: ", reason); }
         if let Some(reason) = &snapshot.drive_presentation_error { add_error(&mut errors, "Desktop devices: ", reason); }
         for conflict in &account.conflicts { add_error(&mut errors, "Conflict: ", &conflict.reason); }
         for upload in &account.uploads {

@@ -48,7 +48,7 @@ export class WorkspaceComponent {
   readonly taskStatusOpen = signal(false);
   readonly pendingTarget = signal<PendingTarget | null>(null);
   readonly pendingCategory = signal<{ kind: PendingCategory; count: number } | null>(null);
-  readonly recoveryContext = signal<{ kind: 'download' | 'shared-drives'; entryId: string | null } | null>(null);
+  readonly recoveryContext = signal<{ kind: 'download'; entryId: string | null } | null>(null);
   readonly navigationId = signal<number | null>(null);
   readonly preferences = inject(AppearancePreferences);
   readonly accounts = computed(() => this.health()?.accounts ?? []);
@@ -248,7 +248,7 @@ export class WorkspaceComponent {
         }
         if (pending) { this.navigationReview = target.id; this.navigationId.set(target.id); }
         this.navigate(pending ? 'pending' : target.problem === 'settings' ? 'account-settings' : 'overview', target.problem === 'authentication' ? 'reconnect' : undefined);
-        if (target.problem === 'download' || target.problem === 'shared-drives') {
+        if (target.problem === 'download') {
           this.recoveryContext.set({ kind: target.problem, entryId: target.entryId });
         }
       }

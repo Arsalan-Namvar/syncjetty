@@ -41,11 +41,12 @@ impl Cloud {
         let entries = vec![
             entry("root-a", "Root A", "", FOLDER), entry("root-b", "Root B", "", FOLDER),
             entry("destination", "destination", "root-a", FOLDER),
+            entry("outside", "Targets", "root-a", FOLDER),
             entry("target", "outside-root.bin", "outside", "application/octet-stream"),
             entry("other-only", "private.bin", "root-b", "application/octet-stream"),
             entry("shared-folder", "Shared target", "outside", FOLDER),
             entry("child", "child-exact.bin", "shared-folder", "application/octet-stream"),
-            entry("team-root", "Team", "", FOLDER),
+            entry("team-root", "Team", "root-a", FOLDER),
             entry("team-file", "team.bin", "team-root", "application/octet-stream"),
             entry("team-ancestor", "Team ancestor", "team-root", FOLDER),
             entry("team-folder", "Team folder", "team-ancestor", FOLDER),
@@ -96,18 +97,11 @@ impl Drive for Cloud {
         entries.sort_by(|a,b| a.name.cmp(&b.name));
         Ok(Page { entries, next_page: None, incomplete: false })
     }
-    async fn list_shared(&self, c: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> { self.online()?; Ok(Page { entries: if c.access_token == "account-a" { vec![self.items.lock().unwrap()["shared-folder"].0.entry.clone()] } else { vec![] }, next_page: None, incomplete: false }) }
-    async fn shared_drives(&self, c: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> { self.online()?; Ok(SharedDrivesPage { drives: if c.access_token == "account-a" { vec![SharedDrive { id: "team-root".into(), name: "Team".into(), available: true, last_success: None, error: None }] } else { vec![] }, next_page: None }) }
-    async fn list_in_drive(&self, c: &Credentials, folder: &str, page: Option<&str>, drive_id: Option<&str>) -> Result<Page, ProviderError> {
-        match folder {
-            "team-root" | "team-ancestor" | "team-folder" => assert_eq!(drive_id, Some("team-root"), "nested Shared Drive enumeration must retain its drive context"),
-            "shared-folder" | "root-a" | "root-b" => assert_eq!(drive_id, None, "ordinary folders must not inherit Shared Drive context"),
-            _ => {}
-        }
-        self.list(c, folder, page).await
-    }
-    async fn start_drive_changes(&self, c: &Credentials, _: Option<&str>) -> Result<String, ProviderError> { self.start_changes(c).await }
-    async fn drive_changes(&self, c: &Credentials, cursor: &str, _: Option<&str>) -> Result<ChangesPage, ProviderError> { self.changes(c, cursor).await }
+    
+    
+    
+    
+    
     async fn inspect(&self, c: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         self.online()?;
         if !Self::accessible(c, id) { return Err(ProviderError::PermissionDenied("Target is not shared with this account".into())); }
@@ -300,7 +294,6 @@ async fn shortcut_pin_is_durable_and_folder_cycles_and_native_targets_are_report
     assert!(progress.entries.iter().any(|entry| entry.entry_id == "child" && matches!(entry.state, PinState::Available { .. })), "a folder cycle must not stop supported siblings from becoming available");
     assert!(account(&snapshot).pinned_shortcuts.iter().any(|id| id == "file-link"));
     engine.command(Command::SetOffline { account_id: "account-a".into(), offline: true }).await.unwrap();
-    assert!(!account(&snapshot).listings.iter().any(|listing| listing.entries.iter().any(|entry| entry.id == "target")), "editable target must remain outside source listings");
     cloud.offline.store(true, Ordering::SeqCst);
     tokio::task::spawn_blocking({ let mount = mount.clone(); move || {
         assert_eq!(std::fs::read(mount.join("file-link")).unwrap(), PAYLOAD);
@@ -494,7 +487,7 @@ async fn shortcut_pin_returns_while_target_transfer_is_blocked_then_reopens_exac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recursive_read_only_shared_folder_and_shared_drive_pins_preserve_permissions_and_remote_bytes() {
+async fn recursive_read_only_my_drive_folder_pins_preserve_permissions_and_remote_bytes() {
     if !fuse_enabled() { return; }
     let temp = tempfile::tempdir().unwrap();
     let database = temp.path().join("state.sqlite");
@@ -526,10 +519,8 @@ async fn recursive_read_only_shared_folder_and_shared_drive_pins_preserve_permis
     pin(&engine, "team-folder-link").await.unwrap();
     available(&engine, "folder-link").await;
     available(&engine, "team-folder-link").await;
-    // Shortcut resolution can reach a nested Shared Drive folder without
-    // visiting its displayed ancestors. Discover those directories before
-    // testing the separate last-known ordinary namespace offline.
-    for folder in [SHARED_FOLDER_ID, SHARED_DRIVES_ROOT, "team-root", "team-ancestor"] {
+    // Discover the ordinary ancestors before checking the last-known paths offline.
+    for folder in ["root-a", "outside", "team-root", "team-ancestor"] {
         engine.command(Command::Browse { account_id: "account-a".into(), folder_id: folder.into(), more: false }).await.unwrap();
         wait(&engine, |snapshot| {
             let listing = account(snapshot).listings.iter().find(|listing| listing.folder_id == folder);
@@ -542,8 +533,8 @@ async fn recursive_read_only_shared_folder_and_shared_drive_pins_preserve_permis
     engine.command(Command::CleanCache { account_id: "account-a".into() }).await.unwrap();
     cloud.offline.store(true, Ordering::SeqCst);
     let paths = [
-        "Shared with you/Shared target/child-exact.bin",
-        "Shared Drives/Team [team-root]/Team ancestor/Team folder/team-child.bin",
+        "Targets/Shared target/child-exact.bin",
+        "Team/Team ancestor/Team folder/team-child.bin",
         "folder-link/child-exact.bin",
         "team-folder-link/team-child.bin",
     ];

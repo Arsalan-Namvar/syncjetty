@@ -175,7 +175,7 @@ let app;
           assert.equal(await dialog.getByRole('checkbox').isChecked(), false);
           await until('Review title receives focus', () => dialog.getByRole('heading', { name: 'Review and activate', exact: true }).evaluate(node => node === document.activeElement));
           const review = await dialog.innerText();
-          for (const fact of [/My Drive/, /Shared Drives/, /Shared with you/, /not bulk download, upload or delete/, /both directions/, /no Drive Trash/, /no local recovery area/, /no additional batch-size approval threshold/, /Remote folder deletion.*held/, /disk failure/i]) assert.match(review, fact);
+          for (const fact of [/Only this account's My Drive/, /Shortcuts must stay inside the same My Drive hierarchy/, /not bulk download, upload or delete/, /both directions/, /no Drive Trash/, /no local recovery area/, /no additional batch-size approval threshold/, /Remote folder deletion.*held/, /disk failure/i]) assert.match(review, fact);
           await click(dialog, 'Activate streamed drive');
           await dialog.getByRole('alert').filter({ hasText: /acknowledgment is required/ }).waitFor();
           assert.equal((await external('snapshot')).accounts.find(a => a.identity.id === 'bob').activated, false);

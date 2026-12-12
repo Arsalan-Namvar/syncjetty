@@ -5,7 +5,7 @@ const path = require('node:path');
 
 // Actual accessible Electron controls -> allowlisted helper -> real daemon,
 // persistence and FUSE. Only the external adapters/filesystem consumers vary.
-module.exports = async ({ page, external, until, button, visible, root, backend }) => {
+module.exports = async ({ page, external, until, button, visible, root, backend, resize, zoom, captureEvidence }) => {
   await page.clock.install();
   const snapshot = () => external('snapshot');
   const evidence = () => external('activity-evidence', { id: 'alice' });
@@ -19,6 +19,8 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
     await click('Reconnect');
     const dialog = page.getByRole('dialog', { name: 'Review same-account reconnect' });
     await dialog.getByText('alice@example.test', { exact: false }).waitFor();
+    assert.equal(await dialog.getByText('ID: alice', { exact: true }).isVisible(), false, 'Reconnect exposes technical identity without a request');
+    await dialog.getByText('Account details', { exact: true }).click();
     await dialog.getByText('ID: alice', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: 'Continue reconnect', exact: true }).click();
   };
@@ -30,7 +32,17 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
   }
   await click('Refresh health');
   await page.getByRole('button', { name: /Open Overview.*alice@example.test/ }).click();
-  await page.getByRole('heading', { name: 'Account activity and streamed storage' }).waitFor();
+  const activity = page.locator('sj-account-activity');
+  await activity.getByRole('heading', { name: 'Account activity', exact: true }).waitFor();
+  await activity.getByText('alice@example.test', { exact: false }).waitFor();
+  assert.equal(await activity.getByText('Account ID: alice', { exact: true }).isVisible(), false, 'Routine activity exposes technical identity');
+  await activity.getByText('Activity details', { exact: true }).click();
+  await activity.getByText('Account ID: alice', { exact: true }).waitFor();
+  await activity.getByText(/Pause stops background work.*on-demand/).waitFor();
+  await activity.getByText(/Work offline blocks.*network/).waitFor();
+  await activity.getByText(/Resume leaves Work offline unchanged/).waitFor();
+  await activity.getByText('Activity details', { exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: 'Help', exact: true }).count(), 0);
   const bob = await account('bob');
   const bobEvidence = await external('activity-evidence', { id: 'bob' });
   async function isolated() {
@@ -44,6 +56,7 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
   await settled(a => !a.paused && a.work_offline);
   await click('Sync now');
   await visible(page, 'no network check was performed');
+  assert.doesNotMatch(await activity.getByRole('status').innerText(), /Metadata check requested/i, 'Offline refusal also claimed a successful check request');
   await reconnect('alice');
   await visible(page, 'Turn off Work offline before reconnecting');
   const uncached = await external('read-uncached', { id: 'alice' });
@@ -70,7 +83,8 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
   await marker('fail-list-alice', false);
   await click('Sync now');
   await settled(a => !a.checking && a.check_error === null);
-  await visible(page, 'uploads are not confirmed complete');
+  await activity.getByRole('status').filter({ hasText: /Metadata check requested/ }).waitFor();
+  assert.doesNotMatch(await activity.getByRole('status').innerText(), /fully synced|sync complete|upload complete/i);
   assert((await account('alice')).uploads.length > 0, 'Metadata request falsely completed paused upload');
   await isolated();
 
@@ -81,6 +95,8 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
     await page.keyboard.press('Enter');
     await page.getByRole('progressbar', { name: 'Account action in progress' }).waitFor();
     assert(await control('Work offline').evaluate(node => document.activeElement === node), 'Busy action lost focus');
+    await external('desktop', { appearance: 1, accent: null });
+    assert(await control('Work offline').evaluate(node => document.activeElement === node), 'Background appearance update stole action focus');
   } finally { await external('suspend', { value: false }); }
   await settled(a => a.work_offline);
   await page.getByRole('progressbar', { name: 'Account action in progress' }).waitFor({ state: 'hidden' });
@@ -231,6 +247,60 @@ module.exports = async ({ page, external, until, button, visible, root, backend 
   const native = await external('a11y', { id: 'alice', required: nativeActions });
   for (const name of nativeActions) assert(native.includes(name), 'Native accessible action missing: ' + name);
   fs.writeFileSync(path.join(root, backend + '-activity-state.json'), JSON.stringify(await snapshot(), null, 2));
-  await page.screenshot({ path: path.join(root, backend + '-activity.png'), fullPage: true });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  for (const [mode, appearance] of [['light', 2], ['dark', 1]]) {
+    await external('desktop', { appearance, accent: null });
+    await until('activity adopts ' + mode, () => page.evaluate(expected => document.documentElement.dataset.appearance === expected, mode));
+    for (const size of [[1280, 800], [360, 640], [640, 480]]) {
+      await resize(size);
+      await until('activity native size ' + size, () => page.evaluate(expected => innerWidth === expected[0] && innerHeight === expected[1], size));
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Activity overflow at ' + mode + size);
+      await control('Resume').focus(); await page.keyboard.press('Tab');
+      assert(await control('Work offline').evaluate(node => document.activeElement === node), 'Activity keyboard order lost');
+      assert(await control('Work offline').evaluate(node => [getComputedStyle(node), getComputedStyle(node, '::after')].some(style => style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 3)), 'Activity focus ring missing');
+      for (const name of nativeActions) {
+        const target = await control(name).boundingBox();
+        assert(target && target.width >= 40 && target.height >= 40, 'Activity target too small: ' + name);
+      }
+      const readability = await activity.getByRole('heading', { name: 'Account activity', exact: true }).evaluate(node => {
+        const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+        const context = canvas.getContext('2d');
+        const rgba = color => { context.clearRect(0, 0, 1, 1); context.fillStyle = color; context.fillRect(0, 0, 1, 1); return [...context.getImageData(0, 0, 1, 1).data].map((value, index) => index === 3 ? value / 255 : value); };
+        const layers = [];
+        for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) layers.unshift(rgba(getComputedStyle(ancestor).backgroundColor));
+        const background = layers.reduce((base, color) => color.slice(0, 3).map((value, index) => value * color[3] + base[index] * (1 - color[3])), [255, 255, 255]);
+        const text = rgba(getComputedStyle(node).color);
+        const luminance = color => color.slice(0, 3).map(value => { value /= 255; return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4; }).reduce((total, value, index) => total + value * [.2126, .7152, .0722][index], 0);
+        const a = luminance(text), b = luminance(background);
+        return { text, background, contrast: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+      });
+      assert(readability.contrast >= 4.5, 'Activity text is unreadable over its composited glass surface');
+      fs.writeFileSync(path.join(root, `${backend}-activity-${mode}-${size.join('x')}-readability.json`), JSON.stringify(readability, null, 2));
+      await captureEvidence(page, `${backend}-activity-${mode}-${size.join('x')}`, size);
+      await click('Reconnect');
+      const review = page.getByRole('dialog', { name: 'Review same-account reconnect' });
+      await review.waitFor();
+      const cancel = review.getByRole('button', { name: 'Cancel review', exact: true });
+      await until('reconnect initially focuses Cancel', () => cancel.evaluate(node => document.activeElement === node));
+      await cancel.press('Shift+Tab');
+      assert(await review.evaluate(node => node.contains(document.activeElement)), 'Reconnect focus escaped modal');
+      await captureEvidence(page, `${backend}-reconnect-${mode}-${size.join('x')}`, size);
+      await page.keyboard.press('Escape');
+      await until('reconnect returns focus', () => control('Reconnect').evaluate(node => document.activeElement === node));
+      assert(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches));
+    }
+    await resize([1280, 800]); await zoom(2);
+    await until('activity native200 geometry', () => page.evaluate(() => innerWidth === 640 && innerHeight === 400));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Activity overflow at native200');
+    await control('Work offline').focus();
+    await captureEvidence(page, `${backend}-activity-${mode}-native200`, [640, 400]);
+    await click('Reconnect');
+    await page.getByRole('dialog', { name: 'Review same-account reconnect' }).waitFor();
+    await captureEvidence(page, `${backend}-reconnect-${mode}-native200`, [640, 400]);
+    await page.keyboard.press('Escape');
+    await until('native200 reconnect restores focus', () => control('Reconnect').evaluate(node => document.activeElement === node));
+    await zoom(1);
+  }
+  await resize([1280, 800]);
   console.log('PASS ' + backend + ': account activity controls, offline no-network/Resume, paused on-demand and metadata-only check, reconnect review/cancel/wrong identity/auth failure, mounted opener/unmounted refusal, busy file/directory/opener, provider/mount/unmount/opener failures, retained pending bytes and unrelated-account isolation.');
 };

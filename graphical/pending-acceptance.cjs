@@ -210,8 +210,21 @@ module.exports = async ({ page, external, until, backend, resize, zoom, captureE
   assert(!(await account('alice')).pins.some(p => p.entry_id === 'pin'), 'Retained identity could not be unpinned');
   assert((await external('remote')).pin, 'Unpin deleted provider content');
 
+  await click('Refresh health');
+  await page.getByRole('region', { name: 'Account status for alice@example.test', exact: true })
+    .getByRole('button', { name: '0 conflicts', exact: true }).click();
+  await until('zero conflict category retains unrelated current queue', async () => await page.locator('[data-pending-row]').count() > 0);
+  assert.equal(await page.locator('[data-pending-row][aria-pressed="true"]').count(), 0);
+  assert(await page.locator('[data-pending-row]').count() <= 40);
   await external('offline', { value: true }); await external('save');
-  await external('conflict'); await refresh(); await select('conflict:file');
+  await external('conflict');
+  const beforeCategoryRefresh = await account('alice');
+  const providerBeforeCategoryRefresh = await external('remote');
+  await refresh();
+  await until('stale zero conflict category selects newly arrived current conflict', async () => await row('conflict:file').getAttribute('aria-pressed') === 'true');
+  assert.deepEqual(await account('alice'), beforeCategoryRefresh, 'Category refresh mutated retained work');
+  assert.deepEqual(await external('remote'), providerBeforeCategoryRefresh, 'Category refresh executed recovery');
+  await select('conflict:file');
   const before = await account('alice');
   await click('Refresh conflict versions');
   await detail.getByRole('region', { name: 'Local version metadata', exact: true }).waitFor();

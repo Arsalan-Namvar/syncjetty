@@ -25,17 +25,25 @@ module.exports = async ({ page, app, external, until, backend, root, resize, zoo
     for (const side of ['Local', 'Drive']) {
       const metadata = page.locator('.pending-actions').getByRole('region', { name: side + ' reviewed state', exact: true });
       await metadata.waitFor();
-      for (const label of ['State', 'Name', 'Type', 'Size in bytes', 'Metadata version', 'Modified time (saved metadata)', 'Parent identities / placement']) {
+      for (const label of ['State', 'Name', 'Type', 'Size in bytes', 'Modified time (saved metadata)']) {
         assert(await metadata.getByText(label, { exact: true }).isVisible(), `${side} lacks labelled ${label}`);
       }
       const expectedTime = reviewedEntries[side].modified_time ?? 'Unavailable';
       assert.equal(await metadata.locator('dt').filter({ hasText: /^Modified time \(saved metadata\)$/ }).locator('xpath=following-sibling::dd[1]').innerText(), expectedTime, `${side} discarded reviewed saved modification time`);
+      assert.doesNotMatch(await metadata.innerText(), /Content revision|Metadata version|Parent identities|Shortcut target identity/, 'Routine typed metadata exposes support identities');
     }
     assert(await page.getByRole('button', { name: 'Review conflict confirmation', exact: true }).isDisabled(), 'Unchosen typed review allowed confirmation');
     const support = page.getByText('Conflict support details', { exact: true });
     assert(await support.isVisible(), 'Typed review lost requested technical support');
     await support.click();
     await support.locator('..').getByText(/validator:/).waitFor();
+    const disclosed = await support.locator('..').innerText();
+    for (const entry of Object.values(reviewedEntries)) {
+      assert(disclosed.includes(entry.id), 'Support omitted reviewed item identity');
+      if (entry.content_revision) assert(disclosed.includes(entry.content_revision), 'Support omitted content revision');
+      for (const parent of entry.parents) assert(disclosed.includes(parent), 'Support omitted parent identity');
+      if (entry.shortcut) assert(disclosed.includes(entry.shortcut.targetId), 'Support omitted shortcut target');
+    }
     await support.click();
     assert.equal(await page.getByRole('radio', { name: 'Keep both', exact: true }).count(), 0);
   };
@@ -43,6 +51,7 @@ module.exports = async ({ page, app, external, until, backend, root, resize, zoo
     await page.getByRole('radio', { name: label, exact: true }).check();
     await until('Chosen conflict consequence includes scope and target safety', async () => {
       const consequence = await page.locator('.pending-actions > p').last().innerText();
+      assert.doesNotMatch(consequence, /Local digest:|content revision|validator|target-a|target-b/, 'Routine consequence exposes technical support facts');
       return consequence.includes('Only this account') && consequence.includes('Shortcut targets');
     });
     await click('Review conflict confirmation');
@@ -215,7 +224,7 @@ module.exports = async ({ page, app, external, until, backend, root, resize, zoo
     await select(key);
     assert.equal(await page.locator('.pending-actions').getByRole('region', { name: 'Drive reviewed state', exact: true }).locator('dt').filter({ hasText: /^State$/ }).locator('xpath=following-sibling::dd[1]').innerText(), key === 'remote-delete' ? 'Deleted / trashed on Drive' : 'Present on Drive');
     const modal = await choose('Preserve the edited file on both sides');
-    assert.match(await modal.innerText(), key === 'remote-delete' ? /replacement with a fresh Drive identity/ : /Bring moved-out Drive identity move-outside back/);
+    assert.match(await modal.innerText(), key === 'remote-delete' ? /replacement with a fresh Drive identity/ : /moved-out Drive item back/);
     await confirm();
     await until('local survivor preserved', async () => !(await account('alice')).conflicts.some(c => c.entry_id === key));
     const records = await remote();
@@ -235,6 +244,8 @@ module.exports = async ({ page, app, external, until, backend, root, resize, zoo
     await external('typed-remote', { entry: key });
     await select(key);
     const modal = await choose(key === 'shortcut-delete' ? 'Permanently delete on both sides' : 'Preserve the edited file on both sides');
+    assert.doesNotMatch(await modal.innerText(), /target-a|target-b/);
+    await modal.getByText('Confirmation support details', { exact: true }).click();
     assert.match(await modal.innerText(), /target-a/); assert.match(await modal.innerText(), /target-b/);
     await confirm();
     await until('shortcut deletion-side choice accepted', async () => !(await account('alice')).conflicts.some(c => c.entry_id === key));
@@ -271,6 +282,8 @@ module.exports = async ({ page, app, external, until, backend, root, resize, zoo
     const modal = await choose(key === 'namespace' ? 'Keep local placement' : 'Keep Drive placement');
     await modal.getByText(/Shortcut targets and target contents are never modified/).waitFor();
     if (key === 'shortcut') {
+      assert.doesNotMatch(await modal.innerText(), /target-a|target-b/);
+      await modal.getByText('Confirmation support details', { exact: true }).click();
       assert.match(await modal.innerText(), /target-a/); assert.match(await modal.innerText(), /target-b/);
     }
     await confirm();

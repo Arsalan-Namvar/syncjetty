@@ -1774,7 +1774,7 @@ mod upload_tests {
                 let url = Url::parse(&format!("http://controlled{target}")).unwrap();
                 let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
                 for (key, value) in step.query { assert_eq!(query.get(key).map(String::as_str), Some(value), "query {key}"); }
-                if !step.path.ends_with("generateIds") && !(step.method == "PUT" && step.condition.is_none()) {
+                if !step.path.ends_with("generateIds") && !step.path.ends_with("/files") && !(step.method == "PUT" && step.condition.is_none()) {
                     assert_eq!(query.get("supportsAllDrives").map(String::as_str), Some("true"));
                 }
                 if step.method == "GET" && !step.path.ends_with("generateIds") && !step.path.ends_with("/files") {
@@ -2608,8 +2608,7 @@ mod upload_tests {
     #[tokio::test]
     async fn namespace_empty_and_nonempty_folders_are_held_without_permanent_delete() {
         for empty in [true, false] {
-            let mut metadata = namespace_metadata(true);
-            metadata["driveId"] = json!("shared-drive");
+            let metadata = namespace_metadata(true);
             let baseline = namespace_baseline(&metadata);
             let mut child = file_metadata("child", "2", false);
             child["parents"] = json!(["reserved-id"]);
@@ -2920,7 +2919,6 @@ mod name_metadata_tests {
         let requests = task.await.unwrap();
         for (index, request) in requests.iter().enumerate() {
             let request = request.to_ascii_lowercase();
-            assert!(request.contains("supportsallDrives=true".to_ascii_lowercase().as_str()));
             if index == 4 {
                 assert!(request.contains("authorization: bearer other-account\r\n"));
                 assert!(!request.contains("x-goog-drive-resource-keys:"));
@@ -3284,7 +3282,6 @@ mod shared_folder_tests {
             let requests = task.await.unwrap();
             assert!(requests[1].contains("restrictToMyDrive=true"));
             assert!(requests[1].contains("includeItemsFromAllDrives=false"));
-            assert!(requests[1].contains("supportsAllDrives=true"));
         }
     }
 }

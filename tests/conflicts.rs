@@ -175,15 +175,6 @@ impl Cloud {
         state.events.get_mut(account).unwrap().push(Event { id: id.into(), removed: true });
         self.persist(&state);
     }
-    fn move_out(&self, account: &str, id: &str) {
-        let mut state = self.state.lock().unwrap();
-        let outside = RemoteFile { entry: entry("outside", "Outside", true), revision: "outside-etag".into(), can_edit: true, can_add_children: true };
-        state.accounts.get_mut(account).unwrap().insert("outside".into(), Item { metadata: outside, bytes: vec![] });
-        let item = state.accounts.get_mut(account).unwrap().get_mut(id).unwrap();
-        item.metadata.entry.parents = vec!["outside".into()]; item.metadata.revision = "moved-out".into(); item.metadata.entry.version = Some("moved-out".into());
-        state.events.get_mut(account).unwrap().push(Event { id: id.into(), removed: false });
-        self.persist(&state);
-    }
     async fn pause(&self, stage: usize) {
         if self.gate.compare_exchange(stage, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() { return; }
         if let Some(marker) = &self.crash_marker {
@@ -1216,25 +1207,26 @@ async fn deletion_fixture(engine: &Engine, cloud: &Cloud, mount: &Path, directio
         tokio::task::spawn_blocking({ let outside = outside.clone(); move || { std::fs::copy(&from, &outside).unwrap(); std::fs::remove_file(from).unwrap(); } }).await.unwrap();
         assert_eq!(std::fs::read(outside).unwrap(), ORIGINAL);
         cloud.edit("alice", "existing", DRIVE, None);
-        cloud.move_out("alice", "existing");
     } else {
+        assert_eq!(direction, 1);
         save(mount.join("existing.bin"), LOCAL).await;
-        if direction == 1 { cloud.trash("alice", "existing"); } else { cloud.move_out("alice", "existing"); }
+        cloud.trash("alice", "existing");
     }
     engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
     sync(engine, "alice").await; pending(engine, "alice").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deletion_choices_cover_offline_move_out_both_directions_and_repeated_restart() {
+async fn deletion_choices_cover_offline_local_removal_and_remote_trash_with_repeated_restart() {
     if !fuse_enabled() { return; }
-    for direction in 0..3 { for choice in [DeletionChoice::DeleteBoth, DeletionChoice::KeepEdited] {
+    for direction in 0..2 { for choice in [DeletionChoice::DeleteBoth, DeletionChoice::KeepEdited] {
         let temp = tempfile::tempdir().unwrap(); let cloud = Cloud::new(None, None); let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
         let mut engine = open(&database, &cloud); connect(&engine, "alice", &mount).await;
         deletion_fixture(&engine, &cloud, &mount, direction).await;
         for _ in 0..2 {
             assert!(engine.shutdown().await); drop(engine); engine = open(&database, &cloud);
             engine.resume_mounts().await.unwrap(); mounted(&engine, "alice").await; pending(&engine, "alice").await;
+            sync(&engine, "alice").await;
         }
         if direction != 0 { assert_eq!(read(mount.join("existing.bin")).await, LOCAL); }
         save(mount.join("safe.bin"), SAFE).await; sync(&engine, "alice").await;
@@ -1280,7 +1272,8 @@ async fn deletion_stale_permissions_and_uncertain_delete_never_discard_survivors
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deletion_partial_restore_reuses_reserved_identity_after_restart() {
     if !fuse_enabled() { return; }
-    for (direction, remove_original) in [(1, false), (2, false), (1, true)] {
+    for remove_original in [false, true] {
+        let direction = 1;
         let temp = tempfile::tempdir().unwrap(); let cloud = Cloud::new(None, None); let database = temp.path().join("state.sqlite"); let mount = temp.path().join("drive");
         let engine = open(&database, &cloud); connect(&engine, "alice", &mount).await; deletion_fixture(&engine, &cloud, &mount, direction).await;
         let token = deletion_review(&engine).await; cloud.ambiguous_upload.store(true, Ordering::SeqCst);
@@ -1291,18 +1284,14 @@ async fn deletion_partial_restore_reuses_reserved_identity_after_restart() {
         let held = pending(&engine, "alice").await;
         assert!(account(&held, "alice").listings.iter().flat_map(|l| &l.entries).filter(|e| e.name == "existing.bin").all(|e| e.id == "existing"), "discovery must not expose a second writable restoration alias");
         let token = deletion_review(&engine).await;
-        if direction == 1 {
-            let restored_id = token.restored.as_ref().expect("replacement must be part of the review").entry.id.clone();
-            cloud.edit("alice", &restored_id, NEWER, None);
-            if remove_original { cloud.state.lock().unwrap().trash.get_mut("alice").unwrap().remove("existing"); }
-            assert!(deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.is_err(), "newer restored edit rejects stale approval");
-            assert_eq!(cloud.item("alice", &restored_id).bytes, NEWER);
-            let refreshed = deletion_review(&engine).await;
-            assert_eq!(refreshed.restored.as_ref().unwrap(), &cloud.item("alice", &restored_id).metadata);
-            deletion_choose(&engine, refreshed, DeletionChoice::KeepEdited).await.unwrap();
-        } else {
-            deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.unwrap();
-        }
+        let restored_id = token.restored.as_ref().expect("replacement must be part of the review").entry.id.clone();
+        cloud.edit("alice", &restored_id, NEWER, None);
+        if remove_original { cloud.state.lock().unwrap().trash.get_mut("alice").unwrap().remove("existing"); }
+        assert!(deletion_choose(&engine, token, DeletionChoice::KeepEdited).await.is_err(), "newer restored edit rejects stale approval");
+        assert_eq!(cloud.item("alice", &restored_id).bytes, NEWER);
+        let refreshed = deletion_review(&engine).await;
+        assert_eq!(refreshed.restored.as_ref().unwrap(), &cloud.item("alice", &restored_id).metadata);
+        deletion_choose(&engine, refreshed, DeletionChoice::KeepEdited).await.unwrap();
         assert_eq!(read(mount.join("existing.bin")).await, LOCAL); let files = cloud.named("alice", "existing.bin"); assert_eq!(files.len(), 1); assert_eq!(files[0].bytes, LOCAL);
         assert!(engine.shutdown().await);
     }

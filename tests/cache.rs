@@ -490,6 +490,7 @@ async fn interrupted_downloads_retry_and_low_space_preserves_acknowledged_pendin
     assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), SAVED);
     cloud.uploads_paused.store(true, Ordering::SeqCst);
     offline(&engine, "alice", false).await;
+    support::settled(&engine).await;
     let error = read(mount.join("gamma.bin")).await.unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
     let snapshot = engine.command(Command::Snapshot).await.unwrap();
@@ -508,6 +509,7 @@ async fn interrupted_downloads_retry_and_low_space_preserves_acknowledged_pendin
     assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
     space.0.store(u64::MAX, Ordering::SeqCst);
     offline(&engine, "alice", false).await;
+    support::settled(&engine).await;
     assert_eq!(read(mount.join("gamma.bin")).await.unwrap(), GAMMA);
     offline(&engine, "alice", true).await;
     assert_eq!(read(mount.join("gamma.bin")).await.unwrap(), GAMMA);

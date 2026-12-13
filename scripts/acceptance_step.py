@@ -178,7 +178,19 @@ def public_snapshot(raw):
                 remote_file(copy["completed"])
 
     fields(snapshot, ("accounts", "authorizing", "notice", "notifications"),
-           ("disconnect_reviews", "disconnect_removals", "drive_presentation_error", "drive_unmount_errors"))
+           ("authorization_operation", "authorization_reservation", "authorization_outcomes",
+            "disconnect_reviews", "disconnect_removals", "drive_presentation_error", "drive_unmount_errors"))
+    for key in ("authorization_operation", "authorization_reservation"):
+        operation = snapshot.get(key)
+        if operation is not None:
+            fields(operation, ("id", "reconnect"))
+            text(operation["id"])
+            text(operation["reconnect"], nullable=True)
+    for outcome in sequence(snapshot.get("authorization_outcomes", [])):
+        fields(outcome, ("operation_id", "account_id"), ("notice",))
+        text(outcome["operation_id"])
+        text(outcome["account_id"], nullable=True)
+        text(outcome.get("notice"), nullable=True)
     text(snapshot.get("drive_presentation_error"), nullable=True)
     unmount_errors = snapshot.get("drive_unmount_errors", {})
     if not isinstance(unmount_errors, dict):

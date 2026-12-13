@@ -30,6 +30,7 @@ if not os.environ.get("SYNCJETTY_ACCEPTANCE_BINARY") or not os.environ.get("SYNC
 # The Cargo wrapper constructs and serializes the real Rust Snapshot, not a second
 # hand-maintained copy of its JSON schema.
 STABLE_SNAPSHOT = json.loads(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
+AUTHORIZATION_SNAPSHOTS = json.loads(os.environ["SYNCJETTY_ACCEPTANCE_AUTHORIZATION_SNAPSHOTS"])
 sys.path.insert(0, str(RUNNER.parent))
 from acceptance_step import public_snapshot, stable_snapshot
 
@@ -100,6 +101,80 @@ class PublicSnapshotContractTests(unittest.TestCase):
             "export": review["export"], "cache_files": ["pending-content"],
             "credentials_removed": False,
         })
+
+    def test_rust_authorization_connect_reconnect_and_reservation_are_preserved(self):
+        for name in ("connect", "reconnect", "connect-reservation", "reconnect-reservation"):
+            with self.subTest(scenario=name):
+                snapshot = AUTHORIZATION_SNAPSHOTS[name]
+                self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+                field = "authorization_reservation" if name.endswith("reservation") else "authorization_operation"
+                self.assertEqual(snapshot[field], {
+                    "id": f"{name.split('-')[0]}-operation",
+                    "reconnect": "account-1" if name.startswith("reconnect") else None,
+                })
+
+    def test_rust_successful_failed_and_cancelled_authorization_outcomes_are_preserved(self):
+        snapshot = AUTHORIZATION_SNAPSHOTS["settled"]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        self.assertEqual(snapshot["authorization_outcomes"], [
+            {"operation_id": "connect-success", "account_id": "account-1", "notice": None},
+            {"operation_id": "reconnect-success", "account_id": "account-1", "notice": None},
+            {"operation_id": "connect-failed", "account_id": None,
+             "notice": "Authorization failed: consent denied"},
+            {"operation_id": "reconnect-cancelled", "account_id": None,
+             "notice": "Authorization cancelled"},
+        ])
+
+    def test_authorization_defaulted_notice_and_empty_optional_fields_are_accepted(self):
+        snapshot = json.loads(json.dumps(AUTHORIZATION_SNAPSHOTS["settled"]))
+        for outcome in snapshot["authorization_outcomes"]:
+            del outcome["notice"]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        snapshot["authorization_outcomes"] = []
+        snapshot["authorization_operation"] = None
+        snapshot["authorization_reservation"] = None
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field in ("authorization_outcomes", "authorization_operation", "authorization_reservation"):
+            del snapshot[field]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+
+    def test_malformed_unknown_and_secret_authorization_fields_are_rejected(self):
+        cases = []
+        for scenario, field in (("connect", "authorization_operation"),
+                                ("reconnect-reservation", "authorization_reservation")):
+            cases.extend((scenario, (field,), value) for value in (False, [], "operation"))
+            for key, values in (("id", (None, False, 7)), ("reconnect", (False, 7, {})),
+                                ("secret", ("not-public",)), ("unknown", ("not-public",))):
+                cases.extend((scenario, (field, key), value) for value in values)
+        cases.extend(("settled", ("authorization_outcomes",), value)
+                     for value in (None, {}, "outcomes", [None]))
+        for key, values in (("operation_id", (None, False, 7)), ("account_id", (False, 7, {})),
+                            ("notice", (False, 7, {})), ("secret", ("not-public",)),
+                            ("unknown", ("not-public",))):
+            cases.extend(("settled", ("authorization_outcomes", 0, key), value) for value in values)
+        for scenario, path, value in cases:
+            with self.subTest(scenario=scenario, path=path, value=value):
+                snapshot = json.loads(json.dumps(AUTHORIZATION_SNAPSHOTS[scenario]))
+                target = snapshot
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
+        for scenario, path in (("connect", ("authorization_operation", "id")),
+                               ("connect", ("authorization_operation", "reconnect")),
+                               ("reconnect-reservation", ("authorization_reservation", "id")),
+                               ("reconnect-reservation", ("authorization_reservation", "reconnect")),
+                               ("settled", ("authorization_outcomes", 0, "operation_id")),
+                               ("settled", ("authorization_outcomes", 0, "account_id"))):
+            with self.subTest(missing=path):
+                snapshot = json.loads(json.dumps(AUTHORIZATION_SNAPSHOTS[scenario]))
+                target = snapshot
+                for key in path[:-1]:
+                    target = target[key]
+                del target[path[-1]]
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
 
     def test_disconnect_without_export_and_defaulted_collections_is_accepted(self):
         snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
@@ -631,6 +706,68 @@ class AcceptanceStepTests(unittest.TestCase):
         retried = self.run_step(runner_args=("--evidence-dir", str(evidence)), action_script=action)
         self.assertNotEqual(retried.returncode, 0)
         self.assertEqual({path.name: path.read_bytes() for path in evidence.iterdir()}, before_retry)
+
+    def test_authorization_outcomes_survive_checkpoint_capture_and_restart_evidence(self):
+        snapshot = AUTHORIZATION_SNAPSHOTS["settled"]
+        action = self.prepare_restart(snapshot)
+        self.snapshot.write_text(json.dumps(snapshot))
+        self.checkpoint.write_text(json.dumps(snapshot))
+        evidence = self.root / "authorization-evidence"
+        result = self.run_step(
+            runner_args=("--restart-check", "--evidence-dir", str(evidence)), action_script=action,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for phase in ("pre", "post"):
+            self.assertEqual(json.loads((evidence / f"{phase}-status.json").read_text()), snapshot)
+        self.assertEqual(self.events.read_text(), "capture\ncapture\n")
+
+    def test_restart_comparison_rejects_changed_authorization_outcome_identity_and_notice(self):
+        before = AUTHORIZATION_SNAPSHOTS["settled"]
+        for field, value in (("operation_id", "another-attempt"), ("account_id", "another-account"),
+                             ("notice", "Authorization failed after restart")):
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(before))
+                after["authorization_outcomes"][0][field] = value
+                action = self.prepare_restart(after)
+                self.snapshot.write_text(json.dumps(before))
+                self.checkpoint.write_text(json.dumps(before))
+                evidence = self.root / f"changed-authorization-{field}"
+                result = self.run_step(
+                    runner_args=("--restart-check", "--evidence-dir", str(evidence)), action_script=action,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("restart-assert failed", result.stderr)
+                self.assertEqual(json.loads((evidence / "post-status.json").read_text()), after)
+
+    def test_authorizing_connect_and_reconnect_are_captured_but_never_settled(self):
+        for name in ("connect", "reconnect"):
+            with self.subTest(scenario=name):
+                snapshot = AUTHORIZATION_SNAPSHOTS[name]
+                self.snapshot.write_text(json.dumps(snapshot))
+                self.checkpoint.write_text(json.dumps(snapshot))
+                evidence = self.root / f"authorizing-{name}"
+                result = self.run_step(runner_args=("--evidence-dir", str(evidence)))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("assert failed", result.stderr)
+                self.assertFalse(self.action.exists())
+                self.assertEqual(json.loads((evidence / "pre-status.json").read_text()), snapshot)
+
+    def test_secret_authorization_evidence_is_rejected_before_capture_or_action(self):
+        for name, field in (("connect", "authorization_operation"),
+                            ("reconnect-reservation", "authorization_reservation"),
+                            ("settled", "authorization_outcomes")):
+            with self.subTest(field=field):
+                snapshot = json.loads(json.dumps(AUTHORIZATION_SNAPSHOTS[name]))
+                target = snapshot[field][0] if field == "authorization_outcomes" else snapshot[field]
+                target["secret"] = "must-not-be-recorded"
+                self.snapshot.write_text(json.dumps(snapshot))
+                self.checkpoint.write_text(json.dumps(AUTHORIZATION_SNAPSHOTS[name]))
+                evidence = self.root / f"rejected-{field}"
+                result = self.run_step(runner_args=("--evidence-dir", str(evidence)))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.action.exists())
+                self.assertFalse((evidence / "pre-status.json").exists())
+                self.assertNotIn("must-not-be-recorded", self.evidence_contents(evidence))
 
     def test_evidence_preserves_uploads_and_rejects_unknown_nested_fields(self):
         snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))

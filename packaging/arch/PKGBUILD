@@ -15,7 +15,8 @@ makedepends=('rust' 'nodejs' 'pnpm' 'pkgconf' 'git')
 optdepends=('gnome-keyring: Secret Service credential storage'
             'kwallet: alternative Secret Service credential storage'
             'xdg-desktop-portal: system appearance detection')
-options=('!strip' '!debug')
+# Rust's lld cannot link GCC LTO objects from bundled SQLite and ring.
+options=('!strip' '!debug' '!lto')
 source=()
 sha256sums=()
 

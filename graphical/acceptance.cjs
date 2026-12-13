@@ -182,6 +182,25 @@ let appProcess;
       zoom: factor => app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), factor),
       captureEvidence,
     };
+    if (process.argv.includes('--my-drive')) {
+      await external('connect', { id: 'alice' });
+      const page = await launch();
+      await visible(page, 'alice@example.test');
+      await openAccount(page, 'alice@example.test');
+      await selectedAccount(page, 'alice', 'Overview');
+      for (const destination of ['Account settings', 'Overview']) {
+        await button(page, destination);
+        await selectedAccount(page, 'alice', destination);
+        for (const name of ['Shared Drives', 'Shared with you', 'Files']) {
+          assert.equal(await page.getByRole('button', { name, exact: true }).count(), 0, 'Unsupported storage control: ' + name);
+          assert.equal(await page.getByRole('link', { name, exact: true }).count(), 0, 'Unsupported storage link: ' + name);
+        }
+        assert.doesNotMatch(await page.getByRole('main').innerText(), /Shared Drives|Shared with you|membership/i);
+        await captureEvidence(page, backend + '-my-drive-' + destination.toLowerCase().replaceAll(' ', '-'));
+      }
+      console.log('PASS actual desktop: account Overview and Account settings navigation; no removed storage controls or membership warnings. Settings has no metadata browser in the current product. No mounted-file or live Google claim. Evidence: ' + root);
+      return;
+    }
     if (process.argv.includes('--cutover')) {
       assert(!unmounted, 'Graphical cutover acceptance requires real mounted FUSE');
       await require('./cutover-acceptance.cjs')({ external, until, root, backend, engine });

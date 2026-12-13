@@ -91,7 +91,6 @@ async fn partial_inventory_and_native_shared_read_only_entries_have_honest_actio
     discovery::connect_metadata(&engine, &temp.path().join("mount")).await;
     engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
     discovery::browse(&engine, "root", false).await;
-    discovery::browse(&engine, SHARED_FOLDER_ID, false).await;
     let snapshot = discovery::browse(&engine, "folder", false).await;
     let results = snapshot.search_filenames("plan");
     let native = results.entries.iter().find(|r| r.entry_id == "existing").unwrap();

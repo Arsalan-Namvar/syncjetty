@@ -17,8 +17,7 @@ impl Snapshot {
             let mut known = HashMap::new();
             for listing in &account.listings {
                 for entry in &listing.entries {
-                    let current = known.entry(entry.id.as_str()).or_insert((Some(listing), entry));
-                    if listing.folder_id == SHARED_FOLDER_ID { *current = (Some(listing), entry); }
+                    known.entry(entry.id.as_str()).or_insert((Some(listing), entry));
                 }
             }
             for entry in &account.shortcut_targets {
@@ -28,6 +27,8 @@ impl Snapshot {
                 if namespace::hidden(account, id) || !entry.name.to_lowercase().contains(&query) { continue; }
                 let (location, path_hold) = location(account, id, &known);
                 let hold = listing.and_then(|listing| account.entry_hold(listing, entry)).or(path_hold)
+                    .or_else(|| account.discovery_holds.get(id).map(|reason| format!("Storage/access uncertain: {reason}")))
+                    .or_else(|| account.shortcut_errors.get(id).cloned())
                     .or_else(|| discovery::scope_held(account, id).then(|| "Storage/access uncertain; refresh or reconnect this account".into()));
                 let native = entry.native_kind();
                 let supported = entry.is_folder() || entry.is_shortcut() || !entry.mime_type.starts_with("application/vnd.google-apps.");
@@ -72,7 +73,7 @@ impl Snapshot {
                     status: status.join("; "),
                     can_open: available && matches!(account.mount, MountState::Mounted) && (supported || native.is_some()),
                     can_reveal: available && matches!(account.mount, MountState::Mounted),
-                    can_pin: (available && supported) || pinned,
+                    can_pin: (available && supported) || (pinned && !account.shortcut_errors.contains_key(id) && !discovery::scope_held(account, id)),
                     pinned, shortcut: entry.is_shortcut(),
                 });
             }
@@ -90,7 +91,6 @@ fn inventory_status(account: &Account) -> String {
     if account.needs_reconnect { status.push("Reconnect required; metadata may be stale".into()); }
     if account.checking { status.push("Checking metadata".into()); }
     if let Some(error) = &account.check_error { status.push(format!("Last check failed: {error}")); }
-    if let Some(error) = &account.shared_drive_error { status.push(format!("Shared Drives unavailable: {error}")); }
     let incomplete = account.listings.iter().filter(|listing| listing.state != Discovery::Complete || listing.incomplete || listing.replay_pending).count();
     status.push(format!("{} discovered directories; {incomplete} incomplete/failed", account.listings.len()));
     for listing in &account.listings {
@@ -117,13 +117,6 @@ fn location<'a>(account: &Account, id: &'a str, known: &HashMap<&str, (Option<&'
                 if let Some(reason) = account.shortcut_errors.get(&source.id) { hold = Some(reason.clone()); }
                 break;
             }
-        }
-        if folder == SHARED_FOLDER_ID { parts.push("Shared with you".into()); break; }
-        if folder == SHARED_DRIVES_ROOT { parts.push("Shared Drives".into()); break; }
-        if let Some(drive) = account.shared_drives.iter().find(|drive| drive.id == folder) {
-            parts.push(drive.name.clone()); parts.push("Shared Drives".into());
-            if !drive.available { hold = Some("Shared Drive unavailable; last-known metadata".into()); }
-            break;
         }
         if !visited.insert(folder) { hold = Some("Metadata path cycle; refresh before acting".into()); parts.push("Unknown location".into()); break; }
         let Some(&(parent_listing, parent)) = known.get(folder) else {

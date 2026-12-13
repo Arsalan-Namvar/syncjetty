@@ -334,7 +334,7 @@ async fn discovery_workload() {
         assert_eq!(listing.state,Discovery::Complete);
         assert!(!listing.incomplete && listing.next_page.is_none() && !listing.replay_pending);
         let expected = files.iter().filter(|file| file.parents.contains(&folder.id)).count() + if folder.id == root_id { folders } else { 0 };
-        assert_eq!(listing.entries.iter().filter(|entry| entry.id != SHARED_FOLDER_ID && entry.id != SHARED_DRIVES_ROOT).count(),expected);
+        assert_eq!(listing.entries.len(),expected);
     }
     let expected_ids = files.iter().map(|entry| entry.id.as_str()).collect::<HashSet<_>>();
     let observed_ids = inventory.accounts[0].listings.iter().flat_map(|listing| &listing.entries).filter(|entry| !entry.is_folder()).map(|entry| entry.id.as_str()).collect::<HashSet<_>>();

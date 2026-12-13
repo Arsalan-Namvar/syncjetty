@@ -165,9 +165,7 @@ impl Drive for ScopedDrive {
         if result.entries.iter().any(|entry| !self.owned.lock().unwrap().contains(&entry.id)) { return Err(ProviderError::Conflict); }
         Ok(result)
     }
-    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
-        Ok(Page { entries: vec![], next_page: None, incomplete: false })
-    }
+    
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.recorder.call("start_changes", 0, 0, self.inner.start_changes(c)).await }
     async fn changes(&self, c: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> {
         let mut page = self.recorder.call("changes", 0, 0, self.inner.changes(c, cursor)).await?;

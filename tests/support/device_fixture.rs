@@ -72,7 +72,7 @@ impl DeviceCloud {
         entry.name = match id { "team" => "Team", "shared-folder" => "Reader folder", _ => "shared.bin" }.into();
         let folder = matches!(id, "team" | "shared-folder");
         entry.mime_type = if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into();
-        entry.parents = match id { "team-file" => vec!["team".into()], "shared-file" => vec!["shared-folder".into()], _ => vec![] };
+        entry.parents = match id { "team-file" => vec!["team".into()], "shared-file" => vec!["shared-folder".into()], _ => vec!["root".into()] };
         entry.size = (!folder).then(|| ORIGINAL.len().to_string());
         entry.content_revision = (!folder).then(|| "content-1".into());
         entry.access = Some(EntryAccess { shared_with_me: id == "shared-folder", owners: vec!["owner@example.test".into()], can_edit: false, can_add_children: false });
@@ -106,25 +106,16 @@ impl Drive for DeviceCloud {
             let template = result.entries.iter().find(|e| e.id == "file").unwrap();
             let extra = self.extras(c, template);
             result.entries.extend(extra);
+            let template = result.entries.iter().find(|e| e.id == "file").unwrap().clone();
+            result.entries.extend([self.shared_entry(&template, "shared-folder"), self.shared_entry(&template, "team")]);
         }
         Ok(result)
     }
-    async fn list_shared(&self, c: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
-        self.prepare(c)?;
-        let template = self.cloud.inspect(c, "file").await?.entry;
-        Ok(Page { entries: vec![self.shared_entry(&template, "shared-folder")], next_page: None, incomplete: false })
-    }
-    async fn shared_drives(&self, c: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
-        self.prepare(c)?;
-        Ok(SharedDrivesPage { drives: vec![SharedDrive { id: "team".into(), name: "Team".into(), available: true, last_success: None, error: None }], next_page: None })
-    }
-    async fn list_in_drive(&self, c: &Credentials, folder: &str, page: Option<&str>, _: Option<&str>) -> Result<Page, ProviderError> { self.list(c, folder, page).await }
-    async fn start_drive_changes(&self, c: &Credentials, _: Option<&str>) -> Result<String, ProviderError> { self.start_changes(c).await }
-    async fn drive_changes(&self, c: &Credentials, cursor: &str, drive: Option<&str>) -> Result<ChangesPage, ProviderError> {
-        if drive.is_none() { return self.changes(c, cursor).await; }
-        self.prepare(c)?;
-        Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("cursor".into()) })
-    }
+    
+    
+    
+    
+    
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.prepare(c)?; self.cloud.start_changes(c).await }
     async fn changes(&self, c: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> { self.prepare(c)?; self.cloud.changes(c, cursor).await }
     async fn inspect(&self, c: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {

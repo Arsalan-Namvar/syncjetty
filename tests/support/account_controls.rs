@@ -114,14 +114,8 @@ impl Drive for Cloud {
         self.effect(credentials, |e| e.checks += 1)?;
         Ok(Page { entries: self.accounts.lock().unwrap()[&credentials.access_token].items.values().filter(|item| item.remote.entry.parents.iter().any(|id| id == parent)).map(|item| item.remote.entry.clone()).collect(), next_page: None, incomplete: false })
     }
-    async fn list_shared(&self, credentials: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
-        self.effect(credentials, |e| e.checks += 1)?;
-        Ok(Page { entries: vec![], next_page: None, incomplete: false })
-    }
-    async fn shared_drives(&self, credentials: &Credentials, _: Option<&str>) -> Result<SharedDrivesPage, ProviderError> {
-        self.effect(credentials, |e| e.checks += 1)?;
-        Ok(SharedDrivesPage { drives: vec![], next_page: None })
-    }
+    
+    
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> {
         self.effect(credentials, |e| e.checks += 1)?;
         Ok("cursor".into())

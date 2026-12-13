@@ -34,9 +34,7 @@ fn same_intent_state(left: &Entry, right: &Entry) -> bool {
 }
 
 fn protected(account: &Account, id: &str) -> bool {
-    id == account.identity.root_id || id == SHARED_FOLDER_ID || id == SHARED_DRIVES_ROOT || id == shortcuts::PORTAL_ID
-        || account.shared_drives.iter().any(|drive| drive.id == id)
-        || account.listings.iter().find(|listing| listing.folder_id == SHARED_FOLDER_ID).is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == id))
+    id == account.identity.root_id || id == shortcuts::PORTAL_ID
 }
 
 fn queue(account: &mut Account, entry: Entry, desired: Option<Entry>) {
@@ -62,15 +60,12 @@ impl Engine {
         let _sync = locks.sync.lock().await;
         let mut state = self.0.state.lock().await;
         let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id && account.activated).ok_or(libc::ENOENT)?;
-        if protected(account, entry_id) || parent_id == SHARED_FOLDER_ID || parent_id == SHARED_DRIVES_ROOT { return Err(libc::EACCES); }
+        if protected(account, entry_id) { return Err(libc::EACCES); }
         if parent_id == shortcuts::PORTAL_ID || name == shortcuts::PORTAL_NAME { return Err(libc::EACCES); }
         if hidden(account, entry_id) { return Err(libc::ENOENT); }
         let entry = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == entry_id).cloned().ok_or(libc::ENOENT)?;
-        if shared_drives::containing_drive(account, entry_id).map(|drive| &drive.id) != shared_drives::containing_drive(account, parent_id).map(|drive| &drive.id) { return Err(libc::EXDEV); }
         if account.conflicts.iter().any(|conflict| conflict.entry_id == entry_id) { return Err(libc::EBUSY); }
         if entry.access.as_ref().is_some_and(|access| !access.can_edit) { return Err(libc::EACCES); }
-        if name == "Shared with you" && parent_id == account.identity.root_id { return Err(libc::EACCES); }
-        if parent_id == account.identity.root_id && name == shared_drives::shared_drives_basename(account) { return Err(libc::EACCES); }
         let listing = account.listings.iter().find(|listing| listing.folder_id == parent_id && listing.namespace_available()).ok_or(libc::ENETDOWN)?;
         if parent_id != account.identity.root_id {
             let parent = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == parent_id).ok_or(libc::ENOENT)?;
@@ -242,6 +237,7 @@ impl Engine {
         self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, &root)).await?;
         for parent in &parents { self.provider_call(account_id, self.0.dependencies.drive.verify_scope(&credentials, parent)).await?; }
         let current = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &original.id)).await?;
+        self.require_my_drive_entry(account_id, &credentials, &current.entry).await?;
         // Permission-only changes are recoverable without an overwrite choice.
         // Changed bytes/placement, or missing content evidence, still conflict.
         let baseline = change.baseline.as_ref().map_or(&original, |baseline| &baseline.entry);
@@ -263,6 +259,7 @@ impl Engine {
                 if desired.parents != current.entry.parents {
                     let parent = &desired.parents[0];
                     let target = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, parent)).await?;
+                    self.require_my_drive_entry(account_id, &credentials, &target.entry).await?;
                     if !target.entry.is_folder() { return Err(ProviderError::Conflict.into()); }
                     if !target.can_add_children { return Err(ProviderError::PermissionDenied("Destination folder no longer permits moves. Ask its owner to restore add permission, then sync to revalidate and retry; the requested move remains pending.".into()).into()); }
                 }
@@ -345,7 +342,6 @@ pub(super) fn finish_delete(account: &mut Account, id: &str) {
     account.uploads.retain(|upload| upload.entry_id != id);
     account.downloads.retain(|download| download.entry_id != id);
     account.namespace_changes.retain(|change| change.entry_id != id);
-    account.change_scopes.remove(id);
     account.remote_files.retain(|remote| remote.entry.id != id);
     account.pinned_shortcuts.retain(|shortcut| shortcut != id);
     account.pins.retain(|pin| pin.entry_id != id);

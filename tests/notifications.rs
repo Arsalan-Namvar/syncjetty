@@ -49,7 +49,7 @@ impl Drive for PaginatedNames {
             _ => Err(ProviderError::NotFound),
         }
     }
-    async fn list_shared(&self, credentials: &Credentials, page: Option<&str>) -> Result<Page, ProviderError> { self.cloud.list_shared(credentials, page).await }
+    
     async fn start_changes(&self, credentials: &Credentials) -> Result<String, ProviderError> { self.cloud.start_changes(credentials).await }
     async fn changes(&self, credentials: &Credentials, cursor: &str) -> Result<ChangesPage, ProviderError> { self.cloud.changes(credentials, cursor).await }
     async fn inspect(&self, credentials: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {

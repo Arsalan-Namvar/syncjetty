@@ -31,7 +31,7 @@ impl Cloud {
     fn new() -> Arc<Self> {
         let mut link = entry("link", "original-link", "root", SHORTCUT);
         link.shortcut = Some(ShortcutDetails { target_id: "target".into(), target_mime_type: "application/octet-stream".into(), target_resource_key: Some("original-key".into()) });
-        let entries = [entry("root", "Root", "", FOLDER), entry("outside", "Outside", "", FOLDER),
+        let entries = [entry("root", "Root", "", FOLDER), entry("outside", "Destination", "root", FOLDER),
             entry("target", "target.bin", "outside", "application/octet-stream"),
             entry("new-target", "new-target.bin", "outside", "application/octet-stream"), link];
         Arc::new(Self { items: Mutex::new(entries.into_iter().map(|entry| {
@@ -67,7 +67,7 @@ impl Drive for Cloud {
     async fn list(&self, _: &Credentials, parent: &str, _: Option<&str>) -> Result<Page, ProviderError> {
         Ok(Page { entries: self.items.lock().unwrap().values().filter(|(remote, _)| remote.entry.parents.iter().any(|id| id == parent)).map(|(remote, _)| remote.entry.clone()).collect(), next_page: None, incomplete: false })
     }
-    async fn list_shared(&self, _: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> { Ok(Page { entries: vec![], next_page: None, incomplete: false }) }
+    
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("cursor".into()) }
     async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("cursor".into()) }) }
     async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {

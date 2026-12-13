@@ -94,7 +94,7 @@ impl Default for Cloud {
                 let mut entry = Entry {
                     id: id.into(), name: name.into(),
                     mime_type: if id == "root" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
-                    parents: if matches!(id, "root" | "target") { vec![] } else { vec!["root".into()] },
+                    parents: if id == "root" { vec![] } else { vec!["root".into()] },
                     modified_time: None, size: Some(bytes.len().to_string()),
                     version: Some("1".into()), content_revision: Some("content-1".into()),
                     access: None, shortcut: None,
@@ -172,10 +172,7 @@ impl Drive for Cloud {
         if let Some(error) = self.failures.lock().unwrap().get(&(id.into(), folder.into())).cloned() { return Err(error); }
         Ok(Page { entries: self.items.lock().unwrap().iter().filter(|((account, _), item)| account == id && item.file.entry.parents.iter().any(|parent| parent == folder)).map(|(_, item)| item.file.entry.clone()).collect(), next_page: None, incomplete: false })
     }
-    async fn list_shared(&self, c: &Credentials, _: Option<&str>) -> Result<Page, ProviderError> {
-        self.id(c)?;
-        Ok(Page { entries: vec![], next_page: None, incomplete: false })
-    }
+    
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.id(c)?; Ok("baseline".into()) }
     async fn changes(&self, c: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         let id = self.id(c)?;
@@ -493,6 +490,7 @@ async fn interrupted_downloads_retry_and_low_space_preserves_acknowledged_pendin
     assert_eq!(read(mount.join("alpha.bin")).await.unwrap(), SAVED);
     cloud.uploads_paused.store(true, Ordering::SeqCst);
     offline(&engine, "alice", false).await;
+    support::settled(&engine).await;
     let error = read(mount.join("gamma.bin")).await.unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
     let snapshot = engine.command(Command::Snapshot).await.unwrap();
@@ -511,6 +509,7 @@ async fn interrupted_downloads_retry_and_low_space_preserves_acknowledged_pendin
     assert_eq!(cloud.item("alice", "alpha").bytes, ALPHA);
     space.0.store(u64::MAX, Ordering::SeqCst);
     offline(&engine, "alice", false).await;
+    support::settled(&engine).await;
     assert_eq!(read(mount.join("gamma.bin")).await.unwrap(), GAMMA);
     offline(&engine, "alice", true).await;
     assert_eq!(read(mount.join("gamma.bin")).await.unwrap(), GAMMA);

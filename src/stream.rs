@@ -386,11 +386,8 @@ impl Engine {
         let invalidations = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
-            let section = discovery::shared_section(&account.identity.root_id);
-            let drives = shared_drives::folder_entry(SHARED_DRIVES_ROOT, &shared_drives::shared_drives_basename(account), &account.identity.root_id);
             let invalidations = namespace.lock().unwrap().take_invalidations(account.listings.iter().filter(|listing| listing.namespace_available())
-                .flat_map(|listing| listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).map(|entry| (listing.folder_id.as_str(), entry)))
-                .chain([(&*account.identity.root_id, &section), (&*account.identity.root_id, &drives)].into_iter()));
+                .flat_map(|listing| listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).map(|entry| (listing.folder_id.as_str(), entry))));
             invalidations
         };
         if invalidations.is_empty() { return Ok(()); }
@@ -425,12 +422,7 @@ impl Engine {
             if !listing.is_some_and(Listing::namespace_available) && account.needs_reconnect { return Err(ProviderError::Unauthorized.into()); }
             let more = match listing {
                 Some(listing) if listing.namespace_available() => {
-                    let mut entries = listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).cloned().collect::<Vec<_>>();
-                    if folder_id == account.identity.root_id {
-                        entries.push(discovery::shared_section(folder_id));
-                        entries.push(shared_drives::folder_entry(SHARED_DRIVES_ROOT, &shared_drives::shared_drives_basename(account), folder_id));
-                    }
-                    return Ok(entries);
+                    return Ok(listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).cloned().collect());
                 },
                 Some(listing) if listing.state == Discovery::Loading => { drop(state); tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue; }
                 Some(listing) if matches!(listing.state, Discovery::Failed(_)) => bail!("Directory unavailable; retry discovery in the TUI"),
@@ -467,7 +459,7 @@ impl Engine {
     }
     pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
         if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
-        let (entry, remote_entry, cached) = {
+        let (entry, remote_entry, cached, held) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
             let entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).context("File not discovered in this account")?.clone();
@@ -483,7 +475,8 @@ impl Engine {
                 let id = remote_entry_id(account, parent).context("Parent identity is still pending upload")?;
                 if id != parent.as_str() { *parent = id.to_owned(); }
             }
-            (entry, remote_entry, cached)
+            let held = discovery::scope_held(account, entry_id);
+            (entry, remote_entry, cached, held)
         };
         let key = cache::content_key(account_id, &entry);
         let complete = self.0.cache.join(&key);
@@ -496,6 +489,7 @@ impl Engine {
                 }
             }
         }
+        anyhow::ensure!(!held, "Entry scope is held; cloud contents withheld, accepted local work retained");
         self.network_available(account_id).await?;
         let expected = entry.size.as_deref().context("Missing file size")?.parse::<u64>()?;
         let _reservation = self.reserve_space(account_id, entry_id, expected, true).await?;
@@ -515,6 +509,8 @@ impl Engine {
         let _ = fs::remove_file(&partial);
         let result = async {
             let credentials = self.write_credentials(account_id).await?;
+            let current = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_entry.id)).await?;
+            self.require_my_drive_entry(account_id, &credentials, &current.entry).await?;
             self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &remote_entry, &partial)).await?;
             let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
             let bytes = file.metadata()?.len();
@@ -569,6 +565,7 @@ impl Engine {
         let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id && account.activated && matches!(account.mount, MountState::Mounted)).context("Mount this account before opening")?;
         anyhow::ensure!(!discovery::scope_held(account, entry_id), "Entry access is held; refresh this account before opening");
         anyhow::ensure!(!namespace::hidden(account, entry_id), "Entry is no longer available in this account");
+        if let Some(reason) = account.shortcut_errors.get(entry_id) { bail!("{reason}"); }
         if let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|entry| entry.id == entry_id)) {
             let entry = listing.entries.iter().find(|entry| entry.id == entry_id).unwrap();
             if let Some(reason) = account.entry_hold(listing, entry) { bail!("{reason}"); }
@@ -650,12 +647,6 @@ impl Engine {
         };
         if native { return self.open_native_document(account_id, entry_id).await; }
         anyhow::ensure!(entry.is_folder() || !entry.mime_type.starts_with("application/vnd.google-apps."), "Unsupported Google-native item; open it in Google Drive");
-        let shared_root = {
-            let state = self.0.state.lock().await;
-            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
-            shared_drives::containing_drive(account, entry_id).map(|_| account.identity.root_id.clone())
-        };
-        if let Some(root_id) = shared_root { self.filesystem_listing(account_id, &root_id).await?; }
         let path = self.mounted_entry_path(account_id, entry_id).await?;
         // Preflight through the same engine so errors are visible even when the desktop opener exits early.
         if !entry.is_folder() {
@@ -683,6 +674,7 @@ impl Engine {
         };
         let credentials = self.write_credentials(account_id).await?;
         let current = self.provider_call(account_id, self.0.dependencies.drive.native_document(&credentials, entry_id)).await.context("Google document unavailable; browser links do not provide offline editing")?;
+        self.require_my_drive_entry(account_id, &credentials, &current).await?;
         anyhow::ensure!(current.id == expected.id && current.mime_type == expected.mime_type && current.parents == expected.parents && current.name == expected.name, "Document metadata changed; refresh before opening");
         anyhow::ensure!(self.native_link_available(account_id, entry_id).await, "Document or account mount changed while opening; retry");
         self.desktop_access(account_id, entry_id).await?;

@@ -101,7 +101,7 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     mount_ready(&engine).await;
     let listed = tokio::task::spawn_blocking({ let mount = mount.clone(); move || std::fs::read_dir(mount).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>() }).await.unwrap();
     assert!(listed.contains(&"exact.bin".into()) && listed.contains(&"Folder".into()));
-    assert!(listed.contains(&"Shared with you".into()));
+    assert!(!listed.contains(&"Shared with you".into()));
     assert!(!listed.contains(&"duplicate".into()) && !listed.contains(&"../unsafe".into()));
     assert_eq!(drive.transfers.load(Ordering::SeqCst), 0, "listing must not download contents");
     let snapshot = engine.command(Command::Snapshot).await.unwrap();
@@ -153,6 +153,8 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
     assert_eq!(drive.transfers.load(Ordering::SeqCst), before);
     drive.offline.store(false, Ordering::SeqCst);
+    restarted.command(Command::Browse { account_id: "account".into(), folder_id: "root".into(), more: false }).await.unwrap();
+    support::settled(&restarted).await;
     assert_eq!(read(mount.join("broken.bin")).await.unwrap(), CONTENT);
     assert!(restarted.shutdown().await);
     assert!(std::fs::read_dir(mount).unwrap().next().is_none());

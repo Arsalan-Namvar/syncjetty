@@ -4,7 +4,7 @@ pub(super) const PORTAL_ID: &str = "syncjetty:shortcut-targets";
 pub(super) const PORTAL_NAME: &str = ".syncjetty-targets";
 
 pub(super) fn portal_entry(root: &str) -> Entry {
-    shared_drives::folder_entry(PORTAL_ID, PORTAL_NAME, root)
+    Entry { shortcut: None, id: PORTAL_ID.into(), name: PORTAL_NAME.into(), mime_type: "application/vnd.google-apps.folder".into(), parents: vec![root.into()], modified_time: None, size: None, version: None, content_revision: None, access: None }
 }
 
 fn known_entry(account: &Account, id: &str) -> Option<Entry> {
@@ -16,7 +16,26 @@ fn cycle() -> anyhow::Error {
     std::io::Error::from_raw_os_error(libc::ELOOP).into()
 }
 
+fn validate_hop(source: &Entry, target: &Entry, visited: &mut HashSet<String>) -> Result<()> {
+    if !visited.insert(source.id.clone()) || visited.len() > 40 || visited.contains(&target.id) { return Err(cycle()); }
+    let details = source.shortcut.as_ref().context("Shortcut target metadata is missing; refresh discovery")?;
+    anyhow::ensure!(target.id == details.target_id && target.mime_type == details.target_mime_type, "Shortcut target identity/type changed; refresh discovery");
+    Ok(())
+}
+
 impl Engine {
+    pub(super) async fn shortcut_in_my_drive(&self, account_id: &str, credentials: &Credentials, source: &Entry) -> Result<bool, ProviderError> {
+        let mut current = source.clone();
+        let mut visited = HashSet::new();
+        while current.is_shortcut() {
+            let target = self.provider_call(account_id, self.0.dependencies.drive.shortcut_target(credentials, &current)).await?;
+            validate_hop(&current, &target, &mut visited).map_err(|error| ProviderError::Configuration(format!("Shortcut traversal cycle or invalid target: {error}")))?;
+            if !self.my_drive_ancestry(account_id, credentials, &target).await? { return Ok(false); }
+            current = target;
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn shortcut_portal_target(&self, account_id: &str, source: &str) -> Result<Entry> {
         let _work = self.admit_account_work(account_id)?;
         self.resolve_shortcut(account_id, source).await
@@ -39,8 +58,6 @@ impl Engine {
         let base = loop {
             anyhow::ensure!(visited.insert(id), "Remote parent cycle; cannot resolve path");
             if id == account.identity.root_id { break account.mount_path.clone(); }
-            if id == SHARED_FOLDER_ID { break account.mount_path.join("Shared with you"); }
-            if id == SHARED_DRIVES_ROOT { break account.mount_path.join(shared_drives::shared_drives_basename(account)); }
             if account.shortcut_targets.iter().any(|target| target.id == id) {
                 if let Some(source) = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets)
                     .find(|entry| entry.is_shortcut() && !namespace::hidden(account, &entry.id) && entry.shortcut.as_ref().is_some_and(|details| details.target_id == id)) {
@@ -93,7 +110,6 @@ impl Engine {
         let credentials = if offline { None } else { Some(self.write_credentials(account_id).await?) };
         let mut visited = HashSet::new();
         while current.is_shortcut() {
-            if !visited.insert(current.id.clone()) || visited.len() > 40 { return Err(cycle()); }
             let details = current.shortcut.as_ref().context("Shortcut target metadata is missing; refresh discovery")?;
             let target = if let Some(credentials) = &credentials {
                 self.provider_call(account_id, self.0.dependencies.drive.shortcut_target(credentials, &current)).await?
@@ -102,40 +118,24 @@ impl Engine {
                 let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
                 known_entry(account, &details.target_id).ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENETDOWN))?
             };
-            anyhow::ensure!(target.id == details.target_id && target.mime_type == details.target_mime_type, "Shortcut target identity/type changed; refresh discovery");
-            if visited.contains(&target.id) || (target.is_folder() && ancestors.contains(&target.id)) { return Err(cycle()); }
-            let mut parents = target.parents.clone();
-            let mut parent_entries = Vec::new();
+            validate_hop(&current, &target, &mut visited)?;
+            if target.is_folder() && ancestors.contains(&target.id) { return Err(cycle()); }
             if let Some(credentials) = &credentials {
-                let mut seen_parents = HashSet::new();
-                while let Some(parent) = parents.pop() {
-                    if !seen_parents.insert(parent.clone()) || seen_parents.len() > 40 { break; }
-                    {
-                        let state = self.0.state.lock().await;
-                        let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
-                        if parent == account.identity.root_id || account.shared_drives.iter().any(|drive| drive.id == parent) || known_entry(account, &parent).is_some() { continue; }
-                    }
-                    match self.provider_call(account_id, self.0.dependencies.drive.inspect(credentials, &parent)).await {
-                        Ok(remote) if remote.entry.id == parent && remote.entry.is_folder() => {
-                            if remote.entry.parents.is_empty() { self.refresh_shared_drives(account_id).await; }
-                            parents.extend(remote.entry.parents.iter().cloned());
-                            parent_entries.push(remote.entry);
-                        },
-                        // Access to a target need not grant access to its parent.
-                        Err(ProviderError::NotFound | ProviderError::PermissionDenied(_)) => {},
-                        Err(error) => return Err(error.into()),
-                        _ => bail!("Shortcut target ancestry changed; refresh discovery"),
-                    }
+                match self.my_drive_ancestry(account_id, credentials, &target).await? {
+                    true => {},
+                    false => {
+                        let mut state = self.0.state.lock().await;
+                        let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
+                        discovery::invalidate_scope(account, &target.id);
+                        state.persist()?;
+                        bail!("Shortcut target is outside this account's My Drive");
+                    },
                 }
             }
             {
                 let mut state = self.0.state.lock().await;
                 let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
                 anyhow::ensure!(known_entry(account, source).is_some(), "Shortcut removed during target access");
-                for parent in parent_entries {
-                    account.shortcut_targets.retain(|entry| entry.id != parent.id);
-                    account.shortcut_targets.push(parent);
-                }
                 account.shortcut_targets.retain(|entry| entry.id != target.id);
                 account.shortcut_targets.push(target.clone());
                 state.persist()?;

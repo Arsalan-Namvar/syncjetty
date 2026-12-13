@@ -402,17 +402,12 @@ def exercise(manager, backend, accessibility):
                     # The real file manager may already be discovering a newly
                     # mounted root. Reuse that result rather than refresh it
                     # concurrently with the account-wide discovery operation.
-                    for folder in ("root", "syncjetty:shared-with-you", "syncjetty-shared-drives", "shared-folder", "team"):
+                    for folder in ("root", "shared-folder", "team"):
                         current = wait_account(root, identity, lambda a: all(l["state"] != "Loading" for l in a["listings"]))
                         complete = any(l["folder_id"] == folder and l["state"] == "Complete" for l in current["listings"])
-                        if folder == "syncjetty-shared-drives":
-                            complete = any(d["id"] == "team" and d["available"] for d in current["shared_drives"])
                         if not complete:
                             request(root, {"Browse": {"account_id": identity, "folder_id": folder, "more": False}})
-                        if folder == "syncjetty-shared-drives":
-                            wait_account(root, identity, lambda a: any(d["id"] == "team" and d["available"] for d in a["shared_drives"]))
-                        else:
-                            wait_account(root, identity, lambda a, folder=folder: any(l["folder_id"] == folder and l["state"] == "Complete" for l in a["listings"]))
+                        wait_account(root, identity, lambda a, folder=folder: any(l["folder_id"] == folder and l["state"] == "Complete" for l in a["listings"]))
                     mounted.add(identity)
                     assert_rows(manager_process.pid, labels, mounted)
                     assert ((root / "downloads").read_bytes() if (root / "downloads").exists() else b"") == before_downloads, "publishing native rows must not fetch contents"
@@ -421,12 +416,12 @@ def exercise(manager, backend, accessibility):
                     assert (root / identity / (identity + "-only.bin")).read_bytes() == identity.encode()
                     assert (root / identity / "file.bin").read_bytes() == ORIGINAL
                     assert (root / identity / "readonly.bin").read_bytes() == ORIGINAL
-                    for section in ("Shared Drives", "Shared with you"):
+                    for section in ("Team", "Reader folder"):
                         assert (root / identity / section).is_dir()
                         until("native root section " + section, lambda section=section: row(manager_process.pid, section))
                     link = json.loads((root / identity / "notes.gdoc").read_bytes())
-                    assert (root / identity / "Shared with you/Reader folder/shared.bin").read_bytes() == ORIGINAL
-                    assert (root / identity / "Shared Drives/Team [team]/shared.bin").read_bytes() == ORIGINAL
+                    assert (root / identity / "Reader folder/shared.bin").read_bytes() == ORIGINAL
+                    assert (root / identity / "Team/shared.bin").read_bytes() == ORIGINAL
                     assert link["account_id"] == identity and link["entry_id"] == "document"
                     assert link["url"] == "https://docs.google.com/document/d/document/edit" and link["offline_editing"] is False
                     for name in ("readonly.bin", "notes.gdoc"):
@@ -497,8 +492,8 @@ def exercise(manager, backend, accessibility):
                     assert pointer_click(lambda identity=identity: row(manager_process.pid, labels[identity]))
                     until("mounted offline/auth-repair root " + identity, lambda identity=identity: row(manager_process.pid, identity + "-only.bin"))
                     assert (root / identity / (identity + "-only.bin")).read_bytes() == identity.encode()
-                    assert (root / identity / "Shared with you/Reader folder/shared.bin").read_bytes() == ORIGINAL
-                    assert (root / identity / "Shared Drives/Team [team]/shared.bin").read_bytes() == ORIGINAL
+                    assert (root / identity / "Reader folder/shared.bin").read_bytes() == ORIGINAL
+                    assert (root / identity / "Team/shared.bin").read_bytes() == ORIGINAL
                 (root / "hold-bob-cold").unlink()
                 try:
                     (root / "bob/cold.bin").read_bytes()

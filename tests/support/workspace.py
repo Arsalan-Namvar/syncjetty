@@ -602,14 +602,14 @@ def command(value):
         add("j-empty", "Empty folder", kind="folder")
         add("k-page", "Page boundary", kind="folder")
         for index in range(51): add(f"page-{index:03}", f"boundary-{index:03}.bin", parent="k-page")
-        add("target", "target.bin", parent="", readonly=True)
+        add("target", "target.bin", readonly=True)
         if identity == "bob": add("bob-only", "Private Bob target", parent="")
         for index in range(65): add(f"z-{index:03}", f"paged-{index:03}.bin")
-        add("team", "Workspace team", parent="", kind="folder")
-        add("team-two", "Workspace team-two", parent="", kind="folder")
+        add("team", "Workspace team", kind="folder")
+        add("team-two", "Workspace team-two", kind="folder")
         add("team-child", "Team nested folder", parent="team", kind="folder", readonly=True)
         add("team-file", "team-file.bin", parent="team-child", readonly=True)
-        shared = add("shared-folder", "Shared project", parent="", kind="folder", readonly=True)
+        shared = add("shared-folder", "Shared project", kind="folder", readonly=True)
         shared["access"]["shared_with_me"] = True
         add("shared-child", "Shared nested folder", parent="shared-folder", kind="folder", readonly=True)
         add("shared-file", "shared-file.bin", parent="shared-child", readonly=True)
@@ -703,14 +703,11 @@ def command(value):
         partial.write_text(json.dumps(records)); partial.replace(path)
         return None
     if action == "marker":
-        assert value["name"] in {"partial-shared", "fail-shared", "fail-drives", "lost-membership", "native-mismatch", "denied-scope-shared-folder", "fail-list-alice", "deny-upload", "fail-original-upload", "deny-delete"}
+        assert value["name"] in {"native-mismatch", "denied-scope-shared-folder", "fail-list-alice", "deny-upload", "fail-original-upload", "deny-delete"}
         marker = ROOT / value["name"]
         if value["value"]: marker.touch()
         else: marker.unlink(missing_ok=True)
         return None
-    if action == "discover-shared-drives":
-        fixture.request(ROOT, {"Browse": {"account_id": identity, "folder_id": "syncjetty-shared-drives", "more": False}})
-        return fixture.wait_account(ROOT, identity, lambda account: all(listing["state"] != "Loading" for listing in account["listings"]))
     if action == "opened":
         path = ROOT / "opened.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []

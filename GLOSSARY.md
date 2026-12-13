@@ -8,7 +8,10 @@ Syncjetty provides streamed access to cloud storage with bidirectional synchroni
 Incompatible changes to corresponding local and remote items that require a user's choice before either version is overwritten or deleted. This includes an edit on one side and a deletion on the other.
 
 **Streamed drive**:
-A local filesystem view of a connected Google account's cloud files, including cloud-only entries whose contents are downloaded on demand.
+A local filesystem view of a connected Google account's My Drive, including cloud-only entries whose contents are downloaded on demand.
+
+**My Drive**:
+A connected Google account's storage hierarchy, consisting of its root and items whose real parent ancestry reaches that root, regardless of ownership or sharing permissions. A shortcut does not make an external target part of My Drive.
 
 **Pending conflict**:
 A conflict awaiting an explicit user choice, retained across restarts while unrelated files remain eligible for synchronization.

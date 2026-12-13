@@ -94,7 +94,7 @@ impl Default for Cloud {
                 let mut entry = Entry {
                     id: id.into(), name: name.into(),
                     mime_type: if id == "root" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(),
-                    parents: if matches!(id, "root" | "target") { vec![] } else { vec!["root".into()] },
+                    parents: if id == "root" { vec![] } else { vec!["root".into()] },
                     modified_time: None, size: Some(bytes.len().to_string()),
                     version: Some("1".into()), content_revision: Some("content-1".into()),
                     access: None, shortcut: None,

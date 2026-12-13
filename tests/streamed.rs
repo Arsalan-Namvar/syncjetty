@@ -153,6 +153,8 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
     assert_eq!(drive.transfers.load(Ordering::SeqCst), before);
     drive.offline.store(false, Ordering::SeqCst);
+    restarted.command(Command::Browse { account_id: "account".into(), folder_id: "root".into(), more: false }).await.unwrap();
+    support::settled(&restarted).await;
     assert_eq!(read(mount.join("broken.bin")).await.unwrap(), CONTENT);
     assert!(restarted.shutdown().await);
     assert!(std::fs::read_dir(mount).unwrap().next().is_none());

@@ -919,7 +919,7 @@ impl Drive for Google {
         if entry.version.as_deref().is_none_or(|version| !decimal(version)) {
             return Err(ProviderError::Configuration("This file has no verified Drive version. Refresh discovery before opening it.".into()));
         }
-        let before = self.content_metadata(credentials, entry).await?;
+        let mut before = self.content_metadata(credentials, entry).await?;
         let response = self.resource_request(self.client.get(format!("{}/files/{}", self.drive_url(), entry.id)), credentials, &[&entry.id])
             .bearer_auth(&credentials.access_token)
             .query(&[("alt", "media"), ("supportsAllDrives", "true")])
@@ -928,7 +928,13 @@ impl Drive for Google {
             .timeout(Duration::from_secs(24 * 60 * 60))
             .policy_send().await?;
         stream_content(response, &before, destination).await?;
-        let after = self.content_metadata(credentials, entry).await?;
+        let mut after = self.content_metadata(credentials, entry).await?;
+        // Both metadata responses and the stream have verified this SHA-256.
+        // Ignore only its metadata-only version counter, not any other field.
+        if before.sha256_checksum.is_some() && before.sha256_checksum == after.sha256_checksum {
+            before.version = None;
+            after.version = None;
+        }
         if before != after {
             return Err(changed_content());
         }
@@ -3095,8 +3101,10 @@ mod discovery_tests {
         metadata["capabilities"] = json!({"canDownload":true});
         let entry = serde_json::from_value::<DriveFile>(metadata.clone()).unwrap().into_entry();
         metadata["version"] = json!("9");
+        let before = metadata.to_string();
+        metadata["version"] = json!("10");
         let (mut google, task) = super::name_metadata_tests::server(vec![
-            (200, metadata.to_string()), (200, "abc".into()), (200, metadata.to_string()),
+            (200, before), (200, "abc".into()), (200, metadata.to_string()),
         ]).await;
         google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
         google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
@@ -3109,17 +3117,29 @@ mod discovery_tests {
 
     #[tokio::test]
     async fn download_metadata_only_version_does_not_bypass_stream_integrity() {
-        for case in ["corrupt-bytes", "concurrent-metadata"] {
+        for case in ["corrupt-bytes", "changed-checksum", "changed-mime", "changed-size", "lost-permission", "trashed", "missing-hash-version"] {
             let mut metadata = file("held", false);
             metadata["capabilities"] = json!({"canDownload":true});
+            if case == "missing-hash-version" {
+                metadata.as_object_mut().unwrap().remove("sha256Checksum");
+            }
             let entry = serde_json::from_value::<DriveFile>(metadata.clone()).unwrap().into_entry();
-            metadata["version"] = json!("9");
+            if case != "missing-hash-version" { metadata["version"] = json!("9"); }
             let mut replies = vec![(200, metadata.to_string())];
             if case == "corrupt-bytes" {
                 replies.push((200, "xyz".into()));
             } else {
                 replies.push((200, "abc".into()));
                 metadata["version"] = json!("10");
+                match case {
+                    "changed-checksum" => metadata["sha256Checksum"] = json!("0".repeat(64)),
+                    "changed-mime" => metadata["mimeType"] = json!("application/octet-stream"),
+                    "changed-size" => metadata["size"] = json!("4"),
+                    "lost-permission" => metadata["capabilities"]["canDownload"] = json!(false),
+                    "trashed" => metadata["trashed"] = json!(true),
+                    "missing-hash-version" => {},
+                    _ => unreachable!(),
+                }
                 replies.push((200, metadata.to_string()));
             }
             let (mut google, task) = super::name_metadata_tests::server(replies).await;

@@ -201,6 +201,30 @@ let appProcess;
       console.log('PASS actual desktop: account Overview and Account settings navigation; no removed storage controls or membership warnings. Settings has no metadata browser in the current product. No mounted-file or live Google claim. Evidence: ' + root);
       return;
     }
+    if (process.argv.includes('--pending-selection')) {
+      await external('connect', { id: 'alice' });
+      await external('activate', { id: 'alice' });
+      await external('hydrate', { id: 'alice' });
+      await external('offline', { id: 'alice', value: true });
+      await external('save', { id: 'alice' });
+      await external('conflict', { id: 'alice' });
+      await external('paused', { id: 'alice', value: true });
+      const page = await launch();
+      await openAccount(page, 'alice@example.test');
+      await button(page, 'Pending work');
+      const conflictRow = page.getByRole('button', { name: 'file.bin Conflict · Conflict', exact: true });
+      await conflictRow.waitFor();
+      await until('queue enabled', () => conflictRow.isEnabled());
+      await external('native-workspace-action', { label: 'file.bin Conflict · Conflict' });
+      await selectedPending(page, 'alice', 'conflict');
+      await button(page, 'Refresh pending work');
+      await selectedPending(page, 'alice', 'conflict');
+      await button(page, 'Refresh health');
+      await until('health refresh settles', async () => await page.getByRole('button', { name: 'Refresh health', exact: true }).getAttribute('aria-busy') === 'false');
+      await selectedPending(page, 'alice', 'conflict');
+      console.log('PASS native pending selection and details survive pending and health refresh through actual controls');
+      return;
+    }
     if (process.argv.includes('--cutover')) {
       assert(!unmounted, 'Graphical cutover acceptance requires real mounted FUSE');
       await require('./cutover-acceptance.cjs')({ external, until, root, backend, engine });

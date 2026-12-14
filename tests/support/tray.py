@@ -172,7 +172,7 @@ def observe(pid, label):
     return until(f"visible menu state {label!r}", lambda: find(pid, label))
 
 
-def published_menu(label):
+def published_menu(label, enabled=None):
     # Engine snapshots and tray publication are asynchronous. Wait for the real
     # exporter before taking a stable native-menu interaction snapshot; this
     # observation never activates actions or substitutes for showing-state proof.
@@ -183,11 +183,11 @@ def published_menu(label):
         pending = [layout]
         while pending:
             _, properties, children = pending.pop()
-            if label in properties.get("label", ""):
+            if label in properties.get("label", "") and (enabled is None or properties.get("enabled", True) == enabled):
                 return True
             pending.extend(children)
         return False
-    until(f"actual tray exporter published {label!r}", published)
+    until(f"actual tray exporter published {label!r} with enabled={enabled}", published)
 
 
 def host_command(host, command):
@@ -482,6 +482,12 @@ def exercise(backend):
         busy = None
         # Provider switches cause real engine discovery/download failures. The
         # host renders only exported state; markers never alter tray snapshots.
+        # Pause background discovery before the explicit Browse so returning
+        # online cannot race it with the engine's own scheduled listing.
+        request(root, {"SetPaused": {"account_id": "alice", "paused": True}})
+        until("background discovery settled before explicit Browse", lambda:
+              not account(root, "alice")["checking"]
+              and all(listing["state"] != "Loading" for listing in account(root, "alice")["listings"]))
         (root / "fail-discovery-alice").touch()
         until("discovery provider failure armed", lambda: (root / "discovery-failure-armed").exists())
         request(root, {"SetOffline": {"account_id": "alice", "offline": False}})
@@ -551,9 +557,11 @@ def exercise(backend):
         daemon.wait(timeout=12)
         published_menu("Daemon unavailable")
         published_menu("Last known account state")
+        published_menu("Quit Syncjetty safely", enabled=False)
         rendered_menu(host)
         observe(host.pid, "Daemon unavailable")
         observe(host.pid, "Last known account state")
+        assert not observe(host.pid, "Quit Syncjetty safely").get_state_set().contains(Atspi.StateType.SENSITIVE)
         assert tray.poll() is None
         # Restart only this controlled provider daemon, observe the same tray
         # reconnect without replacing it, then retry explicit tray Quit.
@@ -565,9 +573,17 @@ def exercise(backend):
         assert (root / "alice/file.bin").read_bytes() == SAVED
         assert (root / "bob/file.bin").read_bytes() == b"bob retained pending bytes\0\xfd"
         assert any(u["state"] != "Uploaded" for u in account(root, "bob")["uploads"])
-        published_menu("background engine connected")
+        # A recovered connection does not erase the unrelated workspace launch
+        # refusal. Prove recovery through the real action becoming enabled and
+        # stale connection state disappearing, not a generic success summary.
+        published_menu("Quit Syncjetty safely", enabled=True)
         rendered_menu(host)
-        until("tray reconnected", lambda: find(host.pid, "background engine connected") or find(host.pid, "Action failed"))
+        until("native tray Quit re-enabled after daemon recovery", lambda:
+              (node := find(host.pid, "Quit Syncjetty safely")) is not None
+              and node.get_state_set().contains(Atspi.StateType.SENSITIVE))
+        assert find(host.pid, "Daemon unavailable") is None
+        assert find(host.pid, "Last known account state") is None
+        observe(host.pid, "Workspace review could not open")
         click(host.pid, "Quit Syncjetty safely")
         assert tray.wait(timeout=15) == 0
         assert daemon.wait(timeout=15) == 0

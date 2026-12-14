@@ -19,9 +19,6 @@ module.exports = async ({ external, until, root, backend, engine }) => {
   }
   const before = await external('snapshot');
   const selected = id => before.accounts.find(account => account.identity.id === id);
-  // Inspecting a conflict persists refreshed review metadata and explanatory
-  // text. Neither is resolution: every other retained conflict field must stay.
-  const retainedConflicts = account => account.conflicts.map(({ reason, review, ...retained }) => retained);
   const removed = await external('removed-command');
   const invalidBackend = await external('invalid-backend');
   const launch = await external('launch-target', { id: 'alice', problem: 'account' });
@@ -36,7 +33,7 @@ module.exports = async ({ external, until, root, backend, engine }) => {
   for (const id of ['alice', 'bob']) {
     const account = after.accounts.find(account => account.identity.id === id);
     assert.deepEqual(account.identity, selected(id).identity);
-    assert.deepEqual(retainedConflicts(account), retainedConflicts(selected(id)), 'Inspection resolved or changed retained conflict state');
+    assert.deepEqual(account.conflicts, selected(id).conflicts, 'Read-only inspection changed retained conflict state');
     assert.deepEqual(account.uploads, selected(id).uploads, 'Inspection changed retained work');
     assert.equal(account.mount, 'Mounted', 'Closing controls stopped a mount');
     assert.equal(account.cache_bytes, selected(id).cache_bytes, 'Cancelled cleanup changed budget');
@@ -47,7 +44,7 @@ module.exports = async ({ external, until, root, backend, engine }) => {
   assert.equal(after.accounts.find(account => account.identity.id === 'carol').activated, false, 'Cancelled setup activated an account');
   fs.writeFileSync(path.join(root, `${backend}-cutover.json`), JSON.stringify({ installed, removed, invalidBackend,
     accounts: after.accounts.map(account => account.identity),
-    coverage: ['canonical installed settings CLI', 'actual installed desktop entry', 'same-account Pending work/conflict review/cache review/Overview', 'cancelled disconnect and setup', 'no legacy controls', 'close preserves daemon and real conflict bytes'],
+    coverage: ['canonical installed settings CLI', 'actual installed desktop entry', 'same-account read-only Pending work/conflict details/cache review/Overview', 'no graphical conflict recovery controls', 'cancelled disconnect and setup', 'no legacy controls', 'close preserves daemon and real conflict bytes'],
     companion: 'Run --lifecycle for actual tray and notification route reuse; feature-specific scenarios retain deep safety coverage.' }, null, 2));
-  console.log(`PASS ${backend}: installed canonical settings and desktop entry; same-account cross-feature navigation, reviewed conflict/cache, cancelled disconnect/setup, removed command and invalid backend fail explicitly; close preserves mounted durable work. Tray/notification depth: --lifecycle.`);
+  console.log(`PASS ${backend}: installed canonical settings and desktop entry; same-account read-only conflict details/cache review, cancelled disconnect/setup, removed command and invalid backend fail explicitly; close preserves exact conflict state and mounted durable work. Tray/notification depth: --lifecycle.`);
 };

@@ -29,3 +29,8 @@ zeroize = { version = "1", features = ["derive"] }
 unicode-width = "0.2"
 [dev-dependencies]
 tempfile = "3"
+
+# fuser 0.16.0 reverses POLLERR in its mount guard, causing a second lazy
+# unmount after successful external safe unmount. Keep its API with this fix.
+[patch.crates-io]
+fuser = { path = "vendor/fuser" }

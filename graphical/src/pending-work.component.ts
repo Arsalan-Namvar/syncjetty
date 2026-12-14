@@ -34,6 +34,7 @@ export class PendingWorkComponent {
   private readonly disclosures = signal<ReadonlySet<string>>(new Set());
   private readonly categorySelection = signal<{ kind: 'upload' | 'conflict' | 'held'; count: number } | null>(null);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly identityId = computed(() => this.identity().id);
   private timer: number | undefined;
   private serial = 0;
   private context = 0;
@@ -41,7 +42,7 @@ export class PendingWorkComponent {
 
   constructor() {
     effect(() => {
-      const id = this.identity().id;
+      const id = this.identityId();
       const target = this.initialTarget();
       const navigation = this.navigationId();
       const category = this.category();

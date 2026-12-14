@@ -313,11 +313,9 @@ class Window:
         # Chromium exposes Text, but not EditableText, for HTML inputs. Use real
         # compositor keyboard events, scoped to an observed, owned native frame.
         backend = os.environ.get('SYNCJETTY_WORKSPACE_BACKEND') or ('wayland' if os.environ.get('WAYLAND_DISPLAY') else 'x11')
-        if backend == 'x11':
-            return self.type_x11(node, value)
         runtime = pathlib.Path(os.environ['XDG_RUNTIME_DIR'])
         if not (runtime / 'hypr').is_dir():
-            return self.type_wayland(node, value)
+            return self.type_x11(node, value) if backend == 'x11' else self.type_wayland(node, value)
         display = pathlib.Path(os.environ['WAYLAND_DISPLAY']).name
         instances = [path for path in (pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'hypr').iterdir()
                      if (path / 'hyprland.lock').is_file()

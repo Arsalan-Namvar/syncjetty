@@ -375,9 +375,13 @@ def command(value):
                 native.click(destination)
                 native.contains(identity + '@example.test')
                 if destination == 'Pending work':
-                    native.click_containing('conflict', 'file')
-                    native.click('Refresh conflict versions')
-                    native.find('Keep Drive')
+                    native.click('file.bin Conflict · Conflict')
+                    native.contains('Conflict selected')
+                    native.contains('use the TUI for conflict recovery')
+                    native.click('Refresh pending work')
+                    native.contains('Conflict selected')
+                    forbidden = {'Refresh conflict versions', 'Keep Drive', 'Keep local', 'Keep both'}
+                    assert not any(node.get_name() in forbidden for node in native.controls()), 'Read-only pending work exposes conflict recovery'
                 if destination == 'Account settings':
                     native.contains('Offline storage')
                     native.click('Clean cache…')
@@ -1244,7 +1248,7 @@ def command(value):
     if action == "native-workspace-action":
         def locate():
             matches = [node for node in fixture.walk(fixture.Atspi.get_desktop(0))
-                       if node.get_name() == value['label'] and node.get_role() == fixture.Atspi.Role.PUSH_BUTTON
+                       if node.get_name() == value['label'] and node.get_role() in (fixture.Atspi.Role.PUSH_BUTTON, fixture.Atspi.Role.TOGGLE_BUTTON)
                        and node.get_state_set().contains(fixture.Atspi.StateType.SHOWING)
                        and node.get_action_iface() and node.get_action_iface().get_n_actions()]
             assert len(matches) <= 1, 'Ambiguous frontend native action: ' + value['label']

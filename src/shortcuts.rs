@@ -142,6 +142,12 @@ impl Engine {
             }
             current = target;
         }
+        let state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
+        let id = mount_entry_id(account, &current.id);
+        if id != current.id {
+            return known_entry(account, id).context("Shortcut target is no longer available in the mounted namespace");
+        }
         Ok(current)
     }
 

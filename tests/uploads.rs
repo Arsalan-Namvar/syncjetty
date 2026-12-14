@@ -125,6 +125,10 @@ impl Drive for Cloud {
         if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
         self.items.lock().unwrap().get(&(credentials.access_token.clone(), id.into())).map(|item| item.metadata.clone()).ok_or(ProviderError::NotFound)
     }
+    async fn shortcut_target(&self, credentials: &Credentials, shortcut: &Entry) -> Result<Entry, ProviderError> {
+        let details = shortcut.shortcut.as_ref().ok_or(ProviderError::InvalidResponse)?;
+        self.inspect(credentials, &details.target_id).await.map(|file| file.entry)
+    }
     async fn reserve_id(&self, _: &Credentials) -> Result<String, ProviderError> {
         if self.revoked.load(Ordering::SeqCst) { return Err(ProviderError::Unauthorized); }
         if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
@@ -775,6 +779,37 @@ async fn held_duplicate_remote_names_cannot_be_reused_by_local_creates() {
     assert_eq!(cloud.named("alice", "duplicate.bin").len(), 2);
     assert_eq!(cloud.item("alice", "duplicate-one").bytes, b"first owner's bytes");
     assert_eq!(cloud.item("alice", "duplicate-two").bytes, b"second owner's bytes");
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shortcuts_to_uploaded_local_files_share_pending_bytes_and_writes() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Arc::new(Cloud::new());
+    let engine = open(&temp.path().join("state.sqlite"), &cloud);
+    let mount = temp.path().join("drive");
+    connect(&engine, "alice", &mount).await;
+    save(mount.join("created.bin"), SAVED).await;
+    synced(&engine, "alice").await;
+    let target = cloud.named("alice", "created.bin")[0].metadata.entry.clone();
+    let mut link = entry("created-link", "created-link", "root", false);
+    link.mime_type = "application/vnd.google-apps.shortcut".into();
+    link.shortcut = Some(ShortcutDetails { target_id: target.id.clone(), target_mime_type: target.mime_type.clone(), target_resource_key: None });
+    cloud.items.lock().unwrap().insert(("alice".into(), link.id.clone()), CloudItem {
+        metadata: RemoteFile { entry: link, revision: "shortcut-etag".into(), can_edit: true, can_add_children: false }, bytes: vec![],
+    });
+    engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
+    support::settled(&engine).await;
+    assert_eq!(read(mount.join("created-link")).await, SAVED);
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    save(mount.join("created.bin"), b"pending direct save").await;
+    assert_eq!(read(mount.join("created-link")).await, b"pending direct save");
+    save(mount.join("created-link"), b"pending shortcut save").await;
+    assert_eq!(read(mount.join("created.bin")).await, b"pending shortcut save");
+    assert_eq!(cloud.item("alice", &target.id).bytes, SAVED);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(snapshot.accounts[0].uploads.iter().filter(|upload| upload.remote_id.as_deref() == Some(target.id.as_str())).count(), 1);
     assert!(engine.shutdown().await);
 }
 

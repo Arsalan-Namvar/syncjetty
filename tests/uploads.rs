@@ -808,7 +808,9 @@ async fn shortcuts_to_uploaded_local_files_share_pending_bytes_and_writes() {
     save(mount.join("created-link"), b"pending shortcut save").await;
     assert_eq!(read(mount.join("created.bin")).await, b"pending shortcut save");
     assert_eq!(cloud.item("alice", &target.id).bytes, SAVED);
-    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    engine.command(Command::PinShortcut { account_id: "alice".into(), entry_id: "created-link".into(), pinned: true }).await.unwrap();
+    let snapshot = wait_for(&engine, |snapshot| snapshot.accounts[0].pins.iter().any(|pin| pin.entry_id == "created-link" && matches!(pin.state, PinState::Available { bytes: 21 }))).await;
+    assert_eq!(read(mount.join("created-link")).await, b"pending shortcut save");
     assert_eq!(snapshot.accounts[0].uploads.iter().filter(|upload| upload.remote_id.as_deref() == Some(target.id.as_str())).count(), 1);
     assert!(engine.shutdown().await);
 }

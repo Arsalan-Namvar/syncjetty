@@ -142,11 +142,19 @@ impl Engine {
             }
             current = target;
         }
-        let state = self.0.state.lock().await;
-        let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
-        let id = mount_entry_id(account, &current.id);
+        let mut state = self.0.state.lock().await;
+        let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;
+        let id = mount_entry_id(account, &current.id).to_owned();
         if id != current.id {
-            return known_entry(account, id).context("Shortcut target is no longer available in the mounted namespace");
+            for entry in account.listings.iter_mut().flat_map(|listing| &mut listing.entries)
+                .chain(&mut account.shortcut_targets).chain(account.uploads.iter_mut().map(|upload| &mut upload.entry))
+                .filter(|entry| entry.id == id)
+            {
+                entry.access = current.access.clone();
+            }
+            let target = known_entry(account, &id).context("Shortcut target is no longer available in the mounted namespace")?;
+            state.persist()?;
+            return Ok(target);
         }
         Ok(current)
     }

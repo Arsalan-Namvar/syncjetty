@@ -802,6 +802,24 @@ async fn shortcuts_to_uploaded_local_files_share_pending_bytes_and_writes() {
     engine.command(Command::Browse { account_id: "alice".into(), folder_id: "root".into(), more: false }).await.unwrap();
     support::settled(&engine).await;
     assert_eq!(read(mount.join("created-link")).await, SAVED);
+    engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    {
+        let mut items = cloud.items.lock().unwrap();
+        let item = items.get_mut(&("alice".into(), target.id.clone())).unwrap();
+        item.metadata.entry.access = Some(EntryAccess { shared_with_me: false, owners: vec![], can_edit: false, can_add_children: false });
+        item.metadata.can_edit = false;
+    }
+    engine.command(Command::ResolveShortcut { account_id: "alice".into(), entry_id: "created-link".into() }).await.unwrap();
+    let denied = tokio::task::spawn_blocking({ let path = mount.join("created-link"); move || std::fs::OpenOptions::new().write(true).open(path).err().expect("observed read-only target must reject writes") }).await.unwrap();
+    assert_eq!(denied.raw_os_error(), Some(libc::EACCES));
+    assert_eq!(read(mount.join("created.bin")).await, SAVED);
+    {
+        let mut items = cloud.items.lock().unwrap();
+        let item = items.get_mut(&("alice".into(), target.id.clone())).unwrap();
+        item.metadata.entry.access = Some(EntryAccess { shared_with_me: false, owners: vec![], can_edit: true, can_add_children: true });
+        item.metadata.can_edit = true;
+    }
+    engine.command(Command::ResolveShortcut { account_id: "alice".into(), entry_id: "created-link".into() }).await.unwrap();
     engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
     save(mount.join("created.bin"), b"pending direct save").await;
     assert_eq!(read(mount.join("created-link")).await, b"pending direct save");

@@ -29,6 +29,7 @@ zeroize = { version = "1", features = ["derive"] }
 unicode-width = "0.2"
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 # fuser 0.16.0 reverses POLLERR in its mount guard, causing a second lazy
 # unmount after successful external safe unmount. Keep its API with this fix.

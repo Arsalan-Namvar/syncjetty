@@ -2,6 +2,49 @@ use async_trait::async_trait;
 use std::{sync::Arc, process::Command as Process};
 use syncjetty::*;
 use tokio_util::sync::CancellationToken;
+#[tokio::test]
+async fn conflict_controls_wait_for_the_completed_daemon_response() {
+    use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let entry = Entry { id: "file".into(), name: "file.txt".into(), mime_type: "text/plain".into(),
+        parents: vec!["root".into()], modified_time: None, size: Some("4".into()), version: None,
+        content_revision: None, access: None, shortcut: None };
+    let remote = RemoteFile { entry: entry.clone(), revision: "reviewed-revision".into(), can_edit: true, can_add_children: false };
+    let review = ConflictReview { local: entry.clone(), local_generation: 1, local_digest: "digest".into(), remote: remote.clone() };
+    let deletion = DeletionReview { account_id: "account".into(), local: entry, local_generation: 1,
+        local_digest: Some("digest".into()), remote: DeletionRemote { file: remote, trashed: true }, restored: None, local_deleted: false };
+    for command in [
+        Command::ReviewConflict { account_id: "account".into(), entry_id: "file".into() },
+        Command::ResolveConflict { account_id: "account".into(), entry_id: "file".into(), review, choice: ConflictChoice::KeepBoth },
+        Command::ReviewDeletionConflict { account_id: "account".into(), entry_id: "file".into() },
+        Command::ResolveDeletionConflict { account_id: "account".into(), entry_id: "file".into(), review: deletion, choice: DeletionChoice::KeepEdited },
+    ] {
+        let client = ipc::Client::at(socket.clone());
+        let expected = serde_json::to_value(&command).unwrap();
+        let request = tokio::spawn(async move { client.request(command).await });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), expected);
+        // Finish request transport before advancing only the operation's wait.
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        let timed_out = request.is_finished();
+        tokio::time::resume();
+        assert!(!timed_out, "Conflict client abandoned the daemon-owned operation: {:?}", request.await);
+        let response = serde_json::to_vec(&serde_json::json!({"Ok": Snapshot {
+            notice: Some("Conflict operation completed".into()), ..Snapshot::default()
+        }})).unwrap();
+        stream.write_u32(response.len() as u32).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+        stream.write_u32(0).await.unwrap();
+        assert_eq!(request.await.unwrap().unwrap().notice.as_deref(), Some("Conflict operation completed"));
+    }
+}
 struct Provider;
 #[async_trait]
 impl Drive for Provider {

@@ -2079,6 +2079,7 @@ mod upload_tests {
             ]).await;
             google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
             google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+            google.upload_client = google.client.clone();
             let directory = tempfile::tempdir().unwrap();
             let source = directory.path().join("pending");
             let destination = directory.path().join("verified");

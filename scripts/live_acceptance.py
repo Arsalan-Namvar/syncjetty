@@ -236,6 +236,8 @@ class Session:
                 # A tiny final polling budget must not erase a concrete rejection.
                 pass
             time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+        if not self.owned("daemon"):
+            category = "daemon exited"
         directory = self.root / "evidence"
         save(directory / "startup.json", {"at": now(), "category": category,
                                           "diagnostics": "daemon.log"})

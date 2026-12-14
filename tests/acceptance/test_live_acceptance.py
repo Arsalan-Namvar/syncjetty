@@ -262,10 +262,11 @@ class LiveAcceptanceTests(unittest.TestCase):
         for category, status in (("schema rejection", "print('secret-provider-response')"),
                                  ("nonzero status", "print('secret-provider-response'); sys.exit(3)"),
                                  ("transport unavailable", "time.sleep(2)"),
-                                 ("daemon exited", "print('unused')")):
+                                 ("daemon exited", "print('unused')"),
+                                 ("daemon exited", "time.sleep(2)")):
             with self.subTest(category=category):
-                self.session = self.root / category.replace(" ", "-")
-                daemon = "sys.exit(1)" if category == "daemon exited" else "time.sleep(3)"
+                self.session = self.root / (category.replace(" ", "-") + ("-hanging" if status == "time.sleep(2)" else ""))
+                daemon = "time.sleep(0.1); sys.exit(1)" if category == "daemon exited" else "time.sleep(3)"
                 self.binary.write_text(f"#!{sys.executable}\nimport sys,time\nif sys.argv[1] == 'daemon':\n print('Permission denied: secret-token', flush=True)\n {daemon}\nelse:\n {status}\n")
                 self.init()
                 try:

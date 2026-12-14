@@ -2066,6 +2066,43 @@ mod upload_tests {
     }
 
     #[tokio::test]
+    async fn conditional_upload_can_be_verified_through_v3_media() {
+        for version in ["8", "9"] {
+            let current = v2_metadata("reserved-id", "7", false);
+            let mut completed = v2_metadata("reserved-id", "8", false);
+            completed["md5Checksum"] = json!("900150983cd24fb0d6963f7d28e17f72");
+            let mut content = file_metadata("reserved-id", version, false);
+            content["capabilities"] = json!({"canDownload":true});
+            let (mut google, server) = super::name_metadata_tests::server(vec![
+                (200, current.to_string()), (200, completed.to_string()),
+                (200, content.to_string()), (200, "abc".into()), (200, content.to_string()),
+            ]).await;
+            google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+            google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("pending");
+            let destination = directory.path().join("verified");
+            tokio::fs::write(&source, b"abc").await.unwrap();
+            let remote = google.upload(&credentials(), &upload_request(false), &source).await.unwrap();
+            google.download(&credentials(), &remote.entry, &destination).await.unwrap();
+            assert_eq!(tokio::fs::read(destination).await.unwrap(), b"abc");
+            let requests = server.await.unwrap();
+            assert!(requests[1].starts_with("PUT /drive/v3/files/reserved-id?"));
+            assert!(requests[1].contains("uploadType=media"));
+            assert!(requests[1].to_ascii_lowercase().contains("if-match: \"etag-7\"\r\n"));
+            assert_eq!(requests[1].split_once("\r\n\r\n").unwrap().1, "abc");
+            for index in [0, 1] {
+                assert!(requests[index].contains("title") && requests[index].contains("fileSize"));
+            }
+            for index in [2, 4] {
+                assert!(requests[index].starts_with("GET /drive/v3/files/reserved-id?"));
+                assert!(requests[index].contains("sha256Checksum") && requests[index].contains("canDownload"));
+            }
+            assert!(requests[3].starts_with("GET /drive/v3/files/reserved-id?alt=media&"));
+        }
+    }
+
+    #[tokio::test]
     async fn large_conditional_update_streams_one_request_and_verifies_contents() {
         let current = step("GET", "/upload/drive/v3/files/reserved-id", v2_metadata("reserved-id", "7", false));
         let mut bytes = vec![b'x'; UPLOAD_CHUNK];

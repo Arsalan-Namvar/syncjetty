@@ -228,7 +228,7 @@ class Session:
                 category = "daemon exited"
                 break
             try:
-                self.capture(max(0.001, min(0.2, deadline - time.monotonic())))
+                self.capture(max(0.001, deadline - time.monotonic()))
                 return
             except StatusCaptureError as error:
                 category = str(error)

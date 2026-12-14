@@ -248,6 +248,16 @@ class LiveAcceptanceTests(unittest.TestCase):
             self.assertEqual(self.cli("handle", "--disposition", "investigated").returncode, 0)
         self.assertFalse(marker.exists())
 
+    def test_startup_accepts_status_slower_than_poll_interval(self):
+        self.binary.write_text(f"#!{sys.executable}\nimport json,sys,time\nif sys.argv[1] == 'daemon':\n time.sleep(3)\nelse:\n time.sleep(0.35)\n print(json.dumps({{'accounts': [], 'authorizing': False, 'notice': None, 'notifications': {{'status': '', 'problems': []}}}}))\n")
+        self.init()
+        self.approve()
+        try:
+            result = self.cli("start", "--timeout", "1.5")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            self.assertEqual(self.cli("stop", "--timeout", "1").returncode, 0)
+
     def test_startup_failure_categories_do_not_retain_raw_output(self):
         for category, status in (("schema rejection", "print('secret-provider-response')"),
                                  ("nonzero status", "print('secret-provider-response'); sys.exit(3)"),

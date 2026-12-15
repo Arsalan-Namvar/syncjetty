@@ -1099,8 +1099,12 @@ impl Engine {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
             account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.entries.iter()
-                .filter(|entry| account.discovery_holds.get(&entry.id).is_some_and(|reason| reason.starts_with("Change-log scope changed;")))
-                .filter_map(|entry| remote_entry_id(account, &entry.id).map(str::to_owned)).collect::<Vec<_>>()
+                .filter_map(|entry| {
+                    let remote = remote_entry_id(account, &entry.id)?;
+                    account.discovery_holds.get(&entry.id).or_else(|| account.discovery_holds.get(remote))
+                        .is_some_and(|reason| reason.starts_with("Change-log scope changed;") || reason.starts_with("Incomplete My Drive scope check:"))
+                        .then(|| remote.to_owned())
+                }).collect::<Vec<_>>()
         };
         for id in uncertain {
             match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &id)).await {

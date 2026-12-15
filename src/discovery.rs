@@ -189,6 +189,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
                 account.discovery_holds.insert(id, "Storage root disappeared or access was lost; data retained, reconnect or restore access".into());
             } else if known {
                 if change.entry.is_some() {
+                    account.discovery_holds.remove(&change.id);
                     account.discovery_holds.remove(&id);
                     if !scope_held(account, &id) {
                         remove_observed_entry(account, &id, "Drive deletion versus local edit; pending upload retained for explicit review");
@@ -202,6 +203,7 @@ pub(super) fn apply_observations(account: &mut Account, changes: Vec<MetadataCha
         let Some(mut entry) = change.entry else { continue; };
         if id == account.identity.root_id { continue; }
         if !account.listings.iter().any(|listing| listing.folder_id == id && listing.incomplete) {
+            account.discovery_holds.remove(&change.id);
             account.discovery_holds.remove(&id);
         }
         let previous = account.listings.iter().flat_map(|listing| &listing.entries).find(|entry| entry.id == id).cloned();
@@ -310,7 +312,8 @@ impl Engine {
                         Err(_) => {
                             let mut state = self.0.state.lock().await;
                             let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-                            account.discovery_holds.insert(change.id.clone(), "Incomplete My Drive scope check: ancestry unavailable; local data retained".into());
+                            let id = mount_entry_id(account, &change.id).to_owned();
+                            account.discovery_holds.insert(id, "Incomplete My Drive scope check: ancestry unavailable; local data retained".into());
                             continue;
                         },
                     }

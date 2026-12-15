@@ -792,6 +792,8 @@ async fn shortcuts_to_uploaded_local_files_share_pending_bytes_and_writes() {
     connect(&engine, "alice", &mount).await;
     save(mount.join("created.bin"), SAVED).await;
     synced(&engine, "alice").await;
+    // Upload completion no longer waits for the account metadata check.
+    support::settled(&engine).await;
     let target = cloud.named("alice", "created.bin")[0].metadata.entry.clone();
     let mut link = entry("created-link", "created-link", "root", false);
     link.mime_type = "application/vnd.google-apps.shortcut".into();

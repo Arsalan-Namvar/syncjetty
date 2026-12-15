@@ -52,6 +52,27 @@ async fn pause_suspends_background_work_but_explicit_check_browse_and_mounted_op
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_upload_resumes_before_unrelated_metadata_check_finishes() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&temp.path().join("state.sqlite"), &cloud);
+    let mount = temp.path().join("drive");
+    connect(&engine, "alice", &mount).await;
+    assert_eq!(read(mount.join("file.bin")).await.unwrap(), ORIGINAL);
+    pause(&engine, "alice", true).await;
+    save(mount.join("file.bin"), SAVED).await;
+    let gate = cloud.gate_next_check();
+    engine.command(Command::SetPaused { account_id: "alice".into(), paused: false }).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.unwrap();
+    let uploaded = cloud.bytes("alice", "file");
+    gate.release.notify_one();
+    settled(&engine).await;
+    assert!(engine.shutdown().await);
+    assert_eq!(uploaded, SAVED, "A slow account check must not starve a revalidated pending save");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn work_offline_blocks_all_provider_effects_and_cached_edits_survive_restart_independently_of_pause() {
     if !fuse_enabled() { return; }
     let temp = tempfile::tempdir().unwrap();

@@ -297,6 +297,11 @@ module.exports = async function lifecycleAcceptance({ external, launch, nativeCl
   // survive shutdown; no cloud-completion claim or implicit resolution.
   await close();
   await external('start');
+  await until('retained account remounted after restart', async () => {
+    const restored = account(await snapshot(), 'alice');
+    assert(!restored.mount?.Failed, 'Retained account mount failed: ' + JSON.stringify(restored.mount));
+    return restored.mount === 'Mounted';
+  });
   const restarted = await snapshot();
   assert(account(restarted, 'alice').conflicts.length);
   assert(account(restarted, 'alice').uploads.length);

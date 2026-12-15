@@ -248,14 +248,25 @@ class LiveAcceptanceTests(unittest.TestCase):
             self.assertEqual(self.cli("handle", "--disposition", "investigated").returncode, 0)
         self.assertFalse(marker.exists())
 
+    def test_startup_accepts_status_slower_than_poll_interval(self):
+        self.binary.write_text(f"#!{sys.executable}\nimport json,sys,time\nif sys.argv[1] == 'daemon':\n time.sleep(3)\nelse:\n time.sleep(0.35)\n print(json.dumps({{'accounts': [], 'authorizing': False, 'notice': None, 'notifications': {{'status': '', 'problems': []}}}}))\n")
+        self.init()
+        self.approve()
+        try:
+            result = self.cli("start", "--timeout", "1.5")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            self.assertEqual(self.cli("stop", "--timeout", "1").returncode, 0)
+
     def test_startup_failure_categories_do_not_retain_raw_output(self):
         for category, status in (("schema rejection", "print('secret-provider-response')"),
                                  ("nonzero status", "print('secret-provider-response'); sys.exit(3)"),
                                  ("transport unavailable", "time.sleep(2)"),
-                                 ("daemon exited", "print('unused')")):
+                                 ("daemon exited", "print('unused')"),
+                                 ("daemon exited", "time.sleep(2)")):
             with self.subTest(category=category):
-                self.session = self.root / category.replace(" ", "-")
-                daemon = "sys.exit(1)" if category == "daemon exited" else "time.sleep(3)"
+                self.session = self.root / (category.replace(" ", "-") + ("-hanging" if status == "time.sleep(2)" else ""))
+                daemon = "time.sleep(0.1); sys.exit(1)" if category == "daemon exited" else "time.sleep(3)"
                 self.binary.write_text(f"#!{sys.executable}\nimport sys,time\nif sys.argv[1] == 'daemon':\n print('Permission denied: secret-token', flush=True)\n {daemon}\nelse:\n {status}\n")
                 self.init()
                 try:

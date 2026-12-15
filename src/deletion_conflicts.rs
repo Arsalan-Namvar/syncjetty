@@ -323,7 +323,12 @@ impl Engine {
                     self.provider_call(account_id, self.0.dependencies.drive.upload(&credentials, &UploadRequest { entry: journal.destination.clone(), expected_revision: (!creating).then(|| remote.revision.clone()) }, &self.0.cache.join(&journal.source))).await?
                 };
                 anyhow::ensure!(remote.entry.id == journal.destination.id && remote.entry.name == journal.destination.name && remote.entry.parents == journal.destination.parents, "Provider returned unexpected restored identity or location");
-                anyhow::ensure!(self.remote_matches_source(account_id, id, &credentials, &remote, &journal.digest).await?, "Restored contents not verified; conflict remains pending");
+                let remote = if current.local_deleted {
+                    anyhow::ensure!(self.remote_matches_source(account_id, id, &credentials, &remote, &journal.digest).await?, "Restored contents not verified; conflict remains pending");
+                    remote
+                } else {
+                    self.verify_conflict_upload(account_id, id, &credentials, remote, &journal.digest).await?
+                };
                 journal.result = Some(remote);
                 self.save_deletion_journal(account_id, id, &journal).await?;
             }

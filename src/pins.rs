@@ -1,6 +1,7 @@
 use super::*;
 
 fn known_entry<'a>(account: &'a Account, id: &str) -> Option<&'a Entry> {
+    let id = mount_entry_id(account, id);
     account
         .listings
         .iter()

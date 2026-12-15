@@ -164,8 +164,7 @@ impl Engine {
                 }
             };
             anyhow::ensure!(same_destination(&remote.entry, &entry), "Drive upload returned a different identity or placement");
-            anyhow::ensure!(self.remote_matches_source(account_id, entry_id, &credentials, &remote, &local_digest).await?, "Drive upload contents could not be verified; resolution remains pending");
-            original = remote;
+            original = self.verify_conflict_upload(account_id, entry_id, &credentials, remote, &local_digest).await?;
             journal.original_result = Some(original.clone());
             self.save_conflict_journal(account_id, entry_id, &journal, "Original Drive upload verified; publishing resolved local files").await?;
         }
@@ -292,6 +291,26 @@ impl Engine {
         Ok(actual == digest)
     }
 
+    pub(super) async fn verify_conflict_upload(&self, account: &str, entry: &str, credentials: &Credentials, mut receipt: RemoteFile, digest: &str) -> Result<RemoteFile> {
+        let path = self.0.cache.join(self.conflict_source(account, entry, &format!("upload-{}-{}", receipt.entry.id, receipt.revision))).with_extension("partial");
+        match fs::remove_file(&path) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into()) }
+        let _reservation = self.reserve_space(account, entry, receipt.entry.size.as_deref().context("Missing upload verification size")?.parse()?, false).await?;
+        self.0.dependencies.drive.download(credentials, &receipt.entry, &path).await?;
+        let actual = digest_file(&path)?;
+        fs::remove_file(&path)?;
+        anyhow::ensure!(actual == digest, "Drive upload contents could not be verified; resolution remains pending");
+        let fresh = self.0.dependencies.drive.inspect(credentials, &receipt.entry.id).await?;
+        if fresh != receipt {
+            anyhow::ensure!(receipt.entry.content_revision.as_deref() == Some(digest) && fresh.entry.content_revision.as_deref() == Some(digest), "Drive upload checksum changed; resolution remains pending");
+            // Only a successful upload receipt may mature, never a reviewed or
+            // interrupted-write snapshot. Every other metadata field stays exact.
+            receipt.entry.version = fresh.entry.version.clone();
+            receipt.revision = fresh.revision.clone();
+            anyhow::ensure!(receipt == fresh, "Drive upload metadata changed beyond its version; resolution remains pending");
+        }
+        Ok(fresh)
+    }
+
     async fn conflict_sibling_names(&self, account_id: &str, entry_id: &str, credentials: &Credentials, remote: &RemoteFile) -> Result<HashSet<String>> {
         let parent = remote.entry.parents.first().context("Drive parent unavailable")?;
         let mut names = HashSet::new();
@@ -340,7 +359,7 @@ impl Engine {
         let copy = &journal.copies[index];
         let remote = self.0.dependencies.drive.upload(credentials, &UploadRequest { entry: copy.entry.clone(), expected_revision: None }, &self.0.cache.join(&copy.source)).await?;
         anyhow::ensure!(same_destination(&remote.entry, &copy.entry), "Conflict copy returned unexpected identity or placement");
-        anyhow::ensure!(self.remote_matches_source(account, entry, credentials, &remote, &copy.digest).await?, "Conflict copy contents could not be verified");
+        let remote = self.verify_conflict_upload(account, entry, credentials, remote, &copy.digest).await?;
         journal.copies[index].completed = Some(remote);
         self.save_conflict_journal(account, entry, journal, "Drive conflict copy saved and verified before replacing original").await
     }

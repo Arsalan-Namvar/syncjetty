@@ -11,7 +11,7 @@ fn entry(id:&str,name:&str,mime:&str)->Entry{Entry { shortcut: None, id:id.into(
 async fn verify_scope(&self,_:&Credentials,folder:&str)->Result<(),ProviderError>{if folder=="root" || self.0.lock().unwrap().iter().any(|entry|entry.id==folder && entry.is_folder()){Ok(())}else{Err(ProviderError::NotFound)}}
 async fn authorize(&self,_:CancellationToken)->Result<(Identity,Credentials),ProviderError>{let mut entries=self.0.lock().unwrap();let generation=entries[0].modified_time.as_deref().unwrap_or("0").parse::<u64>().unwrap()+1;entries[0].modified_time=Some(generation.to_string());Ok((Identity{id:"account".into(),email:"names@example.test".into(),name:"Names".into(),root_id:"root".into()},Credentials{access_token:"account".into(),refresh_token:generation.to_string()}))}
 async fn refresh(&self,c:&Credentials)->Result<Credentials,ProviderError>{Ok(c.clone())}
-async fn list(&self,c:&Credentials,_:&str,_:Option<&str>)->Result<Page,ProviderError>{assert_eq!(c.access_token,"account");Ok(Page{entries:self.0.lock().unwrap().clone(),next_page:None,incomplete:false})}
+async fn list(&self,c:&Credentials,folder:&str,_:Option<&str>)->Result<Page,ProviderError>{assert_eq!(c.access_token,"account");Ok(Page{entries:self.0.lock().unwrap().iter().filter(|entry|entry.parents.iter().any(|parent|parent==folder)).cloned().collect(),next_page:None,incomplete:false})}
 async fn start_changes(&self,_:&Credentials)->Result<String,ProviderError>{Ok("start".into())}
 async fn changes(&self,_:&Credentials,_:&str)->Result<ChangesPage,ProviderError>{let entries=self.0.lock().unwrap();if entries.iter().any(|entry|entry.id=="fail-replay"){return Err(ProviderError::Unavailable)}Ok(ChangesPage{changes:entries.iter().map(|entry|MetadataChange{id:entry.id.clone(),entry:Some(entry.clone()),removed:false}).collect(),next_page:None,new_start:Some("end".into())})}
 async fn inspect(&self,_:&Credentials,id:&str)->Result<RemoteFile,ProviderError>{
@@ -21,6 +21,8 @@ Ok(RemoteFile{revision:format!("\"{}\"",entry.version.as_deref().unwrap()),can_e
 async fn name_metadata(&self,_:&Credentials,id:&str)->Result<NameMetadata,ProviderError>{let entry=self.0.lock().unwrap().iter().find(|e|e.id==id).unwrap().clone();Ok(NameMetadata{can_rename:id!="readonly",can_download:!entry.is_folder(),revision:Some(format!("\"{}\"",entry.version.as_deref().unwrap())),entry})}
 async fn rename(&self,_:&Credentials,expected:&NameMetadata,name:&str)->Result<Entry,ProviderError>{let mut entries=self.0.lock().unwrap();let entry=entries.iter_mut().find(|e|e.id==expected.entry.id).unwrap();if *entry!=expected.entry || expected.revision.as_deref()!=Some(format!("\"{}\"",entry.version.as_deref().unwrap()).as_str()) || !expected.can_rename{return Err(ProviderError::InvalidResponse)}entry.name=name.into();entry.version=Some((entry.version.as_deref().unwrap().parse::<u64>().unwrap()+1).to_string());Ok(entry.clone())}
 async fn download(&self,_:&Credentials,_:&Entry,path:&std::path::Path)->Result<(),ProviderError>{std::fs::write(path,b"inspect").unwrap();Ok(())}
+async fn reserve_id(&self,_:&Credentials)->Result<String,ProviderError>{Ok("created-folder".into())}
+async fn upload(&self,_:&Credentials,request:&UploadRequest,_:&std::path::Path)->Result<RemoteFile,ProviderError>{let mut created=request.entry.clone();created.version=Some("1".into());self.0.lock().unwrap().push(created.clone());Ok(RemoteFile{entry:created,revision:"\"1\"".into(),can_edit:true,can_add_children:true})}
 }
 #[tokio::test(flavor="multi_thread",worker_threads=2)]async fn held_remote_id_can_be_inspected_and_explicitly_renamed_without_overwriting_sibling(){
 let temp=tempfile::tempdir().unwrap();let mount=temp.path().join("drive");let provider=Arc::new(Provider(Mutex::new(vec![entry("a","same","text/plain"),entry("folder","same","application/vnd.google-apps.folder"),entry("bad","bad/name","text/plain"),entry("readonly",".","text/plain"),entry("ok","usable","text/plain")])));let engine=Engine::open(&temp.path().join("state"),Dependencies{drive:provider.clone(),credentials:Arc::new(Vault::default())}).unwrap();engine.command(Command::Connect{reconnect:None}).await.unwrap();support::settled(&engine).await;engine.command(Command::Activate{account_id:"account".into(),mount_path:mount.clone(),cache_bytes:DEFAULT_CACHE_BYTES,accept_deletion:true}).await.unwrap();for _ in 0..200{if matches!(engine.command(Command::Snapshot).await.unwrap().accounts[0].mount,MountState::Mounted){break}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
@@ -41,6 +43,33 @@ let snapshot=engine.command(Command::Snapshot).await.unwrap();assert!(matches!(s
 provider.0.lock().unwrap().retain(|entry|entry.id!="fail-replay");engine.command(Command::Browse{account_id:"account".into(),folder_id:"root".into(),more:false}).await.unwrap();support::settled(&engine).await;
 assert_eq!(provider.0.lock().unwrap().iter().find(|e|e.id=="a").unwrap().name,"resolved");let m=mount.clone();let content=tokio::task::spawn_blocking(move||std::fs::read(m.join("resolved")).unwrap()).await.unwrap();assert_eq!(content,b"inspect");assert!(engine.shutdown().await);
 drop(engine);let restored=Engine::open(&temp.path().join("state"),Dependencies{drive:provider,credentials:Arc::new(Vault::default())}).unwrap();let snapshot=restored.command(Command::Snapshot).await.unwrap();let listing=&snapshot.accounts[0].listings[0];assert!(listing.hold_reason(listing.entries.iter().find(|e|e.id=="readonly").unwrap()).is_some());assert_eq!(listing.entries.iter().find(|e|e.id=="a").unwrap().name,"resolved");assert!(restored.shutdown().await);
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn held_names_in_uploaded_folder_can_be_inspected_and_renamed() {
+let temp=tempfile::tempdir().unwrap();let mount=temp.path().join("drive");let provider=Arc::new(Provider(Mutex::new(vec![entry("safe","safe","text/plain")])));
+let engine=Engine::open(&temp.path().join("state"),Dependencies{drive:provider.clone(),credentials:Arc::new(Vault::default())}).unwrap();
+engine.command(Command::Connect{reconnect:None}).await.unwrap();support::settled(&engine).await;
+engine.command(Command::Activate{account_id:"account".into(),mount_path:mount.clone(),cache_bytes:DEFAULT_CACHE_BYTES,accept_deletion:true}).await.unwrap();support::settled(&engine).await;
+tokio::time::timeout(std::time::Duration::from_secs(3),async { loop { if matches!(engine.command(Command::Snapshot).await.unwrap().accounts[0].mount,MountState::Mounted){break} tokio::time::sleep(std::time::Duration::from_millis(5)).await; } }).await.unwrap();
+let folder_path=mount.join("created");tokio::task::spawn_blocking(move||std::fs::create_dir(folder_path).unwrap()).await.unwrap();
+engine.command(Command::SyncNow{account_id:"account".into()}).await.unwrap();support::settled(&engine).await;
+let snapshot=engine.command(Command::Snapshot).await.unwrap();let folder=snapshot.accounts[0].uploads.iter().find(|upload|upload.entry.name=="created").unwrap().entry_id.clone();
+assert_eq!(snapshot.accounts[0].uploads.iter().find(|upload|upload.entry_id==folder).unwrap().remote_id.as_deref(),Some("created-folder"));
+for id in ["a","b"] { let mut child=entry(id,"same","text/plain");child.parents=vec!["created-folder".into()];provider.0.lock().unwrap().push(child); }
+engine.command(Command::Browse{account_id:"account".into(),folder_id:folder.clone(),more:false}).await.unwrap();support::settled(&engine).await;
+let snapshot=engine.command(Command::Snapshot).await.unwrap();let reviewed=snapshot.accounts[0].listings.iter().find(|listing|listing.folder_id==folder).unwrap().entries.iter().find(|entry|entry.id=="a").unwrap().clone();
+assert_eq!(reviewed.parents,vec![folder.clone()]);
+let copy=temp.path().join("inspection");engine.command(Command::InspectName{account_id:"account".into(),entry_id:"a".into(),reviewed:reviewed.clone(),destination:copy.clone()}).await.unwrap();assert_eq!(std::fs::read(copy).unwrap(),b"inspect");
+engine.command(Command::RenameRemote{account_id:"account".into(),entry_id:"a".into(),reviewed,name:"resolved".into()}).await.unwrap();
+let snapshot=engine.command(Command::Snapshot).await.unwrap();let listing=snapshot.accounts[0].listings.iter().find(|listing|listing.folder_id==folder).unwrap();
+assert_eq!(listing.entries.iter().find(|entry|entry.id=="a").unwrap().name,"resolved");assert_eq!(listing.entries.iter().find(|entry|entry.id=="b").unwrap().name,"same");
+let file=mount.join("created/resolved");assert_eq!(tokio::task::spawn_blocking(move||std::fs::read(file).unwrap()).await.unwrap(),b"inspect");
+engine.command(Command::Browse{account_id:"account".into(),folder_id:"root".into(),more:false}).await.unwrap();support::settled(&engine).await;
+let snapshot=engine.command(Command::Snapshot).await.unwrap();let reviewed=snapshot.accounts[0].listings.iter().find(|listing|listing.folder_id=="root").unwrap().entries.iter().find(|entry|entry.id==folder).unwrap().clone();
+engine.command(Command::RenameRemote{account_id:"account".into(),entry_id:folder,reviewed,name:"renamed-folder".into()}).await.unwrap();
+let file=mount.join("renamed-folder/resolved");assert_eq!(tokio::task::spawn_blocking(move||std::fs::read(file).unwrap()).await.unwrap(),b"inspect");
+assert!(engine.shutdown().await);
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]async fn naming_decisions_reject_reviewed_metadata_even_after_discovery_refresh(){

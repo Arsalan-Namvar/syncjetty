@@ -132,12 +132,48 @@ fn account_snapshot() -> Snapshot {
     }
 }
 
+fn authorization_snapshots() -> serde_json::Value {
+    let mut snapshots = serde_json::Map::new();
+    for (name, reconnect) in [("connect", None), ("reconnect", Some("account-1"))] {
+        let operation = syncjetty::AuthorizationOperation {
+            id: format!("{name}-operation"), reconnect: reconnect.map(str::to_owned),
+        };
+        let mut active = account_snapshot();
+        active.authorizing = true;
+        active.authorization_operation = Some(operation.clone());
+        snapshots.insert(name.into(), serde_json::to_value(active).unwrap());
+        let mut reserved = account_snapshot();
+        reserved.authorization_reservation = Some(operation);
+        snapshots.insert(format!("{name}-reservation"), serde_json::to_value(reserved).unwrap());
+    }
+    let mut settled = account_snapshot();
+    settled.authorization_outcomes = vec![
+        syncjetty::AuthorizationOutcome {
+            operation_id: "connect-success".into(), account_id: Some("account-1".into()), notice: None,
+        },
+        syncjetty::AuthorizationOutcome {
+            operation_id: "reconnect-success".into(), account_id: Some("account-1".into()), notice: None,
+        },
+        syncjetty::AuthorizationOutcome {
+            operation_id: "connect-failed".into(), account_id: None,
+            notice: Some("Authorization failed: consent denied".into()),
+        },
+        syncjetty::AuthorizationOutcome {
+            operation_id: "reconnect-cancelled".into(), account_id: None,
+            notice: Some("Authorization cancelled".into()),
+        },
+    ];
+    snapshots.insert("settled".into(), serde_json::to_value(settled).unwrap());
+    serde_json::Value::Object(snapshots)
+}
+
 #[test]
 fn acceptance_steps_stop_on_failure() {
     let output = Command::new("python3")
         .args(["-m", "unittest", "discover", "-s", "tests/acceptance", "-v"])
         .env("SYNCJETTY_ACCEPTANCE_BINARY", env!("CARGO_BIN_EXE_syncjetty"))
         .env("SYNCJETTY_ACCEPTANCE_SNAPSHOT", serde_json::to_string(&account_snapshot()).unwrap())
+        .env("SYNCJETTY_ACCEPTANCE_AUTHORIZATION_SNAPSHOTS", authorization_snapshots().to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output().unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));

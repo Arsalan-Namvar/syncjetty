@@ -919,7 +919,7 @@ impl Drive for Google {
         if entry.version.as_deref().is_none_or(|version| !decimal(version)) {
             return Err(ProviderError::Configuration("This file has no verified Drive version. Refresh discovery before opening it.".into()));
         }
-        let before = self.content_metadata(credentials, entry).await?;
+        let mut before = self.content_metadata(credentials, entry).await?;
         let response = self.resource_request(self.client.get(format!("{}/files/{}", self.drive_url(), entry.id)), credentials, &[&entry.id])
             .bearer_auth(&credentials.access_token)
             .query(&[("alt", "media"), ("supportsAllDrives", "true")])
@@ -928,7 +928,13 @@ impl Drive for Google {
             .timeout(Duration::from_secs(24 * 60 * 60))
             .policy_send().await?;
         stream_content(response, &before, destination).await?;
-        let after = self.content_metadata(credentials, entry).await?;
+        let mut after = self.content_metadata(credentials, entry).await?;
+        // Both metadata responses and the stream have verified this SHA-256.
+        // Ignore only its metadata-only version counter, not any other field.
+        if before.sha256_checksum.is_some() && before.sha256_checksum == after.sha256_checksum {
+            before.version = None;
+            after.version = None;
+        }
         if before != after {
             return Err(changed_content());
         }
@@ -1430,7 +1436,14 @@ impl ContentMetadata {
         if self.version.as_deref().is_none_or(|version| !decimal(version)) {
             return Err(ProviderError::InvalidResponse);
         }
-        if self.version != entry.version || self.mime_type != entry.mime_type
+        // Drive versions also advance for metadata-only changes after upload.
+        // A recorded SHA-256 binds the requested bytes independently of that
+        // counter; without one, retain the conservative exact-version guard.
+        let same_revision = match entry.content_revision.as_deref().filter(|revision| revision.len() == 64) {
+            Some(revision) => self.sha256_checksum.as_deref() == Some(revision),
+            None => self.version == entry.version,
+        };
+        if !same_revision || self.mime_type != entry.mime_type
             || entry.size.as_ref().is_some_and(|size| Some(size) != self.size.as_ref())
         {
             return Err(changed_content());
@@ -2056,6 +2069,44 @@ mod upload_tests {
         assert_eq!(remote.entry.version.as_deref(), Some("8"));
         assert_eq!(remote.revision, "\"etag-8\"");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_upload_can_be_verified_through_v3_media() {
+        for version in ["8", "9"] {
+            let current = v2_metadata("reserved-id", "7", false);
+            let mut completed = v2_metadata("reserved-id", "8", false);
+            completed["md5Checksum"] = json!("900150983cd24fb0d6963f7d28e17f72");
+            let mut content = file_metadata("reserved-id", version, false);
+            content["capabilities"] = json!({"canDownload":true});
+            let (mut google, server) = super::name_metadata_tests::server(vec![
+                (200, current.to_string()), (200, completed.to_string()),
+                (200, content.to_string()), (200, "abc".into()), (200, content.to_string()),
+            ]).await;
+            google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+            google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+            google.upload_client = google.client.clone();
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("pending");
+            let destination = directory.path().join("verified");
+            tokio::fs::write(&source, b"abc").await.unwrap();
+            let remote = google.upload(&credentials(), &upload_request(false), &source).await.unwrap();
+            google.download(&credentials(), &remote.entry, &destination).await.unwrap();
+            assert_eq!(tokio::fs::read(destination).await.unwrap(), b"abc");
+            let requests = server.await.unwrap();
+            assert!(requests[1].starts_with("PUT /drive/v3/files/reserved-id?"));
+            assert!(requests[1].contains("uploadType=media"));
+            assert!(requests[1].to_ascii_lowercase().contains("if-match: \"etag-7\"\r\n"));
+            assert_eq!(requests[1].split_once("\r\n\r\n").unwrap().1, "abc");
+            for index in [0, 1] {
+                assert!(requests[index].contains("title") && requests[index].contains("fileSize"));
+            }
+            for index in [2, 4] {
+                assert!(requests[index].starts_with("GET /drive/v3/files/reserved-id?"));
+                assert!(requests[index].contains("sha256Checksum") && requests[index].contains("canDownload"));
+            }
+            assert!(requests[3].starts_with("GET /drive/v3/files/reserved-id?alt=media&"));
+        }
     }
 
     #[tokio::test]
@@ -3042,6 +3093,88 @@ mod discovery_tests {
 
     fn credentials() -> Credentials {
         Credentials { access_token: "discovery-account".into(), refresh_token: String::new() }
+    }
+
+    #[tokio::test]
+    async fn download_preserves_verified_content_across_metadata_only_versions() {
+        let mut metadata = file("held", false);
+        metadata["capabilities"] = json!({"canDownload":true});
+        let entry = serde_json::from_value::<DriveFile>(metadata.clone()).unwrap().into_entry();
+        metadata["version"] = json!("9");
+        let before = metadata.to_string();
+        metadata["version"] = json!("10");
+        let (mut google, task) = super::name_metadata_tests::server(vec![
+            (200, before), (200, "abc".into()), (200, metadata.to_string()),
+        ]).await;
+        google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+        google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("download");
+        google.download(&credentials(), &entry, &destination).await.unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"abc");
+        assert_eq!(task.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn download_metadata_only_version_does_not_bypass_stream_integrity() {
+        for case in ["corrupt-bytes", "changed-checksum", "changed-mime", "changed-size", "lost-permission", "trashed", "missing-hash-version"] {
+            let mut metadata = file("held", false);
+            metadata["capabilities"] = json!({"canDownload":true});
+            if case == "missing-hash-version" {
+                metadata.as_object_mut().unwrap().remove("sha256Checksum");
+            }
+            let entry = serde_json::from_value::<DriveFile>(metadata.clone()).unwrap().into_entry();
+            if case != "missing-hash-version" { metadata["version"] = json!("9"); }
+            let mut replies = vec![(200, metadata.to_string())];
+            if case == "corrupt-bytes" {
+                replies.push((200, "xyz".into()));
+            } else {
+                replies.push((200, "abc".into()));
+                metadata["version"] = json!("10");
+                match case {
+                    "changed-checksum" => metadata["sha256Checksum"] = json!("0".repeat(64)),
+                    "changed-mime" => metadata["mimeType"] = json!("application/octet-stream"),
+                    "changed-size" => metadata["size"] = json!("4"),
+                    "lost-permission" => metadata["capabilities"]["canDownload"] = json!(false),
+                    "trashed" => metadata["trashed"] = json!(true),
+                    "missing-hash-version" => {},
+                    _ => unreachable!(),
+                }
+                replies.push((200, metadata.to_string()));
+            }
+            let (mut google, task) = super::name_metadata_tests::server(replies).await;
+            google.endpoint = Some(google.drive_v2_url.replace("/drive/v2", "/drive/v3"));
+            google.client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("download.partial");
+            assert!(google.download(&credentials(), &entry, &destination).await.is_err(), "{case}");
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn download_rejects_changed_or_unverified_content_before_media() {
+        for case in ["changed-checksum", "missing-checksum", "unverified-version", "md5-version", "malformed-checksum", "changed-size", "changed-mime"] {
+            let mut metadata = file("held", false);
+            metadata["capabilities"] = json!({"canDownload":true});
+            let mut entry = serde_json::from_value::<DriveFile>(metadata.clone()).unwrap().into_entry();
+            match case {
+                "changed-checksum" => { metadata["sha256Checksum"] = json!("0".repeat(64)); },
+                "missing-checksum" => { metadata.as_object_mut().unwrap().remove("sha256Checksum"); },
+                "unverified-version" => { entry.content_revision = None; metadata["version"] = json!("9"); },
+                "md5-version" => { entry.content_revision = Some(MD5.into()); metadata["version"] = json!("9"); },
+                "malformed-checksum" => { entry.content_revision = Some("z".repeat(64)); metadata["sha256Checksum"] = json!("z".repeat(64)); },
+                "changed-size" => { metadata["size"] = json!("4"); },
+                "changed-mime" => { metadata["mimeType"] = json!("application/octet-stream"); },
+                _ => unreachable!(),
+            }
+            let (google, task) = server(vec![(200, metadata)]).await;
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("download");
+            assert!(google.download(&credentials(), &entry, &destination).await.is_err(), "{case}");
+            assert!(!destination.exists(), "{case}");
+            assert_eq!(task.await.unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]

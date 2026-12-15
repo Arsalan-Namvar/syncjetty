@@ -86,6 +86,9 @@ impl Engine {
                     if state.persist().is_err() { return; }
                 }
             }
+            // Uploads validate their own current scope and baseline. Do not
+            // make accepted saves wait for an unrelated account-wide inventory.
+            BACKGROUND_WORK.scope(true, engine.sync_uploads(&account)).await;
             if check_metadata {
                 let result = DISCOVERY_CANCELLATION.scope(cancel, BACKGROUND_WORK.scope(automatic, engine.poll_discovery(&account))).await;
                 let mut state = engine.0.state.lock().await;
@@ -102,8 +105,6 @@ impl Engine {
                 if state.persist().is_err() { return; }
             }
             if engine.0.stopping.load(std::sync::atomic::Ordering::SeqCst) { return; }
-            // A failed storage scope must not starve unrelated, eligible work.
-            // Each mutation revalidates its own current scope and baseline.
             BACKGROUND_WORK.scope(true, async {
                 engine.sync_namespace(&account).await;
                 engine.sync_uploads(&account).await;

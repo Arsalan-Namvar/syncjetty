@@ -2,6 +2,7 @@ mod support;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     io::Write,
@@ -23,6 +24,7 @@ const CREATED: usize = 3;
 const UPDATED: usize = 4;
 const FOLDER_REFRESH: usize = 6;
 const ROOT_REFRESH: usize = 7;
+const UPLOAD_DOWNLOAD: usize = 8;
 
 struct Vault;
 impl CredentialStore for Vault {
@@ -59,6 +61,8 @@ struct Cloud {
     fail_upload: AtomicBool,
     fail_upload_id: Mutex<Option<String>>,
     ambiguous_upload: AtomicBool,
+    mature_upload: AtomicBool,
+    mature_during_download: AtomicBool,
     hide_files: AtomicBool,
     denied: AtomicBool,
     gate: AtomicUsize,
@@ -98,6 +102,8 @@ impl Cloud {
         let cloud = Arc::new(Self {
             state: Mutex::new(state), storage, authorizations: AtomicUsize::new(0),
             fail_upload: AtomicBool::new(false), ambiguous_upload: AtomicBool::new(false),
+            mature_upload: AtomicBool::new(false),
+            mature_during_download: AtomicBool::new(false),
             fail_upload_id: Mutex::new(None),
             hide_files: AtomicBool::new(false), denied: AtomicBool::new(false), gate: AtomicUsize::new(0),
             entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(), crash_marker,
@@ -292,6 +298,16 @@ impl Drive for Cloud {
         self.access(&entry.id)?;
         let bytes = self.state.lock().unwrap().accounts[&c.access_token].get(&entry.id).map(|i| i.bytes.clone()).ok_or(ProviderError::NotFound)?;
         tokio::fs::write(destination, bytes).await.map_err(|_| ProviderError::Unavailable)?;
+        if self.mature_during_download.load(Ordering::SeqCst) && entry.version.as_deref().is_some_and(|v| v.starts_with("uploaded-")) {
+            {
+                let mut state = self.state.lock().unwrap();
+                let item = state.accounts.get_mut(&c.access_token).unwrap().get_mut(&entry.id).unwrap();
+                item.metadata.revision.push_str("-mature");
+                item.metadata.entry.version = Some(item.metadata.revision.clone());
+                self.persist(&state);
+            }
+            self.pause(UPLOAD_DOWNLOAD).await;
+        }
         self.pause(DOWNLOAD).await;
         Ok(())
     }
@@ -314,10 +330,15 @@ impl Drive for Cloud {
             let revision = format!("uploaded-{}", state.serial);
             let mut entry = request.entry.clone();
             entry.version = Some(revision.clone());
-            entry.content_revision = Some(revision.clone());
+            entry.content_revision = Some(if self.mature_upload.load(Ordering::SeqCst) { format!("{:x}", Sha256::digest(&bytes)) } else { revision.clone() });
             entry.size = Some(bytes.len().to_string());
             let metadata = RemoteFile { entry, revision, can_edit: true, can_add_children: true };
-            state.accounts.get_mut(&c.access_token).unwrap().insert(request.entry.id.clone(), Item { metadata: metadata.clone(), bytes });
+            let mut stored = metadata.clone();
+            if self.mature_upload.load(Ordering::SeqCst) && !self.mature_during_download.load(Ordering::SeqCst) {
+                stored.revision.push_str("-mature");
+                stored.entry.version = Some(stored.revision.clone());
+            }
+            state.accounts.get_mut(&c.access_token).unwrap().insert(request.entry.id.clone(), Item { metadata: stored, bytes });
             state.events.get_mut(&c.access_token).unwrap().push(Event { id: request.entry.id.clone(), removed: false });
             self.persist(&state);
             metadata
@@ -470,6 +491,80 @@ async fn reviewed_choices_preserve_exact_mounted_and_remote_bytes_and_account_id
         assert!(account(&engine.command(Command::Snapshot).await.unwrap(), "bob").conflicts.is_empty());
         assert!(engine.shutdown().await);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postupload_version_maturation_publishes_fresh_verified_metadata() {
+    if !fuse_enabled() { return; }
+    // Exercise original replacement, conflict-copy creation, and deletion restore.
+    for path in 0..3 { for change in ["version-during", "version", "bytes", "checksum", "capability", "placement", "review", "capability-during", "checksum-during"] {
+        let temp = tempfile::tempdir().unwrap();
+        let cloud = Cloud::new(None, None);
+        let engine = open(&temp.path().join("state.sqlite"), &cloud);
+        let mount = temp.path().join("drive");
+        connect(&engine, "alice", &mount).await;
+        let command = if path == 2 {
+            deletion_fixture(&engine, &cloud, &mount, 1).await;
+            Command::ResolveDeletionConflict { account_id: "alice".into(), entry_id: "existing".into(), review: deletion_review(&engine).await, choice: DeletionChoice::KeepEdited }
+        } else {
+            conflict(&engine, &cloud, &mount, "alice").await;
+            Command::ResolveConflict { account_id: "alice".into(), entry_id: "existing".into(), review: review(&engine, "alice").await, choice: if path == 0 { ConflictChoice::KeepLocal } else { ConflictChoice::KeepBoth } }
+        };
+        cloud.mature_upload.store(true, Ordering::SeqCst);
+        cloud.mature_during_download.store(change.ends_with("-during"), Ordering::SeqCst);
+        if change == "review" {
+            let mut state = cloud.state.lock().unwrap();
+            let item = if path == 2 { state.trash.get_mut("alice").unwrap().get_mut("existing").map(|i| &mut i.metadata) }
+                else { state.accounts.get_mut("alice").unwrap().get_mut("existing").map(|i| &mut i.metadata) }.unwrap();
+            item.revision.push_str("-mature");
+            item.entry.version = Some(item.revision.clone());
+            cloud.persist(&state);
+        } else if !change.starts_with("version") {
+            cloud.gate.store(if change.ends_with("-during") { UPLOAD_DOWNLOAD } else if path == 0 { UPDATED } else { CREATED }, Ordering::SeqCst);
+        }
+        let resolving = tokio::spawn({ let engine = engine.clone(); async move { engine.command(command).await } });
+        let mut changed_id = None;
+        if !change.starts_with("version") && change != "review" {
+            tokio::time::timeout(Duration::from_secs(5), cloud.entered.notified()).await.unwrap();
+            {
+                let mut state = cloud.state.lock().unwrap();
+                let item = state.accounts.get_mut("alice").unwrap().values_mut().find(|i| i.metadata.revision.ends_with("-mature")).unwrap();
+                changed_id = Some(item.metadata.entry.id.clone());
+                match change {
+                    "bytes" => item.bytes[0] ^= 1,
+                    "checksum" | "checksum-during" => { item.bytes = NEWER.to_vec(); item.metadata.entry.size = Some(NEWER.len().to_string()); item.metadata.entry.content_revision = Some(format!("{:x}", Sha256::digest(NEWER))); },
+                    "capability" | "capability-during" => item.metadata.can_edit = false,
+                    "placement" => item.metadata.entry.parents = vec!["elsewhere".into()],
+                    _ => unreachable!(),
+                }
+                cloud.persist(&state);
+            }
+            cloud.release.notify_one();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), resolving).await.unwrap().unwrap();
+        if change.starts_with("version") {
+            if let Err(error) = result { assert!(engine.shutdown().await); panic!("version-only upload maturation must resolve on path {path}: {error:#}"); }
+            let snapshot = resolved(&engine, "alice").await;
+            if path == 1 { assert_both(&engine, &cloud, &mount, LOCAL).await; }
+            for remote in cloud.items("alice").into_iter().filter(|i| i.metadata.revision.ends_with("-mature")) {
+                assert_eq!(account(&snapshot, "alice").remote_files.iter().find(|r| r.entry.id == remote.metadata.entry.id), Some(&remote.metadata));
+                assert_eq!(read(mount.join(&remote.metadata.entry.name)).await, remote.bytes);
+            }
+            assert_eq!(read(mount.join("existing.bin")).await, LOCAL);
+            let files = cloud.named("alice", "existing.bin");
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].bytes, LOCAL);
+        } else {
+            assert!(result.is_err(), "{change} on path {path} must retain the conflict");
+            let snapshot = pending(&engine, "alice").await;
+            assert!(!account(&snapshot, "alice").conflicts.is_empty());
+            assert_eq!(read(mount.join("existing.bin")).await, LOCAL);
+            if change == "bytes" { assert_ne!(cloud.item("alice", changed_id.as_deref().unwrap()).bytes, if path == 1 { DRIVE } else { LOCAL }); }
+            if change.starts_with("checksum") { assert_eq!(cloud.item("alice", changed_id.as_deref().unwrap()).bytes, NEWER); }
+            if change == "review" && path != 2 { assert_eq!(cloud.item("alice", "existing").bytes, DRIVE); }
+        }
+        assert!(engine.shutdown().await);
+    }}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -120,6 +120,64 @@ async fn unresolved_or_external_placement_withholds_actions_without_remote_clean
     assert!(engine.shutdown().await);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locally_created_conflict_recovers_when_parent_ancestry_returns() {
+    if !fuse_enabled() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let cloud = Cloud::new();
+    let engine = open(&temp.path().join("state"), &cloud);
+    let mount = temp.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    connect(&engine).await;
+    activate(&engine, &mount).await;
+    browse(&engine, "folder", false).await;
+    let path = mount.join("Folder/created.bin");
+    tokio::task::spawn_blocking({ let path = path.clone(); move || {
+        let mut file = std::fs::File::create(path).unwrap();
+        use std::io::Write;
+        file.write_all(ORIGINAL).unwrap();
+        file.sync_all().unwrap();
+    }}).await.unwrap();
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let uploaded = wait_for(&engine, |s| s.accounts[0].uploads.iter().any(|u| u.entry.name == "created.bin" && u.state == UploadState::Uploaded)).await;
+    let upload = uploaded.accounts[0].uploads.iter().find(|u| u.entry.name == "created.bin").unwrap();
+    let local_id = upload.entry_id.clone();
+    let remote_id = upload.remote_id.clone().unwrap();
+    assert_ne!(local_id, remote_id);
+    engine.command(Command::SetPaused { account_id: "alice".into(), paused: true }).await.unwrap();
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: true }).await.unwrap();
+    save(path.clone(), LOCAL).await;
+    cloud.move_to(&remote_id, "created.bin", "missing-ancestor");
+    engine.command(Command::SetOffline { account_id: "alice".into(), offline: false }).await.unwrap();
+    browse(&engine, "root", false).await;
+    assert!(engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: local_id.clone() }).await.is_err());
+    assert_eq!(read(path.clone()).await, LOCAL);
+    cloud.move_to(&remote_id, "created.bin", "folder");
+    cloud.edit(&remote_id, REMOTE);
+    browse(&engine, "folder", false).await;
+    engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: local_id.clone() }).await.expect("verified placement must clear the aliased hold");
+    assert_eq!(read(path.clone()).await, LOCAL);
+    assert_eq!(cloud.item(&remote_id).bytes, REMOTE);
+
+    // Recovery of an ancestor alone need not emit another event for the file.
+    cloud.move_to(&remote_id, "created.bin", "returning-parent");
+    browse(&engine, "folder", false).await;
+    assert!(engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: local_id.clone() }).await.is_err());
+    cloud.add("returning-parent", "Returned parent");
+    cloud.0.lock().unwrap().items.get_mut("returning-parent").unwrap().metadata.entry = entry("returning-parent", "Returned parent", "root", true);
+    let recovered = browse(&engine, "folder", false).await;
+    assert!(!recovered.accounts[0].discovery_holds.contains_key(&local_id));
+    assert!(!recovered.accounts[0].discovery_holds.contains_key(&remote_id));
+    browse(&engine, "root", false).await;
+    browse(&engine, "returning-parent", false).await;
+    engine.command(Command::ReviewConflict { account_id: "alice".into(), entry_id: local_id.clone() }).await.expect("idle replay must recheck recovered ancestry");
+    let review = engine.command(Command::Snapshot).await.unwrap().accounts[0].conflicts.iter().find(|c| c.entry_id == local_id).unwrap().review.clone().unwrap();
+    assert_eq!(review.remote.entry.parents, ["returning-parent"]);
+    assert_eq!(read(path).await, LOCAL);
+    assert_eq!(cloud.item(&remote_id).bytes, REMOTE);
+    assert!(engine.shutdown().await);
+}
+
 #[tokio::test]
 async fn externally_scoped_initial_payload_is_rejected_without_downloads_or_cleanup() {
     let temp = tempfile::tempdir().unwrap();

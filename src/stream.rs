@@ -183,9 +183,12 @@ impl Engine {
         let persisted = state.persist();
         drop(state);
         for (_, mount) in retired {
-            // fuser's mount guard checks its original FUSE fd on drop, so this
-            // does not unmount a replacement filesystem at the old path.
-            let _ = tokio::task::spawn_blocking(move || mount.session.join()).await;
+            // Keep the mount guard until the disconnected FUSE loop exits;
+            // the patched guard then skips any second unmount by path.
+            let _ = tokio::task::spawn_blocking(move || {
+                let session = mount.session;
+                session.guard.join().unwrap().unwrap();
+            }).await;
         }
         persisted
     }
@@ -279,7 +282,12 @@ impl Engine {
                 .context("Could not run fusermount3; install fuse3 and retry")?;
             anyhow::ensure!(output.status.success(), "fusermount3 exited {}: {}. Close files and working directories or fix the unmount error, then retry", output.status, String::from_utf8_lossy(&output.stderr).trim());
             let session = self.0.mounts.lock().unwrap().remove(id);
-            if let Some(mount) = session { let _ = tokio::task::spawn_blocking(move || mount.session.join()).await; }
+            if let Some(mount) = session {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let session = mount.session;
+                    session.guard.join().unwrap().unwrap();
+                }).await;
+            }
             Ok(())
         }.await;
         let mut state = self.0.state.lock().await;

@@ -1098,13 +1098,14 @@ impl Engine {
         let uncertain = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
-            account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.entries.iter()
-                .filter_map(|entry| {
-                    let remote = remote_entry_id(account, &entry.id)?;
-                    account.discovery_holds.get(&entry.id).or_else(|| account.discovery_holds.get(remote))
-                        .is_some_and(|reason| reason.starts_with("Change-log scope changed;") || reason.starts_with("Incomplete My Drive scope check:"))
-                        .then(|| remote.to_owned())
-                }).collect::<Vec<_>>()
+            let listing = account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?;
+            account.discovery_holds.iter()
+                .filter(|(_, reason)| reason.starts_with("Change-log scope changed;") || reason.starts_with("Incomplete My Drive scope check:"))
+                .filter_map(|(held, _)| {
+                    let local = mount_entry_id(account, held);
+                    if !listing.entries.iter().any(|entry| entry.id == local) { return None; }
+                    remote_entry_id(account, local).map(str::to_owned)
+                }).collect::<HashSet<_>>()
         };
         for id in uncertain {
             match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &id)).await {

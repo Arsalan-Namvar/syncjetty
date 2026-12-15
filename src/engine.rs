@@ -810,7 +810,7 @@ impl Engine {
     }
 
     async fn resolve_name(&self, account_id: &str, entry_id: &str, reviewed: Option<&Entry>, name: Option<&str>, destination: Option<&Path>) -> Result<()> {
-        let (expected, parent) = {
+        let (expected, parent, remote_parent) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
             anyhow::ensure!(!account.needs_reconnect, "Reconnect this account before resolving names");
@@ -822,10 +822,15 @@ impl Engine {
                 anyhow::ensure!(!name.is_empty() && name != "." && name != ".." && name.len() <= 255 && !name.contains(['/', '\0']), "Choose a Linux-representable name");
                 anyhow::ensure!(!listing.entries.iter().any(|e| e.id != entry_id && e.name == name), "Sibling name already exists; no overwrite is permitted");
             }
-            (entry.clone(), listing.folder_id.clone())
+            let mut expected = entry.clone();
+            expected.id = remote_entry_id(account, &entry.id).context("Entry upload has not completed")?.to_owned();
+            for parent in &mut expected.parents {
+                *parent = remote_entry_id(account, parent).context("Parent upload has not completed")?.to_owned();
+            }
+            (expected, listing.folder_id.clone(), remote_entry_id(account, &listing.folder_id).context("Parent upload has not completed")?.to_owned())
         };
         let credentials = self.write_credentials(account_id).await?;
-        let metadata = self.provider_call(account_id, self.0.dependencies.drive.name_metadata(&credentials, entry_id)).await?;
+        let metadata = self.provider_call(account_id, self.0.dependencies.drive.name_metadata(&credentials, &expected.id)).await?;
         self.require_my_drive_entry(account_id, &credentials, &metadata.entry).await?;
         let mut comparable = metadata.entry.clone();
         comparable.access = expected.access.clone();
@@ -834,8 +839,8 @@ impl Engine {
             anyhow::ensure!(metadata.can_rename, "Remote owner does not permit renaming; inspection download remains available when permitted");
             let mut page = None;
             loop {
-                let siblings = self.provider_call(account_id, self.0.dependencies.drive.list(&credentials, &parent, page.as_deref())).await?;
-                anyhow::ensure!(!siblings.incomplete && !siblings.entries.iter().any(|e| e.id != entry_id && e.name == name), "Remote sibling collision or incomplete discovery; refresh before rename");
+                let siblings = self.provider_call(account_id, self.0.dependencies.drive.list(&credentials, &remote_parent, page.as_deref())).await?;
+                anyhow::ensure!(!siblings.incomplete && !siblings.entries.iter().any(|e| e.id != expected.id && e.name == name), "Remote sibling collision or incomplete discovery; refresh before rename");
                 page = siblings.next_page; if page.is_none() { break; }
             }
             let changed = self.provider_call(account_id, self.0.dependencies.drive.rename(&credentials, &metadata, name)).await?;

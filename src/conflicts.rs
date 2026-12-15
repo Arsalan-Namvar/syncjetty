@@ -292,6 +292,13 @@ impl Engine {
     }
 
     pub(super) async fn verify_conflict_upload(&self, account: &str, entry: &str, credentials: &Credentials, mut receipt: RemoteFile, digest: &str) -> Result<RemoteFile> {
+        let path = self.0.cache.join(self.conflict_source(account, entry, &format!("upload-{}-{}", receipt.entry.id, receipt.revision))).with_extension("partial");
+        match fs::remove_file(&path) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into()) }
+        let _reservation = self.reserve_space(account, entry, receipt.entry.size.as_deref().context("Missing upload verification size")?.parse()?, false).await?;
+        self.0.dependencies.drive.download(credentials, &receipt.entry, &path).await?;
+        let actual = digest_file(&path)?;
+        fs::remove_file(&path)?;
+        anyhow::ensure!(actual == digest, "Drive upload contents could not be verified; resolution remains pending");
         let fresh = self.0.dependencies.drive.inspect(credentials, &receipt.entry.id).await?;
         if fresh != receipt {
             anyhow::ensure!(receipt.entry.content_revision.as_deref() == Some(digest) && fresh.entry.content_revision.as_deref() == Some(digest), "Drive upload checksum changed; resolution remains pending");
@@ -301,7 +308,6 @@ impl Engine {
             receipt.revision = fresh.revision.clone();
             anyhow::ensure!(receipt == fresh, "Drive upload metadata changed beyond its version; resolution remains pending");
         }
-        anyhow::ensure!(self.remote_matches_source(account, entry, credentials, &fresh, digest).await?, "Drive upload contents could not be verified; resolution remains pending");
         Ok(fresh)
     }
 

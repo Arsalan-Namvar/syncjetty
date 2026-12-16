@@ -20,7 +20,7 @@ makepkg -si
 
 Run `makepkg` as your normal user; pacman requests elevation to install dependencies and the package. This builds the checked-out source, including the graphical bundle, and installs the launcher and systemd user unit. It does not start the app, enable login startup, change default applications or modify account state. Launch **Syncjetty** from your application menu or run `syncjetty settings`; `syncjetty tui` opens terminal controls. A running, unlocked Secret Service provider is required for account credentials.
 
-**Source-build limitation:** Google sign-in requires publisher OAuth values at build time. An unprovisioned clone installs and launches but cannot connect Google; this is not yet a provisioned public release. See [publisher provisioning](docs/publisher-oauth.md) and [package build details](packaging/README.md). Never commit user tokens or private publisher configuration.
+`makepkg -si` builds with Google sign-in enabled using your existing owner-private `${XDG_CONFIG_HOME:-~/.config}/syncjetty/publisher.json`. Explicit `SYNCJETTY_GOOGLE_CLIENT_ID` and `SYNCJETTY_GOOGLE_CLIENT_SECRET` build variables override that file; supply both. Without valid provisioning the build stops instead of producing an unusable engine. A fresh machine still needs [publisher provisioning](docs/publisher-oauth.md); this is not yet a provisioned public release. No user tokens or private publisher configuration belong in the repository. See [package build details](packaging/README.md).
 
 Before upgrading or removing an installation, run `syncjetty quit` and resolve any busy-mount refusal. Installing the package does not stop an existing daemon. Login startup remains opt-in in App preferences.
 

@@ -1,10 +1,26 @@
-# Private graphical packages (Arch x86-64)
+# Arch packages and private staging (x86-64)
 
-The supported graphical stack is Electron with production Angular Material assets, bundled locally beside the Rust engine. This is a private build/staging path, not an AUR release, automatic update mechanism or permission to install/publish anything.
+The supported graphical stack is Electron with production Angular Material assets, bundled locally beside the Rust engine. The root `PKGBUILD` builds the checked-out source for local installation; this is not an AUR release or automatic update mechanism. Private staging commands below do not install anything.
+
+## Build and install
+
+With `base-devel` and Git installed:
+
+```sh
+git clone https://github.com/Arsalan-Namvar/syncjetty.git
+cd syncjetty
+makepkg -si
+```
+
+Run as your normal user. `-s` installs declared dependencies through pacman and `-i` installs the resulting `syncjetty` package. The package includes the engine, complete graphical bundle, application-menu entry, and `/usr/lib/systemd/user/syncjetty.service`. No service is enabled or started, no account state is changed, and no default applications or GIO modules are configured. Open **Syncjetty** from the application menu or run `syncjetty settings`.
+
+Google sign-in requires [publisher OAuth configuration](../docs/publisher-oauth.md) at build time; a fresh unprovisioned clone installs and launches but cannot authorize. Publishers pass the existing `SYNCJETTY_GOOGLE_CLIENT_ID` and `SYNCJETTY_GOOGLE_CLIENT_SECRET` build variables. The recipe never reads a developer's private publisher files or embeds user tokens. This limitation still blocks a ready-to-use public source release.
+
+Before upgrading or uninstalling, safely stop any running daemon with `syncjetty quit`; resolve busy mounts rather than forcing them. Remove the old `syncjetty-private` package when pacman reports its conflict with `syncjetty`. Account state and keyring credentials are not package files and must be retained.
 
 ## Prerequisites
 
-Use an Arch x86-64 build environment with Rust 1.100.0 or newer, Node 26.14.0 and pnpm 12.27.0, plus the build/runtime packages declared in [arch/PKGBUILD](arch/PKGBUILD). Chromium needs the listed native libraries even though there is no GTK Settings implementation. GLib/GIO remains an engine dependency. Python Gtk introspection packages belong to desktop acceptance fixtures, not the application bundle.
+Use an Arch x86-64 build environment with Rust 1.100.0 or newer, Node 26.14.0 or newer and pnpm 12.27.0 or newer, plus the build/runtime packages declared in the [root PKGBUILD](../PKGBUILD). `makepkg -s` handles these declared dependencies; `base-devel` and Git are prerequisites for cloning/building. Chromium needs the listed native libraries even though there is no GTK Settings implementation. GLib/GIO remains an engine dependency. Python Gtk introspection packages belong to desktop acceptance fixtures, not the application bundle.
 
 A first build needs access to the npm registry (locked pnpm dependencies), GitHub Electron release downloads (pinned Electron 45.6.2 runtime and upstream checksums), and the Cargo registry (Cargo.lock). Prepopulated dependency/download caches permit subsequent offline work. Forge is pinned to 8.0.1. The source checkout, Rust toolchain, Node and pnpm versions must also be kept fixed when replaying a build; the local-source recipe does not promise byte-identical native archives across toolchains.
 
@@ -44,18 +60,15 @@ Leave `SYNCJETTY_WORKSPACE_BACKEND` unset for Electron's automatic desktop selec
 
 Staging requires a new absolute destination and fails rather than overwriting it. It does not install into the live filesystem, enable/start/stop a service, change MIME defaults, register a GIO module, mount a drive or modify desktop preferences. Optional user-unit/browser-link resources are stored inertly in `usr/share/syncjetty/integrations`. GIO remains a separate explicit opt-in build/install using `gio/build.sh` and `gio/install.sh`. The normal application desktop entry is included, but no autostart entry is created.
 
-## Native private archive
+## Build an archive without installing
 
-Run makepkg in a new private build directory, not the live system:
+From the repository root, with dependencies already installed:
 
 ```sh
-checkout="$PWD"
-private_build=$(mktemp -d)
-cp packaging/arch/PKGBUILD "$private_build/"
-(cd "$private_build" && SYNCJETTY_SOURCE="$checkout" makepkg --cleanbuild)
+makepkg
 ```
 
-This produces a local `syncjetty-private-*.pkg.tar.zst` and the same staged root inside makepkg's private src directory. It does not run pacman, install dependencies, install the resulting archive, publish or enable integrations. **Do not add `-s`/`--syncdeps` or `-i`/`--install`.** Provide prerequisites separately in an authorized build environment. The recipe reads an explicitly selected local checkout, with locked Rust/frontend dependencies; it does not fetch an arbitrary branch or declare a release-source checksum.
+This produces `syncjetty-*.pkg.tar.zst`. Build/staging outputs default to `target/makepkg/syncjetty/`, keeping makepkg cleanup away from the Rust `src/` tree; a separately configured `BUILDDIR` is respected. Repackage existing build outputs with `makepkg --repackage --force`. Neither command installs dependencies or the package, publishes anything, or enables integrations. The recipe builds the selected local checkout with locked Rust/frontend dependencies, not an arbitrary downloaded branch.
 
 ## Explicit rootless installation and rollback
 

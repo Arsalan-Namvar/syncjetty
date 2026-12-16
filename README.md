@@ -8,6 +8,24 @@ Every traversed shortcut target must have proven placement within the originatin
 
 This unreleased scope change targets fresh local state without migration, repair, compatibility layers or a restoration promise. Use a separate new private session for fresh-state acceptance; never automatically delete, reset or repurpose development databases or cache contents. Acknowledged local work remains protected even if placement later becomes unresolved or outside scope. Scope removal, shortcut omission or leaving My Drive never authorizes cloud deletion, movement, permission changes or Shared Drive membership changes. See [ADR-0006](docs/adr/0006-my-drive-only-storage-scope.md).
 
+## Install on Arch Linux (x86-64)
+
+With `base-devel` and Git installed, build and install from the repository root:
+
+```sh
+git clone https://github.com/Arsalan-Namvar/syncjetty.git
+cd syncjetty
+makepkg -si
+```
+
+Run `makepkg` as your normal user; pacman requests elevation to install dependencies and the package. This builds the checked-out source, including the graphical bundle, and installs the launcher and systemd user unit. It does not start the app, enable login startup, change default applications or modify account state. Launch **Syncjetty** from your application menu or run `syncjetty settings`; `syncjetty tui` opens terminal controls. A running, unlocked Secret Service provider is required for account credentials.
+
+**Source-build limitation:** Google sign-in requires publisher OAuth values at build time. An unprovisioned clone installs and launches but cannot connect Google; this is not yet a provisioned public release. See [publisher provisioning](docs/publisher-oauth.md) and [package build details](packaging/README.md). Never commit user tokens or private publisher configuration.
+
+Before upgrading or removing an installation, run `syncjetty quit` and resolve any busy-mount refusal. Installing the package does not stop an existing daemon. Login startup remains opt-in in App preferences.
+
+For Rust-only development:
+
 ```sh
 cargo build --locked
 cargo run -- tui
@@ -30,7 +48,7 @@ pnpm --dir graphical build
 pnpm --dir graphical start --engine "$PWD/target/debug/syncjetty"
 ```
 
-For a complete local graphical distribution, use [private Forge/Arch build and staging](packaging/README.md). `pnpm --dir graphical package` builds locally bundled assets and the pinned Electron runtime; `packaging/stage.sh` creates a new private root without installing anything. Do not publish an AUR release or install desktop integrations as part of acceptance.
+For package builds and private staging, see [Forge/Arch packaging](packaging/README.md). `pnpm --dir graphical package` builds locally bundled assets and the pinned Electron runtime; `packaging/stage.sh` creates a new private root without installing anything. Acceptance staging does not publish an AUR release or install desktop integrations.
 
 The workspace starts or attaches to the same-user daemon. App preferences are separate from account settings: login startup changes persistent enablement of the installed `syncjetty.service` user service, never starts or stops the engine, and reports missing-unit or permission failures. Closing controls preserves the daemon, mounts, pending Google sign-in, retained work and tray. Use the explicit cancellation control to cancel sign-in. Quit Syncjetty requests safe daemon shutdown, not cloud completion; busy files/directories/openers or unmount failures leave controls open for correction and retry without force/lazy detach. A lost daemon connection remains an error with stale last-known state, not a successful empty account list. A review launch blocked by an open setup dialog reports a refusal; finish or cancel setup and retry.
 

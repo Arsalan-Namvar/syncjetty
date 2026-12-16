@@ -30,6 +30,8 @@ mkdir -m 755 -- "$destination"
 install -d -m 755 -- "$destination/usr/bin" "$destination/usr/lib/syncjetty"     "$destination/usr/share/applications" "$destination/usr/share/licenses/syncjetty"
 install -m 755 -- "$engine" "$destination/usr/lib/syncjetty/syncjetty"
 cp -a -- "$bundle" "$destination/usr/lib/syncjetty/syncjetty-workspace"
+# Forge creates its output directory as 0700; installed users must traverse it.
+chmod 755 "$destination/usr/lib/syncjetty/syncjetty-workspace"
 # Use Chromium's namespace sandbox, never a setuid helper or --no-sandbox.
 chmod 755 "$destination/usr/lib/syncjetty/syncjetty-workspace/chrome-sandbox"
 ln -s ../lib/syncjetty/syncjetty "$destination/usr/bin/syncjetty"

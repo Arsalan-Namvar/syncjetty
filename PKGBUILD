@@ -1,7 +1,7 @@
 # Build the checked-out source: makepkg -si from the repository root.
 pkgname=syncjetty
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Google Drive streaming client with graphical settings and terminal controls'
 arch=('x86_64')
 url='https://github.com/Arsalan-Namvar/syncjetty'

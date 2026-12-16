@@ -20,8 +20,8 @@ options=('!strip' '!debug' '!lto')
 source=()
 sha256sums=()
 
-# makepkg's default src/ is our Rust source tree; even --cleanbuild must not touch it.
-if [[ $BUILDDIR -ef $startdir ]]; then
+# makepkg must never use our Rust src/, including when BUILDDIR is the clone's parent.
+if [[ $BUILDDIR -ef $startdir || $BUILDDIR/$pkgname -ef $startdir ]]; then
     BUILDDIR="$startdir/target/makepkg"
 fi
 

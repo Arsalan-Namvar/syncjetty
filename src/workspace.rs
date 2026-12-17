@@ -297,6 +297,7 @@ struct HealthAccount<'a> {
     mount: &'a MountState,
     mount_path: &'a std::path::Path,
     needs_reconnect: bool,
+    credential_health: crate::CredentialHealth,
     paused: bool,
     work_offline: bool,
     checking: bool,
@@ -389,6 +390,7 @@ impl<'a> HealthAccount<'a> {
         Self {
             identity: &account.identity, activated: account.activated, mount: &account.mount,
             mount_path: &account.mount_path, needs_reconnect: account.needs_reconnect,
+            credential_health: account.credential_health,
             paused: account.paused, work_offline: account.work_offline, checking: account.checking,
             last_successful_check: account.last_successful_check, check_error: &account.check_error,
             pending_uploads: account.uploads.iter().filter(|upload| upload.state != UploadState::Uploaded).count(),

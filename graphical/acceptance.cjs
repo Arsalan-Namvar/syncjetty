@@ -224,6 +224,39 @@ let appProcess;
       page.on('pageerror', error => { throw error; });
       return page;
     }
+    if (process.argv.includes('--credential-recovery')) {
+      assert(!unmounted, 'Credential recovery requires real FUSE');
+      await external('connect', { id: 'alice' });
+      await external('activate', { id: 'alice' });
+      const page = await launch();
+      await openAccount(page, 'alice@example.test');
+      await selectedAccount(page, 'alice', 'Overview');
+      const guidance = page.locator('[data-credential-health]');
+      for (const [mode, text] of [
+        ['locked', 'Unlock it in your desktop keyring'],
+        ['unavailable', 'Start the service'],
+        ['cancelled', 'was cancelled'],
+        ['other', 'unknown reason'],
+        ['missing', 'Reconnect this same account'],
+      ]) {
+        await external('credential-health', { id: 'alice', value: mode });
+        await external('sync', { id: 'alice' });
+        await until('credential check settled ' + mode, async () => !(await external('snapshot')).accounts[0].checking);
+        await until('credential health ' + mode, async () => (await guidance.innerText()).includes(text));
+        const snapshot = await external('snapshot');
+        assert.equal(snapshot.accounts[0].needs_reconnect, false, 'Store failures are not Google revocation');
+        assert.equal(snapshot.accounts[0].identity.id, 'alice');
+      }
+      await captureEvidence(page, backend + '-credential-missing');
+      await external('credential-health', { id: 'alice', value: null });
+      await external('sync', { id: 'alice' });
+      await until('recovered check settled', async () => !(await external('snapshot')).accounts[0].checking);
+      await until('credential recovery', async () => (await guidance.innerText()).includes('Last credential-store access succeeded'));
+      await external('hydrate', { id: 'alice' });
+      await captureEvidence(page, backend + '-credential-recovered');
+      console.log('PASS isolated credential health recovery: rendered Settings guidance, retained account, real mounted read. No installed keyring or Google validity claim. Evidence: ' + root);
+      return;
+    }
     if (process.argv.includes('--lifecycle')) {
       assert(!unmounted, 'Lifecycle acceptance requires real mounted FUSE; diagnostics is not a pass');
       await require('./lifecycle-acceptance.cjs')({ external, launch, until, root, backend, ...surface,

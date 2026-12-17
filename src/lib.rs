@@ -422,6 +422,8 @@ pub struct Account {
     pub activated: bool,
     pub needs_reconnect: bool,
     #[serde(default)]
+    pub credential_health: CredentialHealth,
+    #[serde(default)]
     pub work_offline: bool,
     #[serde(default)]
     pub paused: bool,
@@ -553,6 +555,9 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorization_outcomes: Vec<AuthorizationOutcome>,
     pub notice: Option<String>,
+    /// Ownership of the current download notice; unrelated notices are never cleared.
+    #[serde(default)]
+    pub current_download_error: Option<(String, String, String)>,
     #[serde(default)]
     pub notifications: notifications::DeliveryState,
     #[serde(default)]
@@ -730,6 +735,47 @@ pub trait Drive: Send + Sync {
     /// a preflight listing is insufficient. Providers without that guarantee must hold it.
     async fn mutate_namespace(&self, _: &Credentials, _: &RemoteFile, _: Option<&Entry>) -> Result<Option<RemoteFile>, ProviderError> {
         Err(ProviderError::Configuration("Provider namespace mutations unavailable".into()))
+    }
+}
+
+/// Sanitized evidence from the credential-store boundary, never provider revocation.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialStoreError { Locked, Unavailable, Missing, Cancelled, Other }
+
+impl std::fmt::Display for CredentialStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Locked => "Desktop keyring is locked; unlock it, then retry",
+            Self::Unavailable => "Desktop Secret Service is unavailable; start the service, then retry",
+            Self::Missing => "No saved credential for this account; reconnect this account",
+            Self::Cancelled => "Desktop keyring access was cancelled; retry when ready",
+            Self::Other => "Desktop keyring access failed for an unknown reason; retry and review the Secret Service if it persists",
+        })
+    }
+}
+impl std::error::Error for CredentialStoreError {}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialHealth {
+    #[default] Unknown,
+    Available,
+    Locked,
+    Unavailable,
+    Missing,
+    Cancelled,
+    Other,
+}
+impl From<CredentialStoreError> for CredentialHealth {
+    fn from(error: CredentialStoreError) -> Self {
+        match error {
+            CredentialStoreError::Locked => Self::Locked,
+            CredentialStoreError::Unavailable => Self::Unavailable,
+            CredentialStoreError::Missing => Self::Missing,
+            CredentialStoreError::Cancelled => Self::Cancelled,
+            CredentialStoreError::Other => Self::Other,
+        }
     }
 }
 

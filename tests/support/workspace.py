@@ -1070,6 +1070,11 @@ def command(value):
         return None
     if action == "credentials":
         return {id: (ROOT / f"credential-{id}").read_text() if (ROOT / f"credential-{id}").exists() else None for id in value["ids"]}
+    if action == "credential-health":
+        marker = ROOT / f"credential-health-{identity}"
+        if value["value"]: marker.write_text(value["value"])
+        else: marker.unlink(missing_ok=True)
+        return None
     if action == "credential-failure":
         marker = ROOT / "fail-credential-removal"
         if value["value"]: marker.touch()

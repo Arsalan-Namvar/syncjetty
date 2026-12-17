@@ -312,7 +312,7 @@ class DevLiveTests(unittest.TestCase):
         for event in before["events"]:
             self.assertIn(event, after["events"])
         helper = subprocess.run([str(self.run / "bin" / "secret-tool"), "store", "application",
-                                 "syncjetty", "account", "fixture-account"],
+                                 before["keyring_application"], "account", "fixture-account"],
                                 input="credential-free-fixture-token", capture_output=True,
                                 text=True, timeout=5, env=self.env)
         self.success(helper)

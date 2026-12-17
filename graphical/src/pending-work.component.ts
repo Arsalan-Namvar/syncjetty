@@ -147,11 +147,7 @@ export class PendingWorkComponent {
       }
       if (target && page.selected && this.key(page.selected.target) === this.key(target)
         && (!selected || requestedTarget && this.key(requestedTarget) === this.key(target))) selected = page.selected;
-      const selectedExceptionOffset = selected && selected === page.selected ? exceptionOffset : 0;
-      if (selected) {
-        const lastOffset = Math.floor(Math.max(0, selected.exception_count - 1) / 40) * 40;
-        if (selectedExceptionOffset > lastOffset) { await this.refresh(page.offset, lastOffset); return; }
-      }
+      const selectedExceptionOffset = selected?.exception_page.offset ?? 0;
       const readAt = new Date();
       const missing = !!target && !selected && !!requestedTarget && this.key(requestedTarget) === this.key(target);
       this.saved.save(page, readAt, !category && missing, exceptionOffset);

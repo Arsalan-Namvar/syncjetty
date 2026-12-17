@@ -28,6 +28,12 @@ pub(super) fn content_key(account: &str, entry: &Entry) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(&(account, &entry.id, entry.content_revision.as_ref().or(entry.version.as_ref()))).expect("string identities serialize")))
 }
 
+fn cache_inode(cache: &Path, target: &Path) -> Option<(u64, u64)> {
+    if !target.starts_with(cache) { return None; }
+    let metadata = fs::symlink_metadata(target).ok()?;
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+
 fn pinned(account: &Account, id: &str) -> bool {
     if account.pins.iter().any(|pin| pin.entry_id == id) { return true; }
     // Existing shortcut pin intent also protects folder descendants and chains.
@@ -95,10 +101,12 @@ impl Engine {
         let mut opened = HashSet::new();
         for entry in fs::read_dir("/proc/self/fd")? {
             let path = entry?.path();
-            // Do not stat unrelated descriptors: a descriptor on our mount can
-            // synchronously re-enter FUSE while the engine state is locked.
-            if fs::read_link(&path).is_ok_and(|target| target.starts_with(&self.0.cache)) {
-                if let Ok(metadata) = path.metadata() { opened.insert((metadata.dev(), metadata.ino())); }
+            // A descriptor can be closed and reused after read_link. Inspect only
+            // its captured private-cache target, never follow the mutable proc
+            // link into FUSE. A replaced cache path is conservatively retained;
+            // unlinked inodes are no longer eviction candidates.
+            if let Ok(target) = fs::read_link(&path) {
+                if let Some(inode) = cache_inode(&self.0.cache, &target) { opened.insert(inode); }
             }
         }
         Ok(opened)
@@ -250,5 +258,29 @@ impl Engine {
         state.snapshot.notice = Some(reason.into());
         state.persist()?;
         Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn captured_cache_target_survives_descriptor_reuse_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        let cached = cache.join("contents");
+        fs::write(&cached, b"cached").unwrap();
+        let descriptor = fs::File::open(&cached).unwrap();
+        let target = fs::read_link(format!("/proc/self/fd/{}", descriptor.as_raw_fd())).unwrap();
+        let original = descriptor.metadata().unwrap();
+        let unrelated = fs::File::open("/dev/null").unwrap();
+        assert_eq!(unsafe { libc::dup2(unrelated.as_raw_fd(), descriptor.as_raw_fd()) }, descriptor.as_raw_fd());
+        assert_eq!(cache_inode(&cache, &target), Some((original.dev(), original.ino())));
+        fs::remove_file(&cached).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &cached).unwrap();
+        assert_eq!(cache_inode(&cache, &target), None, "a replaced cache symlink must not be followed outside the cache");
     }
 }

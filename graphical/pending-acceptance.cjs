@@ -10,8 +10,8 @@ module.exports = async ({ page, external, until, backend, navigate, statusTimeou
   await external('pending-records');
   await external('activate');
   const pinAccount = await external('pending-pin-exceptions');
-  const pinExceptions = pinAccount.pins.find(pin => pin.entry_id === 'pending-exceptions').progress.exceptions.map(exception => exception.entry_id);
-  const secondPinExceptions = pinAccount.pins.find(pin => pin.entry_id === 'pending-exceptions-b').progress.exceptions.map(exception => exception.entry_id);
+  const pinExceptions = pinAccount.pins.find(pin => pin.entry_id === 'pending-exceptions').progress.exceptions.map(exception => exception.entry_id).sort();
+  const secondPinExceptions = pinAccount.pins.find(pin => pin.entry_id === 'pending-exceptions-b').progress.exceptions.map(exception => exception.entry_id).sort();
   assert.deepEqual([...pinExceptions].sort(), Array.from({ length: 45 }, (_, index) => 'pending-native-' + String(index).padStart(2, '0')));
   assert.deepEqual([...secondPinExceptions].sort(), Array.from({ length: 45 }, (_, index) => 'pending-native-b-' + String(index).padStart(2, '0')));
   await external('hydrate');
@@ -31,7 +31,7 @@ module.exports = async ({ page, external, until, backend, navigate, statusTimeou
   await row('pin:pending-exceptions').click();
   const exceptions = detail.getByRole('group', { name: 'Offline exceptions', exact: true });
   await exceptions.locator('summary').click();
-  const renderedExceptionIds = async () => (await exceptions.locator('p').allTextContents()).filter(text => text.startsWith('pending-native-')).map(text => text.split(':')[0]);
+  const renderedExceptionIds = () => exceptions.locator('[data-pin-exception-id]').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-pin-exception-id')));
   await until('first exception details render', async () => (await renderedExceptionIds()).length === 40);
   assert.deepEqual(await renderedExceptionIds(), pinExceptions.slice(0, 40), 'First exception page shows wrong item identities');
   await click('Next pin exceptions'); await ready();
@@ -49,11 +49,11 @@ module.exports = async ({ page, external, until, backend, navigate, statusTimeou
   if (!await exceptions.evaluate(node => node.open)) await exceptions.locator('summary').click();
   await until('second pin exception details render', async () => (await renderedExceptionIds()).length === 40);
   assert.deepEqual(await renderedExceptionIds(), secondPinExceptions.slice(0, 40), 'In-flight exception response replaced the newly selected pin details');
-  await exceptions.getByText('1–40 of 45', { exact: true }).waitFor();
+  await exceptions.getByText('1–40 of 45 affected item/cause rows', { exact: true }).waitFor();
   assert(await exceptions.getByRole('button', { name: 'Previous pin exceptions', exact: true }).isDisabled(), 'New pin inherited the previous pin exception offset');
   await exceptions.getByRole('button', { name: 'Next pin exceptions', exact: true }).click(); await ready();
   assert.deepEqual(await renderedExceptionIds(), secondPinExceptions.slice(40), 'New pin Next does not show its actual second exception page');
-  await exceptions.getByText('41–45 of 45', { exact: true }).waitFor();
+  await exceptions.getByText('41–45 of 45 affected item/cause rows', { exact: true }).waitFor();
   await click('Previous pending work'); await ready();
   assert.equal(await row('pin:pending-exceptions-b').count(), 0, 'Retained pin target is not off-page');
   await click('Overview');
@@ -63,13 +63,13 @@ module.exports = async ({ page, external, until, backend, navigate, statusTimeou
     await navigate('alice', 'pin', 'pending-exceptions-b');
     await detail.getByRole('heading', { name: 'Second exceptional folder', exact: true }).waitFor({ timeout: 1000 });
     if (!await exceptions.evaluate(node => node.open)) await exceptions.locator('summary').click();
-    await exceptions.getByText('41–45 of 45', { exact: true }).waitFor({ timeout: 1000 });
+    await exceptions.getByText('41–45 of 45 affected item/cause rows', { exact: true }).waitFor({ timeout: 1000 });
     assert.deepEqual(await renderedExceptionIds(), secondPinExceptions.slice(40), 'Disconnected target route lost the retained exception page identities');
     assert.equal(await exceptions.getByRole('button', { name: 'Previous pin exceptions', exact: true }).count(), 1, 'Disconnected retained exception page lost Previous navigation');
   } finally { await external('suspend', { value: false }); }
   await ready();
   if (!await exceptions.evaluate(node => node.open)) await exceptions.locator('summary').click();
-  await exceptions.getByText('41–45 of 45', { exact: true }).waitFor();
+  await exceptions.getByText('41–45 of 45 affected item/cause rows', { exact: true }).waitFor();
   assert(await exceptions.getByRole('button', { name: 'Previous pin exceptions', exact: true }).isEnabled(), 'Retained second exception page has no Previous navigation after refresh settles');
   if (!await row('upload:file').count()) { await click('Previous pending work'); await ready(); }
   await row('upload:file').click();

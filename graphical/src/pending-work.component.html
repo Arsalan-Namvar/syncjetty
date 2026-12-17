@@ -84,7 +84,7 @@
                     <h3>{{ group.cause }} · {{ group.affected_count }} distinct affected items</h3>
                     <p>{{ group.guidance }}</p>
                     @for (affected of group.items; track affected.id) {
-                      <p>{{ affected.title }}</p>
+                      <p [attr.data-pin-exception-id]="affected.id">{{ affected.title }}</p>
                       @for (reason of affected.reasons; track reason.text) { <p>{{ reason.provenance }}</p><p>{{ reason.text }}</p> }
                       @if (affected.target; as target) { <button mat-button (click)="inspectException(target)" [disabled]="transitioning()">Inspect {{ affected.title }} ({{ affected.id }})</button> }
                     }

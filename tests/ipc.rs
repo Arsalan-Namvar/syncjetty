@@ -74,7 +74,7 @@ struct ResponsiveVault { load: Gate, failed: std::sync::atomic::AtomicBool }
 impl CredentialStore for ResponsiveVault {
     fn load(&self, _: &str) -> anyhow::Result<Credentials> {
         tokio::runtime::Handle::current().block_on(self.load.pass());
-        anyhow::ensure!(!self.failed.load(std::sync::atomic::Ordering::SeqCst), "Controlled locked credential store; retry after unlocking");
+        if self.failed.load(std::sync::atomic::Ordering::SeqCst) { return Err(CredentialStoreError::Locked.into()); }
         Ok(Credentials { access_token: "access".into(), refresh_token: "refresh".into() })
     }
     fn save(&self, _: &str, _: &Credentials) -> anyhow::Result<()> { Ok(()) }
@@ -170,11 +170,9 @@ async fn health_stays_responsive_during_gated_mount_discovery_pin_and_credential
             tokio::task::yield_now().await;
         }
     }).await.unwrap();
-    let check_error = snapshot.accounts[0].check_error.as_deref().unwrap();
-    assert!(check_error.contains("Unlock the desktop keyring"), "{check_error}");
-    assert!(check_error.contains("retry or reconnect"), "{check_error}");
-    assert!(check_error.contains("Pending work retained"), "{check_error}");
+    assert_eq!(snapshot.accounts[0].credential_health, CredentialHealth::Locked);
     let health = tokio::time::timeout(std::time::Duration::from_millis(500), client.health()).await.unwrap().unwrap();
+    assert_eq!(health["accounts"][0]["credential_health"], "locked");
     assert_eq!(health["accounts"][0]["pending_uploads"], 0);
     assert_eq!(snapshot.accounts[0].pins[0].entry_id, "file");
     client.request(Command::Quit).await.unwrap(); serving.await.unwrap().unwrap();

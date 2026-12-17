@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-module.exports = async ({ page, external, until, backend }) => {
+module.exports = async ({ page, external, until, backend, navigate, statusTimeout = false }) => {
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const row = key => page.locator('[data-pending-key="' + key + '"]');
   const detail = page.getByRole('region', { name: 'Selected pending work detail', exact: true });
@@ -9,19 +9,134 @@ module.exports = async ({ page, external, until, backend }) => {
   await external('connect', { id: 'bob' });
   await external('pending-records');
   await external('activate');
+  const pinAccount = await external('pending-pin-exceptions');
+  const pinExceptions = pinAccount.pins.find(pin => pin.entry_id === 'pending-exceptions').progress.exceptions.map(exception => exception.entry_id);
+  const secondPinExceptions = pinAccount.pins.find(pin => pin.entry_id === 'pending-exceptions-b').progress.exceptions.map(exception => exception.entry_id);
+  assert.deepEqual([...pinExceptions].sort(), Array.from({ length: 45 }, (_, index) => 'pending-native-' + String(index).padStart(2, '0')));
+  assert.deepEqual([...secondPinExceptions].sort(), Array.from({ length: 45 }, (_, index) => 'pending-native-b-' + String(index).padStart(2, '0')));
   await external('hydrate');
   await external('offline', { value: true });
   await external('save');
   await click('Refresh health');
   await page.getByRole('button', { name: /Open Overview.*alice@example.test/ }).click();
-  await click('Pending work');
+  await navigate('alice', 'pin', 'pending-exceptions');
+  await detail.getByRole('heading', { name: 'Pending exceptional folder', exact: true }).waitFor();
   await row('upload:file').waitFor(); await ready();
   const before = await external('snapshot');
   const remoteBefore = await external('remote');
+  const retained = state => state.accounts.map(account => ({ id: account.identity.id, uploads: account.uploads, conflicts: account.conflicts, pins: account.pins, namespace_changes: account.namespace_changes, paused: account.paused, work_offline: account.work_offline }));
   assert(await page.locator('[data-pending-row]').count() <= 40);
   assert(await page.locator('.pending-list').evaluate(node => !!(node.querySelector('.pagination').compareDocumentPosition(node.querySelector('.pending-rows')) & Node.DOCUMENT_POSITION_FOLLOWING)), 'Pager is below the queue');
+  await click('Next pending work'); await ready();
+  await row('pin:pending-exceptions').click();
+  const exceptions = detail.getByRole('group', { name: 'Offline exceptions', exact: true });
+  await exceptions.locator('summary').click();
+  const renderedExceptionIds = async () => (await exceptions.locator('p').allTextContents()).filter(text => text.startsWith('pending-native-')).map(text => text.split(':')[0]);
+  await until('first exception details render', async () => (await renderedExceptionIds()).length === 40);
+  assert.deepEqual(await renderedExceptionIds(), pinExceptions.slice(0, 40), 'First exception page shows wrong item identities');
+  await click('Next pin exceptions'); await ready();
+  assert.deepEqual(await renderedExceptionIds(), pinExceptions.slice(40), 'Next exception page repeats first-page details');
+  await click('Previous pin exceptions'); await ready();
+  assert.deepEqual(await renderedExceptionIds(), pinExceptions.slice(0, 40), 'Previous exception page does not restore first-page details');
+  await external('suspend', { value: true });
+  try {
+    await exceptions.getByRole('button', { name: 'Next pin exceptions', exact: true }).click();
+    await until('exception page request starts', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy') === 'true');
+    await row('pin:pending-exceptions-b').click();
+    await detail.getByRole('heading', { name: 'Second exceptional folder', exact: true }).waitFor();
+  } finally { await external('suspend', { value: false }); }
+  await ready();
+  if (!await exceptions.evaluate(node => node.open)) await exceptions.locator('summary').click();
+  await until('second pin exception details render', async () => (await renderedExceptionIds()).length === 40);
+  assert.deepEqual(await renderedExceptionIds(), secondPinExceptions.slice(0, 40), 'In-flight exception response replaced the newly selected pin details');
+  await exceptions.getByText('1–40 of 45', { exact: true }).waitFor();
+  assert(await exceptions.getByRole('button', { name: 'Previous pin exceptions', exact: true }).isDisabled(), 'New pin inherited the previous pin exception offset');
+  await exceptions.getByRole('button', { name: 'Next pin exceptions', exact: true }).click(); await ready();
+  assert.deepEqual(await renderedExceptionIds(), secondPinExceptions.slice(40), 'New pin Next does not show its actual second exception page');
+  await exceptions.getByText('41–45 of 45', { exact: true }).waitFor();
+  await click('Previous pending work'); await ready();
+  assert.equal(await row('pin:pending-exceptions-b').count(), 0, 'Retained pin target is not off-page');
+  await click('Overview');
+  await until('Overview health refresh settles', async () => await page.getByRole('button', { name: 'Refresh health', exact: true }).getAttribute('aria-busy') === 'false');
+  await external('suspend', { value: true });
+  try {
+    await navigate('alice', 'pin', 'pending-exceptions-b');
+    await detail.getByRole('heading', { name: 'Second exceptional folder', exact: true }).waitFor({ timeout: 1000 });
+    if (!await exceptions.evaluate(node => node.open)) await exceptions.locator('summary').click();
+    await exceptions.getByText('41–45 of 45', { exact: true }).waitFor({ timeout: 1000 });
+    assert.deepEqual(await renderedExceptionIds(), secondPinExceptions.slice(40), 'Disconnected target route lost the retained exception page identities');
+    assert.equal(await exceptions.getByRole('button', { name: 'Previous pin exceptions', exact: true }).count(), 1, 'Disconnected retained exception page lost Previous navigation');
+  } finally { await external('suspend', { value: false }); }
+  await ready();
+  if (!await exceptions.evaluate(node => node.open)) await exceptions.locator('summary').click();
+  await exceptions.getByText('41–45 of 45', { exact: true }).waitFor();
+  assert(await exceptions.getByRole('button', { name: 'Previous pin exceptions', exact: true }).isEnabled(), 'Retained second exception page has no Previous navigation after refresh settles');
+  if (!await row('upload:file').count()) { await click('Previous pending work'); await ready(); }
   await row('upload:file').click();
   await detail.getByText('Saved locally · not yet uploaded', { exact: true }).waitFor();
+  if (statusTimeout) {
+    await click('Next pending work'); await ready();
+    const beyondKey = await page.locator('[data-pending-row]').first().getAttribute('data-pending-key');
+    const beyondKind = beyondKey.slice(0, beyondKey.indexOf(':'));
+    const beyondId = beyondKey.slice(beyondKey.indexOf(':') + 1);
+    await row(beyondKey).click();
+    const beyondTitle = await detail.getByRole('heading').first().innerText();
+    await click('Previous pending work'); await ready();
+    await click('Overview');
+    await until('Overview health refresh settles', async () => await page.getByRole('button', { name: 'Refresh health', exact: true }).getAttribute('aria-busy') === 'false');
+    // Suspend only the isolated fixture daemon: real helper/IPC requests time
+    // out, without injecting a renderer error or touching the installed engine.
+    await external('suspend', { value: true });
+    try {
+      await click('Refresh health');
+      const connection = page.getByRole('alert', { name: 'Connection problem', exact: true });
+      await connection.getByRole('heading', { name: 'Saved health is stale', exact: true }).waitFor({ timeout: 7000 });
+      await click('Pending work');
+      await page.getByRole('heading', { name: 'Pending work', exact: true }).waitFor();
+      await row('name:bad').waitFor({ timeout: 1000 });
+      assert(await row('name:bad').isEnabled(), 'A timed-out refresh prevents inspecting a retained problem');
+      await row('name:bad').click();
+      await detail.getByRole('heading', { name: 'invalid/name', exact: true }).waitFor({ timeout: 1000 });
+      const saved = await page.getByRole('region', { name: 'Account pending work', exact: true }).innerText();
+      assert.match(saved, /saved.*stale|stale.*saved/i, 'Retained problems have no explicit stale provenance');
+      assert.match(saved, /Last read[\s\S]*Current account state is unknown/i, 'Retained problems lost their last successful read provenance');
+      assert.match(await connection.innerText(), /retry connection/i, 'Status timeout offers no safe retry');
+      assert.doesNotMatch(await connection.innerText(), /Error invoking remote method|response chunk length|deadline has elapsed/i, 'Raw IPC/Electron errors leak into the recovery surface');
+      assert.equal(await detail.getByRole('textbox').count(), 0, 'Stale details expose mutation inputs');
+      assert.equal(await detail.getByRole('button').count(), 0, 'Stale details expose mutation actions');
+      await ready();
+      await click('Next pending work');
+      await row(beyondKey).waitFor({ timeout: 1000 });
+      await row(beyondKey).click();
+      await detail.getByRole('heading', { name: beyondTitle, exact: true }).waitFor({ timeout: 1000 });
+      assert.match(await page.getByRole('region', { name: 'Account pending work', exact: true }).innerText(), /saved.*stale|stale.*saved/i, 'Cached next page lost stale provenance');
+      assert.match(await page.getByRole('region', { name: 'Account pending work', exact: true }).innerText(), /Last read[\s\S]*Current account state is unknown/i, 'Cached next page lost read provenance');
+      await navigate('alice', beyondKind, beyondId);
+      await detail.getByRole('heading', { name: beyondTitle, exact: true }).waitFor({ timeout: 1000 });
+      assert.equal(await row(beyondKey).getAttribute('aria-pressed'), 'true', 'Saved target beyond the first page was not selected');
+      await navigate('alice', 'name', 'never-read');
+      await page.getByRole('region', { name: 'Account pending work', exact: true }).getByText(/Requested detail has not been read for this account/).waitFor({ timeout: 1000 });
+      assert.equal(await detail.getByRole('heading', { name: beyondTitle, exact: true }).count(), 0, 'Never-read target borrowed unrelated details');
+      await navigate('bob', 'pending', null);
+      await page.getByRole('region', { name: 'Account pending work', exact: true }).getByText(/bob@example.test/).first().waitFor({ timeout: 1000 });
+      assert.equal(await page.locator('[data-pending-row]').count(), 0, 'Bob inherited Alice retained queue while disconnected');
+      await navigate('alice', beyondKind, beyondId);
+      await detail.getByRole('heading', { name: beyondTitle, exact: true }).waitFor({ timeout: 1000 });
+    } finally { await external('suspend', { value: false }); }
+    assert.deepEqual(retained(await external('snapshot')), retained(before), 'Timeout recovery mutated retained work');
+    assert.deepEqual(await external('remote'), remoteBefore, 'Timeout recovery mutated Drive');
+    await external('local-bytes');
+    await external('pending-name-repaired', { entry: beyondId });
+    await ready();
+    await click('Refresh pending work'); await ready();
+    await detail.getByText(/This record is no longer in current pending state/).waitFor();
+    await detail.getByRole('heading', { name: beyondTitle, exact: true }).waitFor();
+    assert.equal(await row(beyondKey).count(), 0, 'Repaired record remains in the current queue');
+    await click('Overview'); await click('Pending work'); await ready();
+    assert.equal(await row(beyondKey).count(), 0, 'Removed record reappears from a retained queue page');
+    console.log('PASS ' + backend + ': retained problems remain inspectable after a real daemon status timeout, with saved provenance, beyond-page targets, account isolation, refreshed disappearance and actionable sanitized recovery.');
+    return;
+  }
   const support = detail.getByRole('group', { name: 'Pending item support', exact: true });
   assert.equal(await support.locator('p').count(), 0, 'Collapsed support eagerly renders details');
   await support.locator('summary').click();
@@ -41,15 +156,19 @@ module.exports = async ({ page, external, until, backend }) => {
   assert.equal(await page.getByRole('dialog').count(), 0);
   assert.equal(await page.evaluate(() => ['recover', 'reviewConflict', 'resolveConflict', 'reviewTypedConflict', 'resolveTypedConflict'].filter(key => key in window.syncjetty).length), 0, 'Preload still exposes file mutation APIs');
   await external('suspend', { value: true });
-  await row('upload:file').click();
-  assert.equal(await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy'), 'false', 'Selecting loaded row fetches details');
-  await click('Refresh pending work');
-  await until('pending refresh starts', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).isDisabled());
-  assert.equal(await row('upload:file').getAttribute('aria-pressed'), 'true');
-  assert(await page.getByRole('button', { name: 'Next pending work', exact: true }).isDisabled());
-  await external('suspend', { value: false }); await ready();
+  try {
+    await row('upload:file').click();
+    assert.equal(await page.getByRole('button', { name: 'Refresh pending work', exact: true }).getAttribute('aria-busy'), 'false', 'Selecting loaded row fetches details');
+    await click('Refresh pending work');
+    await until('pending refresh starts', async () => await page.getByRole('button', { name: 'Refresh pending work', exact: true }).isDisabled());
+    assert.equal(await row('upload:file').getAttribute('aria-pressed'), 'true');
+    assert(await page.getByRole('button', { name: 'Next pending work', exact: true }).isDisabled());
+    assert(await row('name:bad').isEnabled(), 'In-flight refresh disables saved inspection');
+    await row('name:bad').click();
+    await detail.getByRole('heading', { name: 'invalid/name', exact: true }).waitFor({ timeout: 1000 });
+  } finally { await external('suspend', { value: false }); }
+  await ready();
   const after = await external('snapshot');
-  const retained = state => state.accounts.map(account => ({ id: account.identity.id, uploads: account.uploads, conflicts: account.conflicts, pins: account.pins, namespace_changes: account.namespace_changes, paused: account.paused, work_offline: account.work_offline }));
   assert.deepEqual(retained(after), retained(before), 'Status inspection mutated retained work');
   assert.deepEqual(await external('remote'), remoteBefore, 'Status inspection mutated Drive');
   await click('All accounts');

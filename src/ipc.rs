@@ -16,8 +16,16 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Serialize, Deserialize)]
 enum Response {
     Ok(Snapshot),
+    Health(serde_json::Value),
     Error(String),
 }
+
+#[derive(Serialize, Deserialize)]
+enum HealthRequest { Health }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request { Command(Command), Health(HealthRequest) }
 
 fn uid() -> Result<u32> {
     Ok(fs::metadata("/proc/self").context("Cannot determine current Linux user")?.uid())
@@ -153,7 +161,21 @@ impl Client {
         write_frame(&mut stream, &command).await?;
         match read_response(&mut stream, lifecycle).await? {
             Response::Ok(snapshot) => Ok(snapshot),
+            Response::Health(_) => bail!("Unexpected health response to daemon command"),
             Response::Error(error) => bail!("{error}"),
+        }
+    }
+
+    /// A bounded health projection, never a full inventory or filesystem scan.
+    pub async fn health(&self) -> Result<serde_json::Value> {
+        let mut stream = timeout(IO_TIMEOUT, UnixStream::connect(&self.socket)).await
+            .context("Timed out connecting to Syncjetty daemon")??;
+        ensure!(stream.peer_cred()?.uid() == uid()?, "Refusing a daemon owned by another user");
+        write_frame(&mut stream, &HealthRequest::Health).await?;
+        match read_response(&mut stream, false).await? {
+            Response::Health(health) => Ok(health),
+            Response::Error(error) => bail!("{error}"),
+            Response::Ok(_) => bail!("Unexpected inventory response to daemon health request"),
         }
     }
 
@@ -251,8 +273,12 @@ impl Daemon {
                     let notifications = notifications.clone();
                     clients.spawn(async move {
                         let _permit = permit;
-                        let result: Result<Snapshot> = async {
-                            let command: Command = serde_json::from_slice(&read_frame(&mut stream).await?)?;
+                        let result: Result<Response> = async {
+                            let request: Request = serde_json::from_slice(&read_frame(&mut stream).await?)?;
+                            let command = match request {
+                                Request::Health(HealthRequest::Health) => return Ok(Response::Health(engine.health().await?)),
+                                Request::Command(command) => command,
+                            };
                             // Never cancel an admitted lifecycle request at the
                             // control timeout; its response says whether it stopped.
                             if matches!(command, Command::Quit) {
@@ -260,14 +286,14 @@ impl Daemon {
                                 // A refused Quit leaves delivery running.
                                 let mut service = notifications.lock().await;
                                 if let Some(service) = service.take() { service.stop().await; }
-                                Ok(snapshot)
+                                Ok(Response::Ok(snapshot))
                             } else if matches!(command, Command::Cancel | Command::CancelAuthorization { .. } | Command::CancelAuthorizationAttempt { .. } | Command::ReviewDisconnect { .. } | Command::ExportDisconnect { .. } | Command::Disconnect { .. }) {
-                                engine.command(command).await
+                                engine.command(command).await.map(Response::Ok)
                             }
-                            else { timeout(IO_TIMEOUT, engine.command(command)).await.context("Daemon command timed out")? }
+                            else { timeout(IO_TIMEOUT, engine.command(command)).await.context("Daemon command timed out")?.map(Response::Ok) }
                         }.await;
                         let response = match result {
-                            Ok(snapshot) => Response::Ok(snapshot),
+                            Ok(response) => response,
                             Err(error) => Response::Error(format!("{error:#}")),
                         };
                         // A failed write may have sent a partial chunk; close rather

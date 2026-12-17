@@ -1,5 +1,5 @@
 //! Daemon-owned desktop delivery. The journal tracks delivery, never resolution.
-use crate::{Command, Engine, Snapshot, UploadState, PinState, ContentState, MountState};
+use crate::{Engine, Snapshot, UploadState, PinState, ContentState, MountState};
 use glib::variant::ToVariant;
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, process::Stdio, time::{Duration, Instant}};
@@ -146,8 +146,8 @@ impl Service {
                                 if let Some((id, action)) = value.get::<(u32, String)>() {
                                     if action != "review" && action != "default" { return; }
                                     let Some(problem) = routes.borrow().get(&id).cloned() else { return; };
-                                    let current = runtime.block_on(engine.command(Command::Snapshot));
-                                    if !current.is_ok_and(|s| s.notifications.problems.iter().any(|p| p.key == problem.key)) {
+                                    let current = runtime.block_on(engine.notification_snapshot());
+                                    if !current.problems.iter().any(|p| p.key == problem.key) {
                                         action_failure.set(true);
                                         let _ = runtime.block_on(engine.notification_delivery(None, Outcome::Pending, "Notification review is no longer available or the account is disconnected. Open Syncjetty workspace, refresh All accounts and inspect current pending work. No resolution was executed."));
                                         return;
@@ -160,7 +160,7 @@ impl Service {
                             }));
                         }
                     }
-                    let snapshot = match runtime.block_on(engine.command(Command::Snapshot)) { Ok(s) => s, Err(_) => break };
+                    let notifications = runtime.block_on(engine.notification_snapshot());
                     let mut status = "Desktop notifications unavailable. Problems remain pending; open settings or the TUI.".to_owned();
                     if let Some(bus) = &connection {
                         if let Ok(value) = call(bus, "GetCapabilities", None, &stop) {
@@ -168,19 +168,19 @@ impl Service {
                                 if stop.is_cancelled() { break; }
                                 let owner = bus.call_sync(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", Some(&(DEST,).to_variant()), None, gio::DBusCallFlags::NONE, 2000, Some(&stop)).ok().and_then(|v| v.get::<(String,)>()).map(|v| v.0);
                                 routes.borrow_mut().retain(|_, p| p.server_owner == owner);
-                                for problem in &snapshot.notifications.problems {
+                                for problem in &notifications.problems {
                                     if problem.server_owner == owner { if let Some(id) = problem.native_id { routes.borrow_mut().insert(id, problem.clone()); } }
                                 }
                                 let actions = capabilities.iter().any(|c| c == "actions");
                                 status = if actions { "Desktop notification service available; delivery acknowledgement is not proof of display or recovery." } else { "Desktop notification service has no actions. Open syncjetty settings or the TUI to review pending problems." }.into();
                                 // Clear only obsolete desktop messages, never engine work.
-                                let obsolete: Vec<_> = routes.borrow().iter().filter(|(_, p)| !snapshot.notifications.problems.iter().any(|current| current.key == p.key)).map(|(id, _)| *id).collect();
+                                let obsolete: Vec<_> = routes.borrow().iter().filter(|(_, p)| !notifications.problems.iter().any(|current| current.key == p.key)).map(|(id, _)| *id).collect();
                                 for id in obsolete {
                                     if stop.is_cancelled() { break; }
                                     let _ = call(bus, "CloseNotification", Some(&(id,).to_variant()), &stop);
                                     routes.borrow_mut().remove(&id);
                                 }
-                                for problem in &snapshot.notifications.problems {
+                                for problem in &notifications.problems {
                                     if stop.is_cancelled() { break; }
                                     if problem.outcome != Outcome::Pending { continue; }
                                     // Commit the attempt first. A crash or uncertain reply
@@ -198,7 +198,7 @@ impl Service {
                                     }
                                 }
                             }
-                                if snapshot.notifications.problems.iter().any(|p| matches!(p.outcome, Outcome::Attempted | Outcome::Uncertain)) {
+                                if notifications.problems.iter().any(|p| matches!(p.outcome, Outcome::Attempted | Outcome::Uncertain)) {
                                     status = "One or more desktop deliveries failed or are uncertain (including interrupted attempts). No display is claimed; review pending problems in settings/TUI.".into();
                                 }
                         }

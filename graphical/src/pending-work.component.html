@@ -32,7 +32,7 @@
         </nav>
         <div class="pending-rows" role="group" aria-label="Select pending work">
           @for (item of current.rows; track key(item.target); let index = $index) {
-            <button mat-button data-pending-row [disabled]="transitioning()" [attr.data-pending-key]="key(item.target)" [attr.aria-pressed]="!!target() && key(target()!) === key(item.target)" (click)="select(item)" (keydown)="keyboard($event, index)">
+            <button mat-button data-pending-row [attr.data-pending-key]="key(item.target)" [attr.aria-pressed]="!!target() && key(target()!) === key(item.target)" (click)="select(item)" (keydown)="keyboard($event, index)">
               <span class="pending-row-content"><strong>{{ title(item) }}</strong><span>{{ categoryLabel(item) }} · {{ item.state }}</span></span>
             </button>
           }
@@ -45,6 +45,7 @@
         @for (item of selectedItems(); track key(item.target)) {
           <h2 id="pending-detail-heading" tabindex="-1">{{ title(item) }}</h2>
           <p>Account: {{ identity().name }} · {{ identity().email }}</p>
+          @if (detailFetchedAt(); as time) { <p class="supporting">Last read {{ time | date:'medium' }}. Saved metadata is read-only, not proof of current cloud state or completion.</p> }
           <p role="status">{{ categoryLabel(item) }} selected · {{ item.state }}</p>
           <dl>
             <dt>Location / last-known path</dt><dd>{{ item.path }}</dd>
@@ -65,7 +66,7 @@
             @if (disclosureOpen('support')) {
             <p>Account ID: {{ identity().id }} · Item ID: {{ item.target.id }} · {{ item.target.kind }}</p>
             <p>{{ item.requested }}</p><p>{{ item.retained }}</p>
-            @if (fetchedAt(); as time) { <p>Last read {{ time | date:'medium' }}. Saved metadata is not a content preview or proof that all cloud work completed.</p> }
+            @if (detailFetchedAt(); as time) { <p>Last read {{ time | date:'medium' }}. Saved metadata is not a content preview or proof that all cloud work completed.</p> }
             <p>Arrow keys, Home and End select queue rows. Selection and inspection apply no recovery.</p>
             }
           </details>

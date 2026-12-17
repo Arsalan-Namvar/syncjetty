@@ -105,8 +105,12 @@ impl Engine {
     }
 
     pub(super) fn refresh_cache_usage(&self, state: &mut State) -> Result<()> {
+        self.refresh_cache_snapshot(&mut state.snapshot)
+    }
+
+    pub(super) fn refresh_cache_snapshot(&self, snapshot: &mut Snapshot) -> Result<()> {
         let opened = self.opened_cache_inodes()?;
-        for account in &mut state.snapshot.accounts {
+        for account in &mut snapshot.accounts {
             let mut usage = CacheUsage::default();
             for copy in self.copies(account, &opened)? {
                 if copy.protected { usage.protected_bytes = usage.protected_bytes.saturating_add(copy.bytes); }

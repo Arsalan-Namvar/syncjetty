@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 const path = require('node:path');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const assert = require('node:assert/strict');
 const engine = process.env.SYNCJETTY_ENGINE;
@@ -255,8 +256,55 @@ let appProcess;
     await skip.focus();
     await page.keyboard.press('Enter');
     await until('skip link focuses workspace', () => page.locator('#workspace-heading').evaluate(node => node === document.activeElement));
-    if (process.argv.includes('--pending-work')) {
-      await require('./pending-acceptance.cjs')({ page, app, external, until, root, backend, ...surface });
+    if (process.argv.includes('--pending-work') || process.argv.includes('--status-timeout')) {
+      let routeSerial = 0;
+      await require('./pending-acceptance.cjs')({ page, external, until, root, backend, ...surface,
+        navigate: async (accountId, problem, entryId) => {
+          const receipt = path.join(env.XDG_RUNTIME_DIR, 'syncjetty-route-' + process.pid + '-' + ++routeSerial + '.sock');
+          const connections = new Set();
+          const server = net.createServer();
+          let child;
+          let timer;
+          try {
+            await new Promise((resolve, reject) => {
+              server.once('error', reject);
+              server.listen(receipt, resolve);
+            });
+            await new Promise((resolve, reject) => {
+              timer = setTimeout(() => reject(new Error('Targeted Settings route acknowledgment timed out')), 15000);
+              server.on('error', reject);
+              server.on('connection', connection => {
+                connections.add(connection);
+                let response = '';
+                connection.setEncoding('utf8');
+                connection.on('error', reject);
+                connection.on('data', chunk => {
+                  response += chunk;
+                  if (response.length > 12000) reject(new Error('Targeted Settings route acknowledgment too large'));
+                });
+                connection.on('end', () => {
+                  if (response === 'ok') resolve();
+                  else reject(new Error('Targeted Settings route failed: ' + response));
+                });
+              });
+              const args = [__dirname, '--engine', engine, '--account', accountId, '--problem', problem,
+                '--route-receipt', receipt, '--ozone-platform=' + backend];
+              if (entryId) args.push('--entry', entryId);
+              child = spawn(require('electron'), args, { env, stdio: 'ignore' });
+              child.once('error', reject);
+              child.once('exit', code => {
+                if (code !== 0) reject(new Error('Targeted Settings launch failed: ' + code));
+              });
+            });
+          } finally {
+            clearTimeout(timer);
+            if (child && child.exitCode === null) child.kill();
+            for (const connection of connections) connection.destroy();
+            await new Promise(resolve => server.close(resolve));
+            fs.rmSync(receipt, { force: true });
+          }
+        },
+        statusTimeout: process.argv.includes('--status-timeout') });
       return;
     }
     await external('connect', { id: 'alice', namespace: true });

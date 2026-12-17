@@ -784,7 +784,6 @@ async fn target_only_move_revokes_shortcut_descendants_but_preserves_accepted_sa
     }
     let remote = cloud.items.lock().unwrap().clone();
     engine.command(Command::SetOffline { account_id: "account-a".into(), offline: false }).await.unwrap();
-    engine.command(Command::Browse { account_id: "account-a".into(), folder_id: "root-a".into(), more: false }).await.unwrap();
     let snapshot = support::settled(&engine).await;
     assert!(snapshot.search_filenames("child-exact").entries.iter().all(|entry| !entry.can_open && !entry.can_reveal && !entry.can_pin), "target-only changes must revoke descendant search actions");
     assert!(snapshot.search_filenames("clean-external-descendant").entries.is_empty(), "clean external descendants must leave usable inventory");

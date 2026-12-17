@@ -411,6 +411,7 @@ impl Engine {
         let _work = self.admit_account_work(account_id)?;
         // FUSE consumes a complete namespace, unlike the UI's paginated metadata view.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut retried = false;
         loop {
             anyhow::ensure!(tokio::time::Instant::now() < deadline, "Directory discovery timed out; retry when online");
             let state = self.0.state.lock().await;
@@ -420,13 +421,22 @@ impl Engine {
                 return Err(std::io::Error::from_raw_os_error(libc::ENETDOWN).into());
             }
             if !listing.is_some_and(Listing::namespace_available) && account.needs_reconnect { return Err(ProviderError::Unauthorized.into()); }
+            if !listing.is_some_and(Listing::namespace_available) && account.listings.iter().any(|l| l.state == Discovery::Loading) {
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                continue;
+            }
             let more = match listing {
                 Some(listing) if listing.namespace_available() => {
                     return Ok(listing.entries.iter().filter(|entry| account.entry_hold(listing, entry).is_none() && !namespace::hidden(account, &entry.id)).cloned().collect());
                 },
                 Some(listing) if listing.state == Discovery::Loading => { drop(state); tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue; }
-                Some(listing) if matches!(listing.state, Discovery::Failed(_)) => bail!("Directory unavailable; retry discovery in the TUI"),
-                Some(listing) if listing.state == Discovery::Partial && listing.next_page.is_none() && !listing.replay_pending => bail!("Incomplete directory discovery; no namespace can be safely exposed"),
+                Some(listing) if matches!(listing.state, Discovery::Failed(_))
+                    || (listing.state == Discovery::Partial && listing.next_page.is_none() && !listing.replay_pending) => {
+                    anyhow::ensure!(!retried, "Directory discovery remains incomplete; no namespace can be safely exposed");
+                    retried = true;
+                    false
+                },
                 Some(listing) => listing.next_page.is_some() || listing.replay_pending,
                 None => false,
             };
@@ -439,7 +449,7 @@ impl Engine {
         let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         let lock = self.0.content.lock().unwrap().entry((account_id.to_owned(), entry_id.to_owned())).or_default().clone();
         let _content = lock.lock().await;
-        let result = self.download_content(account_id, entry_id).await;
+        let result = self.download_content(account_id, entry_id).await.map(|(file, _)| file);
         match result {
             Ok(file) => Ok(file),
             Err(error) => {
@@ -457,9 +467,9 @@ impl Engine {
             }
         }
     }
-    pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
-        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
-        let (entry, remote_entry, cached, held) = {
+    pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<(fs::File, Option<(Entry, RemoteFile)>)> {
+        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok((file, None)); }
+        let (mut entry, mut remote_entry, cached, held) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
             let entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|entry| entry.id == entry_id).context("File not discovered in this account")?.clone();
@@ -480,17 +490,47 @@ impl Engine {
         };
         let key = cache::content_key(account_id, &entry);
         let complete = self.0.cache.join(&key);
-        let partial = self.0.cache.join(format!("{key}.partial"));
         if cached {
             if let Ok(file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&complete) {
                 if file.metadata()?.len() == entry.size.as_deref().context("Missing file size")?.parse::<u64>()? {
                     self.touch_cache(account_id, &complete).await?;
-                    return Ok(file);
+                    return Ok((file, None));
                 }
             }
         }
         anyhow::ensure!(!held, "Entry scope is held; cloud contents withheld, accepted local work retained");
         self.network_available(account_id).await?;
+        let credentials = self.write_credentials(account_id).await?;
+        let current = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_entry.id)).await?;
+        self.require_my_drive_entry(account_id, &credentials, &current.entry).await?;
+        {
+            let mut state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id).context("Account unavailable")?;
+            let changed = entry != current.entry;
+            if changed {
+                discovery::apply_observations(account, vec![MetadataChange { id: current.entry.id.clone(), removed: false, entry: Some(current.entry.clone()) }], &HashSet::new());
+                // Shortcut targets need not have a browsed parent listing; use
+                // the same local-save reconciliation as ordinary discovery.
+                let mut target = current.entry.clone();
+                discovery::reconcile_observed_entry(account, &mut target);
+                if let Some(known) = account.shortcut_targets.iter_mut().find(|known| known.id == entry_id) {
+                    *known = target;
+                }
+            }
+            entry = account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).find(|known| known.id == entry_id).context("File no longer discovered")?.clone();
+            if let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|known| known.id == entry_id)) {
+                anyhow::ensure!(account.entry_hold(listing, &entry).is_none(), "Updated file name or access is held; contents withheld");
+            }
+            if changed { state.persist()?; }
+        }
+        // The open consumes this fresh version, not the version seen when the
+        // directory was first browsed. Local saves still take precedence.
+        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok((file, None)); }
+        remote_entry = current.entry.clone();
+        anyhow::ensure!(discovery::same_content(&entry, &remote_entry), "File changed locally during discovery; retry");
+        let key = cache::content_key(account_id, &entry);
+        let complete = self.0.cache.join(&key);
+        let partial = self.0.cache.join(format!("{key}.partial"));
         let expected = entry.size.as_deref().context("Missing file size")?.parse::<u64>()?;
         let _reservation = self.reserve_space(account_id, entry_id, expected, true).await?;
         {
@@ -508,9 +548,6 @@ impl Engine {
         }
         let _ = fs::remove_file(&partial);
         let result = async {
-            let credentials = self.write_credentials(account_id).await?;
-            let current = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_entry.id)).await?;
-            self.require_my_drive_entry(account_id, &credentials, &current.entry).await?;
             self.provider_call(account_id, self.0.dependencies.drive.download(&credentials, &remote_entry, &partial)).await?;
             let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&partial)?;
             let bytes = file.metadata()?.len();
@@ -529,26 +566,19 @@ impl Engine {
             state.persist()?;
             drop(state);
             self.touch_cache(account_id, &complete).await?;
-            // Only bind an inspection to the exact downloaded metadata version and
-            // real identity; a newer inspection must not become this copy's baseline.
-            // Failure to inspect never invalidates a completed read.
-            if let Ok(remote) = self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &remote_entry.id)).await {
-                if same_upload_metadata(&remote.entry, &remote_entry)
-                    && remote.entry.version == remote_entry.version
-                    && remote.entry.content_revision == remote_entry.content_revision {
-                    let mut state = self.0.state.lock().await;
-                    if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
-                        if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|known| known == &entry)
-                            && remote_entry_id(account, entry_id) == Some(remote_entry.id.as_str())
-                            && entry.parents.iter().zip(&remote_entry.parents).all(|(local, remote)| remote_entry_id(account, local) == Some(remote.as_str())) {
-                            account.remote_files.retain(|known| known.entry.id != remote_entry.id);
-                            account.remote_files.push(remote);
-                            state.persist()?;
-                        }
-                    }
+            // download verified this exact inspected version before and after the
+            // transfer. Reuse its write baseline instead of another network call.
+            let mut state = self.0.state.lock().await;
+            if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
+                if account.listings.iter().flat_map(|listing| &listing.entries).chain(&account.shortcut_targets).any(|known| known == &entry)
+                    && remote_entry_id(account, entry_id) == Some(remote_entry.id.as_str())
+                    && entry.parents.iter().zip(&remote_entry.parents).all(|(local, remote)| remote_entry_id(account, local) == Some(remote.as_str())) {
+                    account.remote_files.retain(|known| known.entry.id != remote_entry.id);
+                    account.remote_files.push(current.clone());
+                    state.persist()?;
                 }
             }
-            Ok::<_, anyhow::Error>(file)
+            Ok::<_, anyhow::Error>((file, Some((entry, current))))
         }.await;
         if let Err(error) = &result {
             let _ = fs::remove_file(&partial);
@@ -720,5 +750,121 @@ impl Engine {
         anyhow::ensure!(verified.dev() == metadata.dev() && verified.ino() == metadata.ino(), "Mounted browser link changed while opening; retry");
         self.open_native_document(&account_id, &id).await
         })
+    }
+}
+
+#[cfg(test)]
+mod cold_read_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::{io::Read, sync::atomic::{AtomicUsize, Ordering}};
+
+    struct Vault;
+    impl CredentialStore for Vault {
+        fn load(&self, _: &str) -> Result<Credentials> { Ok(Credentials { access_token: "test".into(), refresh_token: "test".into() }) }
+        fn save(&self, _: &str, _: &Credentials) -> Result<()> { Ok(()) }
+        fn remove(&self, _: &str) -> Result<()> { unreachable!() }
+    }
+
+    #[derive(Default)]
+    struct Cloud { transfers: AtomicUsize, listings: AtomicUsize, editable_inspections: AtomicUsize }
+    fn entry(id: &str, version: &str) -> Entry {
+        Entry { id: id.into(), name: id.into(), mime_type: if id == "root" { "application/vnd.google-apps.folder" } else { "text/plain" }.into(),
+            parents: if id == "root" { vec![] } else { vec!["root".into()] }, size: Some(if version == "1" { "100" } else { "6" }.into()),
+            version: Some(version.into()), content_revision: None, modified_time: None, access: None, shortcut: None }
+    }
+    #[async_trait]
+    impl Drive for Cloud {
+        async fn authorize(&self, _: CancellationToken) -> Result<(Identity, Credentials), ProviderError> {
+            Ok((Identity { id: "account".into(), root_id: "root".into(), email: "test@example.test".into(), name: "Test".into() }, Vault.load("account").unwrap()))
+        }
+        async fn refresh(&self, c: &Credentials) -> Result<Credentials, ProviderError> { Ok(c.clone()) }
+        async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> { assert_eq!(folder, "root"); Ok(()) }
+        async fn list(&self, _: &Credentials, _: &str, _: Option<&str>) -> Result<Page, ProviderError> {
+            self.listings.fetch_add(1, Ordering::SeqCst);
+            Ok(Page { entries: vec![entry("file", "1"), entry("editable", "1")], next_page: None, incomplete: false })
+        }
+        async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("start".into()) }
+        async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("end".into()) }) }
+        async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
+            let version = if id == "editable" && self.editable_inspections.fetch_add(1, Ordering::SeqCst) == 0 { "1" } else { "2" };
+            Ok(RemoteFile { entry: entry(id, version), revision: format!("etag-{version}"), can_edit: true, can_add_children: id == "root" })
+        }
+        async fn download(&self, _: &Credentials, file: &Entry, path: &Path) -> Result<(), ProviderError> {
+            assert_eq!(file.version.as_deref(), Some("2"), "cold read must use fresh metadata");
+            self.transfers.fetch_add(1, Ordering::SeqCst);
+            fs::write(path, b"latest").unwrap(); Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unpinned_cold_read_refreshes_metadata_and_retries_unverified_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let cloud = Arc::new(Cloud::default());
+        let engine = Engine::open(&temp.path().join("state.sqlite"), Dependencies { drive: cloud.clone(), credentials: Arc::new(Vault) }).unwrap();
+        engine.command(Command::Connect { reconnect: None }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let snapshot = engine.command(Command::Snapshot).await.unwrap();
+                if !snapshot.authorizing && !snapshot.accounts.is_empty() { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        {
+            let mut state = engine.0.state.lock().await;
+            let account = &mut state.snapshot.accounts[0];
+            account.activated = true;
+            account.mount_path = temp.path().join("unused-mount");
+            fs::create_dir(&account.mount_path).unwrap();
+            let metadata = fs::metadata(&account.mount_path).unwrap();
+            account.mount_identity = Some((metadata.dev(), metadata.ino()));
+            state.persist().unwrap();
+        }
+        engine.command(Command::Browse { account_id: "account".into(), folder_id: "root".into(), more: false }).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let mut state = engine.0.state.lock().await;
+                if state.snapshot.accounts.first().is_some_and(|account| !account.checking && !account.listings.is_empty() && account.listings.iter().all(|listing| listing.state == Discovery::Complete)) {
+                    let listing = &mut state.snapshot.accounts[0].listings[0];
+                    listing.state = Discovery::Failed("Temporary directory failure".into());
+                    listing.namespace_verified = false;
+                    state.persist().unwrap();
+                    break;
+                }
+                drop(state);
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let before = cloud.listings.load(Ordering::SeqCst);
+        let entries = engine.filesystem_listing("account", "root").await.unwrap();
+        assert_eq!(entries[0].version.as_deref(), Some("1"));
+        assert!(cloud.listings.load(Ordering::SeqCst) > before, "failed unverified directory must retry online");
+        for _ in 0..2 {
+            let mut file = engine.filesystem_content("account", "file").await.unwrap();
+            let mut bytes = Vec::new(); file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"latest");
+        }
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(snapshot.accounts[0].pins.is_empty());
+        assert_eq!(cloud.transfers.load(Ordering::SeqCst), 1, "cached repeat opens must not transfer again");
+        let mut writable = engine.filesystem_writable("account", "editable").await.unwrap();
+        let mut bytes = Vec::new(); writable.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"latest");
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        let upload = snapshot.accounts[0].uploads.iter().find(|upload| upload.entry_id == "editable").unwrap();
+        assert_eq!(upload.entry.version.as_deref(), Some("2"));
+        assert_eq!(upload.baseline.as_ref().unwrap().revision, "etag-2", "saving freshly downloaded bytes must not manufacture a stale-baseline conflict");
+        assert_eq!(cloud.editable_inspections.load(Ordering::SeqCst), 2);
+        {
+            let mut state = engine.0.state.lock().await;
+            let account = &mut state.snapshot.accounts[0];
+            discovery::apply_observations(account, vec![MetadataChange { id: "editable".into(), removed: false, entry: Some(entry("editable", "3")) }], &HashSet::new());
+            state.persist().unwrap();
+        }
+        engine.filesystem_write("account", "editable", &writable, 0, b"edited", None).await.unwrap();
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        let upload = snapshot.accounts[0].uploads.iter().find(|upload| upload.entry_id == "editable").unwrap();
+        assert_eq!(upload.baseline.as_ref().unwrap().revision, "etag-2", "later discovery cannot authorize overwriting bytes that were never downloaded");
+        assert!(engine.shutdown().await);
     }
 }

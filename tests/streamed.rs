@@ -25,7 +25,7 @@ impl CredentialStore for Vault {
     }
 }
 #[derive(Default)]
-struct DriveFixture { transfers: AtomicUsize, interrupted: std::sync::atomic::AtomicBool, offline: std::sync::atomic::AtomicBool, authorizations: AtomicUsize }
+struct DriveFixture { transfers: AtomicUsize, interrupted: std::sync::atomic::AtomicBool, offline: std::sync::atomic::AtomicBool, authorizations: AtomicUsize, changed: std::sync::atomic::AtomicBool, fail_folder_once: std::sync::atomic::AtomicBool }
 #[async_trait]
 impl Drive for DriveFixture {
     async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> {
@@ -43,7 +43,7 @@ impl Drive for DriveFixture {
     async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("baseline".into()) }
     async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("complete".into()) }) }
     async fn list(&self, _: &Credentials, folder: &str, page: Option<&str>) -> Result<Page, ProviderError> {
-        if self.offline.load(Ordering::SeqCst) { return Err(ProviderError::Unavailable); }
+        if self.offline.load(Ordering::SeqCst) || (folder == "folder" && self.fail_folder_once.swap(false, Ordering::SeqCst)) { return Err(ProviderError::Unavailable); }
         let names = if folder == "folder" { vec![("nested", "nested.bin")] } else if page.is_none() { vec![("folder", "Folder"), ("first", "duplicate"), ("bad", "../unsafe"), ("file", "exact.bin")] } else { vec![("second", "duplicate"), ("denied", "denied.bin"), ("broken", "broken.bin")] };
         Ok(Page { entries: names.into_iter().map(|(id, name)| Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: if id == "folder" { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: vec![folder.into()], modified_time: None, size: Some(CONTENT.len().to_string()), version: Some("1".into()), content_revision: None, access: None }).collect(), next_page: (folder == "root" && page.is_none()).then(|| "next".into()), incomplete: false })
     }
@@ -58,13 +58,18 @@ impl Drive for DriveFixture {
             _ => return Err(ProviderError::NotFound),
         };
         Ok(RemoteFile {
-            entry: Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| CONTENT.len().to_string()), version: Some("1".into()), content_revision: None, access: None },
+            entry: Entry { shortcut: None, id: id.into(), name: name.into(), mime_type: if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" }.into(), parents: if parent.is_empty() { vec![] } else { vec![parent.into()] }, modified_time: None, size: (!folder).then(|| if id == "file" && self.changed.load(Ordering::SeqCst) { "13".into() } else { CONTENT.len().to_string() }), version: Some(if id == "file" && self.changed.load(Ordering::SeqCst) { "2" } else { "1" }.into()), content_revision: None, access: None },
             revision: "etag-1".into(), can_edit: true, can_add_children: true,
         })
     }
     async fn download(&self, credentials: &Credentials, entry: &Entry, destination: &std::path::Path) -> Result<(), ProviderError> {
         assert_eq!(credentials.access_token, "account");
         self.transfers.fetch_add(1, Ordering::SeqCst);
+        if entry.id == "file" && self.changed.load(Ordering::SeqCst) {
+            if entry.version.as_deref() != Some("2") { return Err(ProviderError::Conflict); }
+            tokio::fs::write(destination, b"latest config").await.unwrap();
+            return Ok(());
+        }
         if entry.id == "denied" { return Err(ProviderError::Configuration("Permission denied; owner disabled downloading".into())); }
         if entry.id == "broken" && !self.interrupted.swap(true, Ordering::SeqCst) {
             tokio::fs::write(destination, b"partial").await.unwrap();
@@ -158,6 +163,32 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     assert_eq!(read(mount.join("broken.bin")).await.unwrap(), CONTENT);
     assert!(restarted.shutdown().await);
     assert!(std::fs::read_dir(mount).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpinned_cold_open_refreshes_stale_content_without_manual_browse() {
+    if std::env::var_os("SYNCJETTY_SKIP_FUSE").is_some() { return; }
+    let temp = tempfile::tempdir().unwrap();
+    let drive = Arc::new(DriveFixture::default());
+    let engine = Engine::open(&temp.path().join("state.sqlite"), Dependencies { drive: drive.clone(), credentials: Arc::new(Vault::default()) }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap(); support::settled(&engine).await;
+    let mount = temp.path().join("drive");
+    engine.command(Command::Activate { account_id: "account".into(), mount_path: mount.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    mount_ready(&engine).await;
+    // Discover the old version without downloading it, then edit on Drive.
+    tokio::task::spawn_blocking({ let mount = mount.clone(); move || std::fs::metadata(mount.join("exact.bin")).unwrap() }).await.unwrap();
+    drive.changed.store(true, Ordering::SeqCst);
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), b"latest config");
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), b"latest config");
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(snapshot.accounts[0].pins.is_empty(), "online reads must not require pinning");
+    assert_eq!(drive.transfers.load(Ordering::SeqCst), 1, "repeat opens reuse verified contents without downloading unrelated files");
+    drive.fail_folder_once.store(true, Ordering::SeqCst);
+    engine.command(Command::Browse { account_id: "account".into(), folder_id: "folder".into(), more: false }).await.unwrap();
+    let failed = support::settled(&engine).await;
+    assert!(failed.accounts[0].listings.iter().any(|listing| listing.folder_id == "folder" && matches!(listing.state, Discovery::Failed(_))));
+    assert_eq!(read(mount.join("Folder/nested.bin")).await.unwrap(), CONTENT, "opening a previously failed directory retries discovery online");
+    assert!(engine.shutdown().await);
 }
 
 #[tokio::test]

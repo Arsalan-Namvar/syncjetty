@@ -178,7 +178,25 @@ def public_snapshot(raw):
                 remote_file(copy["completed"])
 
     fields(snapshot, ("accounts", "authorizing", "notice", "notifications"),
-           ("disconnect_reviews", "disconnect_removals", "drive_presentation_error", "drive_unmount_errors"))
+           ("disconnect_reviews", "disconnect_removals", "drive_presentation_error", "drive_unmount_errors",
+            "authorization_operation", "authorization_reservation", "authorization_outcomes", "current_download_error"))
+    for key in ("authorization_operation", "authorization_reservation"):
+        operation = snapshot.get(key)
+        if operation is not None:
+            fields(operation, ("id", "reconnect"))
+            text(operation["id"])
+            text(operation["reconnect"], nullable=True)
+    for outcome in sequence(snapshot.get("authorization_outcomes", [])):
+        fields(outcome, ("operation_id", "account_id"), ("notice",))
+        text(outcome["operation_id"])
+        text(outcome["account_id"], nullable=True)
+        text(outcome.get("notice"), nullable=True)
+    download_error = snapshot.get("current_download_error")
+    if download_error is not None:
+        if len(sequence(download_error)) != 3:
+            raise ValueError("invalid public download error identity")
+        for value in download_error:
+            text(value)
     text(snapshot.get("drive_presentation_error"), nullable=True)
     unmount_errors = snapshot.get("drive_unmount_errors", {})
     if not isinstance(unmount_errors, dict):
@@ -236,7 +254,7 @@ def public_snapshot(raw):
         boolean(removal["credentials_removed"])
     for account in sequence(snapshot["accounts"]):
         fields(account, ("identity", "mount_path", "cache_bytes", "activated", "needs_reconnect", "listings"),
-               ("work_offline", "paused", "checking", "last_successful_check", "check_error", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access"))
+               ("work_offline", "paused", "checking", "last_successful_check", "check_error", "mount", "mount_identity", "downloads", "uploads", "conflicts", "remote_files", "discovery_holds", "pending_deletions", "cached_entries", "namespace_changes", "shortcut_targets", "shortcut_errors", "pinned_shortcuts", "pins", "cache_usage", "cache_access", "credential_health"))
         public_identity(account["identity"])
         text(account["mount_path"])
         if type(account["cache_bytes"]) is not int or account["cache_bytes"] < 0:
@@ -254,6 +272,10 @@ def public_snapshot(raw):
             natural(recency)
         boolean(account["activated"])
         boolean(account["needs_reconnect"])
+        if account.get("credential_health", "unknown") not in (
+            "unknown", "available", "locked", "unavailable", "missing", "cancelled", "other"
+        ):
+            raise ValueError("invalid public credential health")
         boolean(account.get("work_offline", False))
         boolean(account.get("paused", False))
         boolean(account.get("checking", False))

@@ -380,8 +380,8 @@ impl Engine {
                 }
                 let state = if !progress.exceptions.is_empty() {
                     PinState::Error(format!(
-                        "Offline availability incomplete: {} exception(s)",
-                        progress.exceptions.len()
+                        "Offline availability incomplete: {} affected item(s)",
+                        progress.exceptions.iter().map(|exception| &exception.entry_id).collect::<HashSet<_>>().len()
                     ))
                 } else if available && progress.discovery_complete {
                     PinState::Available { bytes }
@@ -397,9 +397,15 @@ impl Engine {
                 let mut progress = pin.progress.clone();
                 if let Some(progress) = &mut progress {
                     progress.discovery_complete = false;
+                    let reason = "Pinned root inaccessible in the originating account; last-known descendants do not prove current offline availability. Pin intent and pending local work remain retained";
+                    // Keep descendant identities for cache protection, not their
+                    // old availability claims after scope/metadata disappears.
+                    for entry in &mut progress.entries {
+                        entry.state = PinState::Queued;
+                    }
                     progress.exceptions = vec![PinException {
                         entry_id: id,
-                        reason: "Pinned root inaccessible in the originating account".into(),
+                        reason: reason.into(),
                     }];
                 }
                 refreshed.push((state, progress));
@@ -437,7 +443,10 @@ impl Engine {
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
             anyhow::ensure!(!account.work_offline && !account.paused && !account.needs_reconnect, "Pin discovery is paused; retry when online");
             let listing = account.listings.iter().find(|listing| listing.folder_id == folder_id);
-            let held = account.discovery_holds.keys().any(|id| mount_entry_id(account, id) == folder_id);
+            let held = account.discovery_holds.keys().any(|id| {
+                let id = mount_entry_id(account, id);
+                id == folder_id || listing.is_some_and(|listing| listing.entries.iter().any(|entry| entry.id == id))
+            });
             if listing.is_some_and(|listing| listing.state == Discovery::Complete && !listing.incomplete && !listing.replay_pending) && !held {
                 return Ok(());
             }

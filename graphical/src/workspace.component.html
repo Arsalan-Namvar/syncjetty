@@ -190,6 +190,7 @@
           } @else {
           <mat-card appearance="outlined"><mat-card-content>
             <sj-account-health [account]="account" [details]="true" (inspectOverview)="navigate('overview')" (openDestination)="openDestination(account.identity, $event)" (inspectPending)="inspectPending(account.identity, $event)" />
+            <p data-publisher-capability>Google sign-in configured in the current Settings bridge binary: {{ health()?.publisher_configured ? 'Yes' : 'No' }}. This is not a check of a separately running daemon or account authorization. Retained missing-build reports are historical evidence only.</p>
           </mat-card-content></mat-card>
           <sj-account-activity [account]="account" [authorizing]="health()?.authorizing ?? false" [authorizationOperation]="health()?.authorization_operation ?? null" (healthChange)="adoptHealth($event)" (activationRequested)="setup(account)" />
           <section aria-labelledby="account-actions-heading" class="migration-actions">

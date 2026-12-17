@@ -1099,12 +1099,16 @@ impl Engine {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;
             account.listings.iter().find(|listing| listing.folder_id == folder_id).ok_or(ProviderError::InvalidResponse)?.entries.iter()
-                .filter(|entry| account.discovery_holds.get(&entry.id).is_some_and(|reason| reason.starts_with("Change-log scope changed;")))
+                // A recovered ancestor need not emit a metadata change. Reinspect
+                // retained item holds; only ancestry-resolved observations clear
+                // them, and incomplete folder inventories remain held.
+                .filter(|entry| account.discovery_holds.contains_key(&entry.id))
                 .filter_map(|entry| remote_entry_id(account, &entry.id).map(str::to_owned)).collect::<Vec<_>>()
         };
         for id in uncertain {
             match self.provider_call(account_id, self.0.dependencies.drive.inspect(&credentials, &id)).await {
                 Ok(remote) => {
+                    if remote.entry.id != id { return Err(ProviderError::InvalidResponse); }
                     let (observed, outside) = self.resolve_change_ancestry(account_id, &credentials, vec![MetadataChange { id, entry: Some(remote.entry), removed: false }]).await?;
                     let mut state = self.0.state.lock().await;
                     let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).ok_or(ProviderError::InvalidResponse)?;

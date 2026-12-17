@@ -206,6 +206,10 @@ let appProcess;
       await require('./cutover-acceptance.cjs')({ external, until, root, backend, engine });
       return;
     }
+    if (process.argv.includes('--pin-recovery')) {
+      await require('./pin-recovery-acceptance.cjs')({ external, until, button, launch, root, engine });
+      return;
+    }
     if (process.argv.includes('--cache')) {
       await require('./cache-acceptance.cjs')({ external, until, visible, button, launch, backend, root, ...surface });
       return;

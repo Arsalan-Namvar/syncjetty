@@ -8,12 +8,27 @@ export interface Identity {
   root_id: string;
 }
 
+export type CredentialHealth = 'unknown' | 'available' | 'locked' | 'unavailable' | 'missing' | 'cancelled' | 'other';
+
+export function credentialStatus(health: CredentialHealth): string {
+  switch (health) {
+    case 'available': return 'Last credential-store access succeeded; this does not verify current Google authorization.';
+    case 'locked': return 'Desktop keyring is locked. Unlock it in your desktop keyring, then open the file again or use Sync now to retry pins. Reconnecting is not required by this failure.';
+    case 'unavailable': return 'Desktop Secret Service is unavailable. Start the service, then open the file again or use Sync now to retry pins. This is not evidence of revoked Google authorization.';
+    case 'missing': return 'No saved credential for this account. Reconnect this same account; local work and account identity are retained.';
+    case 'cancelled': return 'Desktop keyring access was cancelled. Retry the file or Sync now when ready.';
+    case 'other': return 'Desktop keyring access failed for an unknown reason. Retry, then review the Secret Service if it persists. Missing credentials, a locked keyring and revoked Google authorization have not been established.';
+    default: return 'Credential-store health is unknown. A saved report does not establish current keyring access or Google authorization.';
+  }
+}
+
 export interface HealthAccount {
   identity: Identity;
   activated: boolean;
   mount: MountState;
   mount_path: string;
   needs_reconnect: boolean;
+  credential_health: CredentialHealth;
   paused: boolean;
   work_offline: boolean;
   checking: boolean;
@@ -147,13 +162,14 @@ export function mountFailure(mount: MountState): string | null {
 }
 
 export function needsAttention(account: HealthAccount): boolean {
-  return account.needs_reconnect || mountFailure(account.mount) !== null ||
+  return account.needs_reconnect || !['available', 'unknown'].includes(account.credential_health ?? 'unknown') || mountFailure(account.mount) !== null ||
     account.check_error !== null || account.errors.length > 0 ||
     account.pending_uploads > 0 || account.pending_conflicts > 0 || account.held_operations > 0;
 }
 
 export function syncSummary(account: HealthAccount): string {
   if (account.needs_reconnect) return 'Reconnect required';
+  if (!['available', 'unknown'].includes(account.credential_health ?? 'unknown')) return 'Credential store needs attention';
   if (account.pending_conflicts > 0 || account.held_operations > 0 || account.check_error ||
     account.errors.length > 0 || mountFailure(account.mount) !== null) return 'Sync needs attention';
   if (account.paused) return 'Sync paused';

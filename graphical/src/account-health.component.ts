@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { HealthAccount, WorkspaceDestination, mountFailure, mountLabel, syncSummary } from './bridge';
+import { HealthAccount, WorkspaceDestination, credentialStatus, mountFailure, mountLabel, syncSummary } from './bridge';
 
 export type PendingCategory = 'upload' | 'conflict' | 'held';
 
@@ -12,7 +12,7 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="account-health" [class.compact-health]="compact()" aria-label="Account health">
-      <div class="sync-summary" [class.attention-summary]="account().needs_reconnect || account().pending_conflicts > 0 || account().held_operations > 0 || firstError() !== null">
+      <div class="sync-summary" [class.attention-summary]="account().needs_reconnect || credentialNeedsAttention() || account().pending_conflicts > 0 || account().held_operations > 0 || firstError() !== null">
         @if (!compact()) { <p class="eyebrow">Account status</p> }
         <h3>{{ summary(account()) }}</h3>
         <div class="work-counts" aria-label="Pending work counts">
@@ -25,6 +25,7 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
       <dl class="health-facts">
         <div><dt>Mount</dt><dd>{{ mountLabel(account().mount) }}</dd></div>
         <div><dt>Authentication</dt><dd>{{ account().needs_reconnect ? 'Reconnect required' : 'No reconnect requested' }}</dd></div>
+        <div><dt>Credential store</dt><dd data-credential-health>{{ credentialStatus(account().credential_health) }}</dd></div>
         <div><dt>Background work</dt><dd>{{ account().paused ? 'Paused' : 'Not paused' }}</dd></div>
         <div><dt>Account networking</dt><dd>{{ account().work_offline ? 'Work offline is on' : 'Work offline is off' }}</dd></div>
         <div><dt>Metadata check</dt><dd>{{ account().checking ? 'Checking metadata…' : (account().check_error ? 'Last check failed' : 'Not checking') }}</dd></div>
@@ -38,7 +39,7 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
           <div><dt>Mount location</dt><dd>{{ account().mount_path || 'Not configured' }}</dd></div>
         }
       </dl>
-      @if (account().needs_reconnect) {
+      @if (account().needs_reconnect || account().credential_health === 'missing') {
         <div class="problem-line"><button mat-flat-button data-focus-action="authentication" (click)="openDestination.emit('authentication')">Reconnect on Overview</button></div>
       }
       @if (details()) {
@@ -84,6 +85,8 @@ export class AccountHealthComponent {
   readonly inspectOverview = output<void>();
   readonly openDestination = output<WorkspaceDestination>();
   readonly inspectPending = output<PendingCategory>();
+  readonly credentialStatus = credentialStatus;
+  readonly credentialNeedsAttention = computed(() => !['unknown', 'available'].includes(this.account().credential_health ?? 'unknown'));
   readonly mountLabel = mountLabel;
   readonly mountFailure = mountFailure;
   readonly summary = syncSummary;

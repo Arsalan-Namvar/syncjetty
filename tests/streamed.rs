@@ -8,13 +8,17 @@ const CONTENT: &[u8] = b"cloud bytes\0\xff\nexactly intact";
 #[derive(Default)]
 struct Vault {
     values: Mutex<HashMap<String, Credentials>>,
+    locked: std::sync::atomic::AtomicBool,
     delay: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: (Mutex<bool>, std::sync::Condvar),
 }
 impl CredentialStore for Vault {
     fn remove(&self, id: &str) -> anyhow::Result<()> { self.values.lock().unwrap().remove(id); Ok(()) }
-    fn load(&self, id: &str) -> anyhow::Result<Credentials> { self.values.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("locked")) }
+    fn load(&self, id: &str) -> anyhow::Result<Credentials> {
+        if self.locked.load(Ordering::SeqCst) { return Err(CredentialStoreError::Locked.into()); }
+        self.values.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow::anyhow!("Missing credentials"))
+    }
     fn save(&self, id: &str, value: &Credentials) -> anyhow::Result<()> {
         if self.delay.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
@@ -163,6 +167,162 @@ async fn actual_mount_lists_identity_holds_and_reads_exact_cached_content_across
     assert_eq!(read(mount.join("broken.bin")).await.unwrap(), CONTENT);
     assert!(restarted.shutdown().await);
     assert!(std::fs::read_dir(mount).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_read_after_keyring_recovery_clears_the_current_download_failure() {
+    assert!(std::env::var_os("SYNCJETTY_SKIP_FUSE").is_none(), "credential recovery regression requires real FUSE");
+    let temp = tempfile::tempdir().unwrap();
+    let credentials = Arc::new(Vault::default());
+    let engine = Engine::open(&temp.path().join("state.sqlite"), Dependencies { drive: Arc::new(DriveFixture::default()), credentials: credentials.clone() }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap(); support::settled(&engine).await;
+    let mount = temp.path().join("drive");
+    engine.command(Command::Activate { account_id: "account".into(), mount_path: mount.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    mount_ready(&engine).await;
+    engine.command(Command::Browse { account_id: "account".into(), folder_id: "root".into(), more: false }).await.unwrap();
+    support::settled(&engine).await;
+    // Finish paginated FUSE lookup while credentials work, without opening contents.
+    let discovered = mount.join("exact.bin");
+    tokio::task::spawn_blocking(move || std::fs::metadata(discovered)).await.unwrap().unwrap();
+    // Pause background work so only the explicit online open attempts recovery.
+    engine.command(Command::SetPaused { account_id: "account".into(), paused: true }).await.unwrap();
+    credentials.locked.store(true, Ordering::SeqCst);
+    let rejected = read(mount.join("exact.bin")).await;
+    let failed = engine.command(Command::Snapshot).await.unwrap();
+    credentials.locked.store(false, Ordering::SeqCst);
+    let contents = read(mount.join("exact.bin")).await;
+    let recovered = engine.command(Command::Snapshot).await.unwrap();
+    assert!(read(mount.join("denied.bin")).await.is_err());
+    let unrelated = engine.command(Command::Snapshot).await.unwrap();
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+    let retained = engine.command(Command::Snapshot).await.unwrap();
+    assert!(read(mount.join("broken.bin")).await.is_err());
+    let paused = engine.command(Command::SetPaused { account_id: "account".into(), paused: true }).await.unwrap();
+    assert_eq!(read(mount.join("broken.bin")).await.unwrap(), CONTENT);
+    let other_notice = engine.command(Command::Snapshot).await.unwrap();
+    assert!(engine.shutdown().await);
+
+    assert_eq!(other_notice.notice, paused.notice, "recovery must preserve a newer unrelated status notice even for the same file");
+    assert_eq!(retained.notice, unrelated.notice, "reading a different cached file must not erase the owner's permission failure");
+    assert!(retained.accounts[0].downloads.iter().any(|download| download.entry_id == "denied" && matches!(download.state, ContentState::Failed(_))));
+    assert_eq!(retained.accounts[0].identity, failed.accounts[0].identity);
+    assert_eq!(retained.authorization_outcomes, failed.authorization_outcomes, "recovery must preserve authorization history");
+    assert!(rejected.is_err(), "uncached reads must not fabricate contents while credentials are locked");
+    assert!(failed.notice.as_deref().is_some_and(|notice| notice.starts_with("Download failed: Desktop keyring is locked")),
+        "the first open must reach the credential-store failure; fixture notice: {:?}", failed.notice);
+    assert!(!failed.accounts[0].needs_reconnect, "a locked keyring does not establish revoked Google authorization");
+    assert_eq!(failed.accounts[0].credential_health, CredentialHealth::Locked);
+    assert_eq!(recovered.accounts[0].credential_health, CredentialHealth::Available);
+    assert_eq!(contents.unwrap(), CONTENT, "unlocking must recover online access without reconnecting the account");
+    assert!(recovered.accounts[0].downloads.iter().any(|download| download.entry_id == "file" && matches!(download.state, ContentState::Cached { .. })));
+    assert!(!recovered.notice.as_deref().is_some_and(|notice| notice.starts_with("Download failed:")),
+        "a successful retry must clear the resolved current download error; fixture notice: {:?}", recovered.notice);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_download_notice_recovers_only_its_retained_failure_without_losing_local_work() {
+    assert!(std::env::var_os("SYNCJETTY_SKIP_FUSE").is_none(), "legacy credential recovery requires real FUSE");
+    for notice_owner in ["file", "unrelated", "denied", "ambiguous"] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("state.sqlite");
+        let mount = temp.path().join("drive");
+        let credentials = Arc::new(Vault::default());
+        let drive = Arc::new(DriveFixture::default());
+        let open = || Engine::open(&database, Dependencies { drive: drive.clone(), credentials: credentials.clone() }).unwrap();
+        let engine = open();
+        engine.command(Command::Connect { reconnect: None }).await.unwrap(); support::settled(&engine).await;
+        engine.command(Command::Activate { account_id: "account".into(), mount_path: mount.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+        mount_ready(&engine).await;
+        let discovered = mount.join("exact.bin");
+        tokio::task::spawn_blocking(move || std::fs::metadata(discovered)).await.unwrap().unwrap();
+        engine.command(Command::SetPaused { account_id: "account".into(), paused: true }).await.unwrap();
+        tokio::task::spawn_blocking({ let path = mount.join("local.txt"); move || {
+            std::fs::write(&path, b"retained local work").unwrap();
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().sync_all().unwrap();
+        }}).await.unwrap();
+        assert!(read(mount.join("denied.bin")).await.is_err());
+        let denied = engine.command(Command::Snapshot).await.unwrap();
+        credentials.locked.store(true, Ordering::SeqCst);
+        if notice_owner == "ambiguous" { assert!(read(mount.join("broken.bin")).await.is_err()); }
+        assert!(read(mount.join("exact.bin")).await.is_err());
+        let mut failed = engine.command(Command::Snapshot).await.unwrap();
+        assert_eq!(failed.accounts[0].credential_health, CredentialHealth::Locked);
+        assert!(failed.notice.as_deref().is_some_and(|notice| notice.starts_with("Download failed: Desktop keyring is locked")));
+        assert!(engine.shutdown().await);
+        drop(engine);
+        failed.notice = match notice_owner {
+            "unrelated" => Some("Newer unrelated status".into()),
+            "denied" => denied.notice.clone(),
+            _ => failed.notice,
+        };
+        let expected_notice = failed.notice.clone();
+        let mut legacy = serde_json::to_value(&failed).unwrap();
+        legacy.as_object_mut().unwrap().remove("current_download_error");
+        rusqlite::Connection::open(&database).unwrap().execute("UPDATE state SET snapshot=?1 WHERE id=1", [serde_json::to_string(&legacy).unwrap()]).unwrap();
+        credentials.locked.store(false, Ordering::SeqCst);
+        let restarted = open();
+        restarted.resume_mounts().await.unwrap(); mount_ready(&restarted).await;
+        assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+        assert_eq!(read(mount.join("local.txt")).await.unwrap(), b"retained local work");
+        let recovered = restarted.command(Command::Snapshot).await.unwrap();
+        assert!(restarted.shutdown().await);
+
+        if notice_owner == "file" {
+            assert!(recovered.notice.is_none(), "a uniquely owned legacy failure must clear after successful retry: {:?}", recovered.notice);
+        } else {
+            assert_eq!(recovered.notice, expected_notice, "legacy recovery must preserve {notice_owner} notice ownership");
+        }
+        let account = &recovered.accounts[0];
+        assert_eq!(account.identity, failed.accounts[0].identity);
+        assert_eq!(account.mount_path, failed.accounts[0].mount_path);
+        assert_eq!(account.activated, failed.accounts[0].activated);
+        assert_eq!(account.paused, failed.accounts[0].paused);
+        assert_eq!(serde_json::to_value(&account.uploads).unwrap(), serde_json::to_value(&failed.accounts[0].uploads).unwrap());
+        assert_eq!(serde_json::to_value(&account.conflicts).unwrap(), serde_json::to_value(&failed.accounts[0].conflicts).unwrap());
+        assert_eq!(account.credential_health, CredentialHealth::Available);
+        assert!(!account.needs_reconnect);
+        assert!(account.downloads.iter().any(|download| download.entry_id == "file" && matches!(download.state, ContentState::Cached { .. })));
+        assert_eq!(serde_json::to_value(account.downloads.iter().find(|download| download.entry_id == "denied").unwrap()).unwrap(),
+            serde_json::to_value(denied.accounts[0].downloads.iter().find(|download| download.entry_id == "denied").unwrap()).unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_pin_recovers_after_keyring_unlock_without_reconnection() {
+    assert!(std::env::var_os("SYNCJETTY_SKIP_FUSE").is_none(), "credential recovery requires real FUSE");
+    let temp = tempfile::tempdir().unwrap();
+    let credentials = Arc::new(Vault::default());
+    let engine = Engine::open(&temp.path().join("state.sqlite"), Dependencies { drive: Arc::new(DriveFixture::default()), credentials: credentials.clone() }).unwrap();
+    engine.command(Command::Connect { reconnect: None }).await.unwrap(); support::settled(&engine).await;
+    let mount = temp.path().join("drive");
+    engine.command(Command::Activate { account_id: "account".into(), mount_path: mount.clone(), cache_bytes: DEFAULT_CACHE_BYTES, accept_deletion: true }).await.unwrap();
+    mount_ready(&engine).await;
+    let discovered = mount.join("exact.bin");
+    tokio::task::spawn_blocking(move || std::fs::metadata(discovered)).await.unwrap().unwrap();
+    credentials.locked.store(true, Ordering::SeqCst);
+    engine.command(Command::PinFile { account_id: "account".into(), entry_id: "file".into(), pinned: true }).await.unwrap();
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.command(Command::Snapshot).await.unwrap();
+            if snapshot.accounts[0].credential_health == CredentialHealth::Locked && snapshot.accounts[0].pins.iter().any(|pin| matches!(pin.state, PinState::Error(_))) { break snapshot; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    credentials.locked.store(false, Ordering::SeqCst);
+    engine.command(Command::SyncNow { account_id: "account".into() }).await.unwrap();
+    let recovered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.command(Command::Snapshot).await.unwrap();
+            if snapshot.accounts[0].pins.iter().any(|pin| matches!(pin.state, PinState::Available { .. })) { break snapshot; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(read(mount.join("exact.bin")).await.unwrap(), CONTENT);
+    assert_eq!(recovered.accounts[0].credential_health, CredentialHealth::Available);
+    assert_eq!(recovered.accounts[0].pins[0].entry_id, failed.accounts[0].pins[0].entry_id);
+    assert_eq!(recovered.accounts[0].identity, failed.accounts[0].identity);
+    assert!(!recovered.accounts[0].needs_reconnect);
+    assert!(engine.shutdown().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

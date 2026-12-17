@@ -16,6 +16,15 @@ impl CredentialStore for Vault {
         std::fs::File::open(&self.0)?.sync_all()?; Ok(())
     }
     fn load(&self, account: &str) -> anyhow::Result<Credentials> {
+        if let Ok(mode) = std::fs::read_to_string(self.0.join(format!("credential-health-{account}"))) {
+            return Err(match mode.as_str() {
+                "locked" => CredentialStoreError::Locked,
+                "unavailable" => CredentialStoreError::Unavailable,
+                "missing" => CredentialStoreError::Missing,
+                "cancelled" => CredentialStoreError::Cancelled,
+                _ => CredentialStoreError::Other,
+            }.into());
+        }
         std::fs::read(self.0.join(format!("credential-{account}")))?;
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })
     }

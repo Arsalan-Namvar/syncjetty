@@ -2,8 +2,99 @@ mod support;
 use support::settled;
 use async_trait::async_trait;
 use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
-use syncjetty::*;
+use syncjetty::{CredentialStoreError, *};
 use tokio_util::sync::CancellationToken;
+
+#[test]
+fn native_credential_store_classifies_only_owned_service_evidence() {
+    use std::{io::{BufRead, BufReader}, process::{Command as Process, Stdio}, time::Duration};
+    const CHILD: &str = "SYNCJETTY_NATIVE_CREDENTIAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("secret-tool");
+        std::fs::write(&helper, "#!/bin/sh\ncase \"$*\" in\n*\"application $SYNCJETTY_SECRET_APPLICATION account fixture-account\") ;;\n*) exit 1;;\nesac\ncase \"$(cat \"$SYNCJETTY_NATIVE_CREDENTIAL_CHILD/mode\")\" in\nhelper-failed) echo 'untrusted token-shaped helper diagnostic' >&2; exit 1;;\nesac\nif [ \"$1\" = store ]; then\ncat >/dev/null\nprintf 'stored\\n' >>\"$SYNCJETTY_NATIVE_CREDENTIAL_CHILD/helper-stores\"\nelse\nprintf 'fixture-refresh\\n'\nfi\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Process::new("dbus-run-session").arg("--").arg(std::env::current_exe().unwrap())
+            .args(["--exact", "native_credential_store_classifies_only_owned_service_evidence", "--nocapture"])
+            .env(CHILD, root.path())
+            .env("SYNCJETTY_SECRET_APPLICATION", "syncjetty-acceptance-0123456789abcdef0123456789abcdef")
+            .env("PATH", format!("{}:{}", root.path().display(), std::env::var("PATH").unwrap()))
+            .output().unwrap();
+        assert!(output.status.success(), "isolated native credential regression: {}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let store = syncjetty::google::SecretService;
+    let failure = |result: anyhow::Result<Credentials>, expected| {
+        let error = match result { Err(error) => error, Ok(_) => panic!("expected sanitized credential failure") };
+        assert_eq!(error.downcast_ref::<CredentialStoreError>(), Some(&expected));
+        assert!(!error.to_string().contains("untrusted"));
+    };
+    // This bus was created by this test, so no installed keyring is contacted.
+    failure(store.load("fixture-account"), CredentialStoreError::Unavailable);
+    std::fs::write(root.join("mode"), "missing").unwrap();
+    let mut service = Process::new("/usr/bin/python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/credential_service.py"))
+        .arg(&root).stdout(Stdio::piped()).spawn().unwrap();
+    struct Stop(std::process::Child);
+    impl Drop for Stop { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+    let stdout = service.stdout.take().unwrap();
+    let _stop = Stop(service);
+    let (ready, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = ready.send(BufReader::new(stdout).lines().next().unwrap().unwrap()); });
+    assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), "ready");
+    for (mode, expected) in [("missing", CredentialStoreError::Missing), ("locked", CredentialStoreError::Locked),
+        ("native-locked", CredentialStoreError::Locked), ("native-cancelled", CredentialStoreError::Cancelled),
+        ("other", CredentialStoreError::Other), ("helper-failed", CredentialStoreError::Other)] {
+        std::fs::write(root.join("mode"), mode).unwrap();
+        failure(store.load("fixture-account"), expected);
+    }
+    let credentials = Credentials { access_token: String::new(), refresh_token: "fixture-refresh".into() };
+    std::fs::write(root.join("mode"), "prompt-dismissed").unwrap();
+    // Reads never create a collection or display a prompt.
+    failure(store.load("fixture-account"), CredentialStoreError::Missing);
+    assert!(!root.join("prompted").exists());
+    let error = store.save("fixture-account", &credentials).unwrap_err();
+    assert_eq!(error.downcast_ref::<CredentialStoreError>(), Some(&CredentialStoreError::Cancelled));
+    assert!(!error.to_string().contains("untrusted"));
+    assert_eq!(std::fs::read_to_string(root.join("prompted")).unwrap(), "prompt-dismissed");
+    assert!(!root.join("helper-stores").exists(), "dismissal must not publish credentials");
+    std::fs::write(root.join("mode"), "prompt-completed").unwrap();
+    store.save("fixture-account", &credentials).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("prompted")).unwrap(), "prompt-completed");
+    assert_eq!(std::fs::read_to_string(root.join("helper-stores")).unwrap(), "stored\n");
+    // A helper failure alone, even after an unrelated dismissed prompt, is not cancellation.
+    std::fs::write(root.join("mode"), "helper-failed").unwrap();
+    assert_eq!(store.save("fixture-account", &credentials).unwrap_err().downcast_ref::<CredentialStoreError>(), Some(&CredentialStoreError::Other));
+    // Missing is a lookup result, not a save failure: first-time secure save is allowed.
+    std::fs::write(root.join("mode"), "missing").unwrap();
+    store.save("fixture-account", &Credentials { access_token: String::new(), refresh_token: "fixture-refresh".into() }).unwrap();
+    std::fs::write(root.join("mode"), "collection-locked").unwrap();
+    assert_eq!(store.save("fixture-account", &credentials).unwrap_err().downcast_ref::<CredentialStoreError>(), Some(&CredentialStoreError::Locked));
+    std::fs::write(root.join("mode"), "available").unwrap();
+    assert_eq!(store.load("fixture-account").unwrap().refresh_token, "fixture-refresh");
+    store.save("fixture-account", &credentials).unwrap();
+    // Namespace validation fails closed before any metadata/helper operation.
+    let output = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_credential_namespace_rejects_installed_fallback", "--nocapture"])
+        .env("SYNCJETTY_ACCEPTANCE_SESSION", "fixture")
+        .env_remove("SYNCJETTY_SECRET_APPLICATION").output().unwrap();
+    assert!(output.status.success(), "missing private namespace must fail closed");
+}
+
+#[test]
+fn native_credential_namespace_rejects_installed_fallback() {
+    if std::env::var("SYNCJETTY_ACCEPTANCE_SESSION").as_deref() != Ok("fixture") { return; }
+    let error = match syncjetty::google::SecretService.load("fixture-account") {
+        Err(error) => error,
+        Ok(_) => panic!("missing private namespace must not fall back to installed credentials"),
+    };
+    assert_eq!(error.downcast_ref::<CredentialStoreError>(), Some(&CredentialStoreError::Other));
+    let error = syncjetty::google::SecretService.save("fixture-account", &Credentials {
+        access_token: String::new(), refresh_token: "fixture-refresh".into(),
+    }).unwrap_err();
+    assert_eq!(error.downcast_ref::<CredentialStoreError>(), Some(&CredentialStoreError::Other));
+}
 
 #[derive(Default)]
 struct Secrets(Mutex<HashMap<String, Credentials>>);

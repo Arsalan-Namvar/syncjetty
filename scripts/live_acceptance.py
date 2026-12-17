@@ -119,6 +119,7 @@ class Session:
         result.update(XDG_RUNTIME_DIR=str(self.root / "runtime"),
                       XDG_STATE_HOME=str(self.root / "state"),
                       SYNCJETTY_ACCEPTANCE_SESSION=self.data["id"],
+                      SYNCJETTY_SECRET_APPLICATION=self.data["keyring_application"],
                       PATH=str(self.root / "bin") + os.pathsep + result.get("PATH", ""))
         return result
 
@@ -293,7 +294,7 @@ def initialize(root, binary, kind):
 
 
 def write_keyring_shim(root, session_root=None):
-    # Keep production code/scope unchanged. Rewrite only the keyring application attribute.
+    # Both native metadata and helper transport use the private host namespace.
     shim = root / "bin" / "secret-tool"
     shim.write_text(f"#!{sys.executable}\nimport os,sys\nfrom pathlib import Path\nsys.path.insert(0, {str(HERE.parent)!r})\nfrom live_acceptance import keyring\nkeyring(Path({str(session_root or root)!r}), sys.argv[1:])\n")
     shim.chmod(0o700)
@@ -304,9 +305,8 @@ def keyring(root, args):
     if not data["secret_tool"] or args.count("application") != 1:
         sys.exit(1)
     index = args.index("application") + 1
-    if index >= len(args) or args[index] != "syncjetty" or args[0] not in ("lookup", "store"):
+    if index >= len(args) or args[index] != data["keyring_application"] or args[0] not in ("lookup", "store"):
         sys.exit(1)
-    args[index] = data["keyring_application"]
     os.execv(data["secret_tool"], [data["secret_tool"], *args])
 
 

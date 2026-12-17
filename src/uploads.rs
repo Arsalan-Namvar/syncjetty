@@ -119,14 +119,32 @@ impl Engine {
         self.network_available(account).await?;
         let store = self.0.dependencies.credentials.clone();
         let id = account.to_owned();
-        let credentials = tokio::task::spawn_blocking(move || store.load(&id)).await??;
+        let loaded = tokio::task::spawn_blocking(move || store.load(&id)).await?;
+        let credentials = self.credential_result(account, loaded).await?;
         let credentials = self.provider_call(account, self.0.dependencies.drive.refresh(&credentials)).await?;
         self.network_available(account).await?;
         let store = self.0.dependencies.credentials.clone();
         let id = account.to_owned();
         let saved = credentials.clone();
-        tokio::task::spawn_blocking(move || store.save(&id, &saved)).await??;
+        let saved = tokio::task::spawn_blocking(move || store.save(&id, &saved)).await?;
+        self.credential_result(account, saved).await?;
         Ok(credentials)
+    }
+
+    pub(super) async fn credential_result<T>(&self, id: &str, result: Result<T>) -> Result<T> {
+        let health = match &result {
+            Ok(_) => CredentialHealth::Available,
+            Err(error) => error.downcast_ref::<CredentialStoreError>().copied().unwrap_or(CredentialStoreError::Other).into(),
+        };
+        let mut state = self.0.state.lock().await;
+        if let Some(account) = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == id) {
+            if account.credential_health != health {
+                account.credential_health = health;
+                state.persist()?;
+            }
+        }
+        // Unknown adapter errors must not leak arbitrary text (or secret values).
+        result.map_err(|error| error.downcast_ref::<CredentialStoreError>().copied().unwrap_or(CredentialStoreError::Other).into())
     }
 
     pub(crate) async fn filesystem_entry(&self, account: &str, entry: &str) -> Result<Entry, i32> {

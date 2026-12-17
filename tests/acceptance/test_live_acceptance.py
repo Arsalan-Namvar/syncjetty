@@ -15,6 +15,8 @@ import termios
 import unittest
 
 HARNESS = Path(__file__).resolve().parents[2] / "scripts" / "live_acceptance.py"
+sys.path.insert(0, str(HARNESS.parent))
+import live_acceptance as live
 
 
 class LiveAcceptanceTests(unittest.TestCase):
@@ -219,12 +221,16 @@ class LiveAcceptanceTests(unittest.TestCase):
         finally:
             os.environ["PATH"] = original
         secret = "do-not-retain-this-token"
-        result = subprocess.run([str(self.session / "bin" / "secret-tool"), "store", "application", "syncjetty", "account", "account-id"], input=secret, capture_output=True, text=True, timeout=2)
+        data = json.loads(self.cli("show").stdout)
+        result = subprocess.run([str(self.session / "bin" / "secret-tool"), "store", "application", data["keyring_application"], "account", "account-id"], input=secret, capture_output=True, text=True, timeout=2)
         self.assertEqual(result.returncode, 0, result.stderr)
         attrs = json.loads((self.root / "attributes").read_text())
         data = json.loads(self.cli("show").stdout)
         self.assertEqual(attrs[2], data["keyring_application"])
         self.assertNotEqual(attrs[2], "syncjetty")
+        rejected = subprocess.run([str(self.session / "bin" / "secret-tool"), "lookup", "application", "syncjetty", "account", "account-id"], capture_output=True, text=True, timeout=2)
+        self.assertNotEqual(rejected.returncode, 0, "Private helper must reject the installed namespace")
+        self.assertEqual(live.Session(self.session).env()["SYNCJETTY_SECRET_APPLICATION"], data["keyring_application"])
         for file in self.session.rglob("*"):
             if file.is_file():
                 self.assertNotIn(secret, file.read_text())

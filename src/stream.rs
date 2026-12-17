@@ -451,7 +451,15 @@ impl Engine {
         let _content = lock.lock().await;
         let result = self.download_content(account_id, entry_id).await.map(|(file, _)| file);
         match result {
-            Ok(file) => Ok(file),
+            Ok(file) => {
+                let mut state = self.0.state.lock().await;
+                if state.snapshot.current_download_error.as_ref().is_some_and(|(account, entry, _)| account == account_id && entry == entry_id) {
+                    let (_, _, notice) = state.snapshot.current_download_error.take().unwrap();
+                    if state.snapshot.notice.as_ref() == Some(&notice) { state.snapshot.notice = None; }
+                    let _ = state.persist();
+                }
+                Ok(file)
+            },
             Err(error) => {
                 let mut state = self.0.state.lock().await;
                 if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == account_id) {
@@ -461,7 +469,9 @@ impl Engine {
                         account.downloads.push(Download { entry_id: entry_id.into(), version, state: ContentState::Failed(format!("{error:#}. Open again to retry.")), completed_entry: None });
                     }
                 }
-                state.snapshot.notice = Some(format!("Download failed: {error:#}. Open again to retry."));
+                let notice = format!("Download failed: {error:#}. Open again to retry.");
+                state.snapshot.current_download_error = Some((account_id.into(), entry_id.into(), notice.clone()));
+                state.snapshot.notice = Some(notice);
                 let _ = state.persist();
                 Err(uploads::filesystem_errno(error))
             }

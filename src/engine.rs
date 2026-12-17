@@ -319,6 +319,23 @@ impl Engine {
                 None => Snapshot::default(),
             }
         };
+        // Older snapshots retained the notice and per-file failure, but not its
+        // owner. Recover only an exact, unique match before retry replaces it.
+        if snapshot.current_download_error.is_none() {
+            if let Some(notice) = snapshot.notice.as_ref() {
+                if let Some(message) = notice.strip_prefix("Download failed: ") {
+                    let mut owners = snapshot.accounts.iter().flat_map(|account| account.downloads.iter().filter_map(move |download| {
+                        matches!(&download.state, ContentState::Failed(error) if error == message)
+                            .then_some((&account.identity.id, &download.entry_id))
+                    }));
+                    if let Some((account, entry)) = owners.next() {
+                        if owners.next().is_none() {
+                            snapshot.current_download_error = Some((account.clone(), entry.clone(), notice.clone()));
+                        }
+                    }
+                }
+            }
+        }
         snapshot.authorizing = false;
         snapshot.authorization_operation = None;
         snapshot.authorization_reservation = None;
@@ -954,8 +971,10 @@ impl Engine {
             }
             let store = self.0.dependencies.credentials.clone();
             let id = identity.id.clone();
-            tokio::task::spawn_blocking(move || store.save(&id, &credentials)).await?
-                .context("Cannot securely save credentials; unlock the desktop keyring and retry")?;
+            let saved = tokio::task::spawn_blocking(move || store.save(&id, &credentials)).await?;
+            // Successful publication is reflected only with the generation-checked
+            // identity commit below; cancellation must not publish early success.
+            if let Err(error) = saved { self.credential_result::<()>(&identity.id, Err(error)).await?; }
             Ok::<_, anyhow::Error>(identity)
         }.await;
         let mut state = self.0.state.lock().await;
@@ -968,11 +987,12 @@ impl Engine {
             if let Some(account) = state.snapshot.accounts.iter_mut().find(|a| a.identity.id == identity.id) {
                 account.identity = identity;
                 account.needs_reconnect = false;
+                account.credential_health = CredentialHealth::Available;
                 if account.activated && !account.paused && !account.work_offline { account.checking = true; }
                 if account.activated { self.enqueue_sync(account.identity.id.clone(), self.admit_account_work(&account.identity.id)?); }
             } else {
                 anyhow::ensure!(state.snapshot.accounts.len() < 4, "At most four accounts can be connected");
-                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, work_offline: false, paused: false, checking: false, last_successful_check: None, check_error: None, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
+                state.snapshot.accounts.push(Account { identity, mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, cache_usage: Default::default(), cache_access: Default::default(), activated: false, needs_reconnect: false, credential_health: CredentialHealth::Available, work_offline: false, paused: false, checking: false, last_successful_check: None, check_error: None, listings: Vec::new(), mount: MountState::Unmounted, mount_identity: None, downloads: Vec::new(), uploads: Vec::new(), conflicts: Vec::new(), remote_files: Vec::new(), discovery_holds: Default::default(), pending_deletions: Vec::new(), cached_entries: Vec::new(), namespace_changes: Vec::new(), shortcut_targets: Vec::new(), shortcut_errors: Default::default(), pinned_shortcuts: Vec::new(), pins: Vec::new() });
             }
             Ok(account_id)
         })();
@@ -1007,7 +1027,7 @@ impl Engine {
 
     async fn discover(&self, account_id: &str, folder_id: &str, page: Option<&str>) -> Result<(), ProviderError> {
         let credentials = self.write_credentials(account_id).await.map_err(|error| {
-            error.downcast_ref::<ProviderError>().cloned().unwrap_or_else(|| ProviderError::Configuration("Unlock the desktop keyring, then retry or reconnect".into()))
+            error.downcast_ref::<ProviderError>().cloned().unwrap_or_else(|| ProviderError::Configuration(error.to_string()))
         })?;
         let (cursor, replay, remote_folder_id, root_id) = {
             let state = self.0.state.lock().await;
@@ -1359,7 +1379,7 @@ mod request_policy_tests {
             let mut state = engine.0.state.lock().await;
             state.snapshot.accounts.push(Account {
                 identity: Identity { id: "account".into(), root_id: "parent".into(), email: "controlled@example.test".into(), name: "Controlled".into() },
-                mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, work_offline: false,
+                mount_path: PathBuf::new(), cache_bytes: DEFAULT_CACHE_BYTES, activated: false, needs_reconnect: false, credential_health: CredentialHealth::Unknown, work_offline: false,
                 paused: false, checking: false, last_successful_check: None, check_error: None,
                 listings: vec![], mount: MountState::Unmounted, mount_identity: None, downloads: vec![], uploads: vec![], conflicts: vec![],
                 remote_files: vec![], discovery_holds: Default::default(), pending_deletions: vec![], cached_entries: vec![],

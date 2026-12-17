@@ -231,10 +231,10 @@ impl Engine {
 
     pub(crate) async fn filesystem_writable(&self, account_id: &str, entry_id: &str) -> Result<fs::File, i32> {
         let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
-        let entry = self.filesystem_entry(account_id, entry_id).await?;
+        let mut entry = self.filesystem_entry(account_id, entry_id).await?;
         if entry.is_folder() { return Err(libc::EISDIR); }
         if entry.mime_type.starts_with("application/vnd.google-apps.") { return Err(libc::EOPNOTSUPP); }
-        let baseline = self.write_permission(account_id, entry_id, false).await?;
+        let mut baseline = self.write_permission(account_id, entry_id, false).await?;
         let lock = self.0.content.lock().unwrap().entry((account_id.into(), entry_id.into())).or_default().clone();
         let _guard = lock.lock().await;
         let path = self.working_path(account_id, entry_id);
@@ -244,7 +244,13 @@ impl Engine {
         // reconciliation, not before opening already cached bytes for editing.
         let exists = exists && (!clean || self.local_content(account_id, entry_id).await.map_err(filesystem_errno)?.is_some());
         if !exists {
-            let source = self.download_content(account_id, entry_id).await.map_err(filesystem_errno)?;
+            let (source, downloaded) = self.download_content(account_id, entry_id).await.map_err(filesystem_errno)?;
+            if let Some((downloaded_entry, remote)) = downloaded {
+                if !remote.can_edit { return Err(libc::EACCES); }
+                // Keep the exact downloaded version even if discovery advances again.
+                entry = downloaded_entry;
+                baseline = Some(remote);
+            }
             let _reservation = self.reserve_space(account_id, entry_id, source.metadata().map_err(io_errno)?.len(), false).await.map_err(filesystem_errno)?;
             let mut destination = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(io_errno)?;
             std::io::copy(&mut &source, &mut destination).map_err(io_errno)?;

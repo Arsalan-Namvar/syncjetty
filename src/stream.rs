@@ -449,7 +449,7 @@ impl Engine {
         let _work = self.admit_account_work(account_id).map_err(|_| libc::EBUSY)?;
         let lock = self.0.content.lock().unwrap().entry((account_id.to_owned(), entry_id.to_owned())).or_default().clone();
         let _content = lock.lock().await;
-        let result = self.download_content(account_id, entry_id).await;
+        let result = self.download_content(account_id, entry_id).await.map(|(file, _)| file);
         match result {
             Ok(file) => Ok(file),
             Err(error) => {
@@ -467,8 +467,8 @@ impl Engine {
             }
         }
     }
-    pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<fs::File> {
-        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
+    pub(super) async fn download_content(&self, account_id: &str, entry_id: &str) -> Result<(fs::File, Option<(Entry, RemoteFile)>)> {
+        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok((file, None)); }
         let (mut entry, mut remote_entry, cached, held) = {
             let state = self.0.state.lock().await;
             let account = state.snapshot.accounts.iter().find(|a| a.identity.id == account_id && a.activated).context("Unknown activated account")?;
@@ -494,7 +494,7 @@ impl Engine {
             if let Ok(file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&complete) {
                 if file.metadata()?.len() == entry.size.as_deref().context("Missing file size")?.parse::<u64>()? {
                     self.touch_cache(account_id, &complete).await?;
-                    return Ok(file);
+                    return Ok((file, None));
                 }
             }
         }
@@ -525,7 +525,7 @@ impl Engine {
         }
         // The open consumes this fresh version, not the version seen when the
         // directory was first browsed. Local saves still take precedence.
-        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok(file); }
+        if let Some(file) = self.local_content(account_id, entry_id).await? { return Ok((file, None)); }
         remote_entry = current.entry.clone();
         anyhow::ensure!(discovery::same_content(&entry, &remote_entry), "File changed locally during discovery; retry");
         let key = cache::content_key(account_id, &entry);
@@ -574,11 +574,11 @@ impl Engine {
                     && remote_entry_id(account, entry_id) == Some(remote_entry.id.as_str())
                     && entry.parents.iter().zip(&remote_entry.parents).all(|(local, remote)| remote_entry_id(account, local) == Some(remote.as_str())) {
                     account.remote_files.retain(|known| known.entry.id != remote_entry.id);
-                    account.remote_files.push(current);
+                    account.remote_files.push(current.clone());
                     state.persist()?;
                 }
             }
-            Ok::<_, anyhow::Error>(file)
+            Ok::<_, anyhow::Error>((file, Some((entry, current))))
         }.await;
         if let Err(error) = &result {
             let _ = fs::remove_file(&partial);
@@ -767,7 +767,7 @@ mod cold_read_tests {
     }
 
     #[derive(Default)]
-    struct Cloud { transfers: AtomicUsize, listings: AtomicUsize }
+    struct Cloud { transfers: AtomicUsize, listings: AtomicUsize, editable_inspections: AtomicUsize }
     fn entry(id: &str, version: &str) -> Entry {
         Entry { id: id.into(), name: id.into(), mime_type: if id == "root" { "application/vnd.google-apps.folder" } else { "text/plain" }.into(),
             parents: if id == "root" { vec![] } else { vec!["root".into()] }, size: Some(if version == "1" { "100" } else { "6" }.into()),
@@ -782,12 +782,13 @@ mod cold_read_tests {
         async fn verify_scope(&self, _: &Credentials, folder: &str) -> Result<(), ProviderError> { assert_eq!(folder, "root"); Ok(()) }
         async fn list(&self, _: &Credentials, _: &str, _: Option<&str>) -> Result<Page, ProviderError> {
             self.listings.fetch_add(1, Ordering::SeqCst);
-            Ok(Page { entries: vec![entry("file", "1")], next_page: None, incomplete: false })
+            Ok(Page { entries: vec![entry("file", "1"), entry("editable", "1")], next_page: None, incomplete: false })
         }
         async fn start_changes(&self, _: &Credentials) -> Result<String, ProviderError> { Ok("start".into()) }
         async fn changes(&self, _: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> { Ok(ChangesPage { changes: vec![], next_page: None, new_start: Some("end".into()) }) }
         async fn inspect(&self, _: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
-            Ok(RemoteFile { entry: entry(id, "2"), revision: "etag-2".into(), can_edit: true, can_add_children: id == "root" })
+            let version = if id == "editable" && self.editable_inspections.fetch_add(1, Ordering::SeqCst) == 0 { "1" } else { "2" };
+            Ok(RemoteFile { entry: entry(id, version), revision: format!("etag-{version}"), can_edit: true, can_add_children: id == "root" })
         }
         async fn download(&self, _: &Credentials, file: &Entry, path: &Path) -> Result<(), ProviderError> {
             assert_eq!(file.version.as_deref(), Some("2"), "cold read must use fresh metadata");
@@ -846,6 +847,24 @@ mod cold_read_tests {
         let snapshot = engine.command(Command::Snapshot).await.unwrap();
         assert!(snapshot.accounts[0].pins.is_empty());
         assert_eq!(cloud.transfers.load(Ordering::SeqCst), 1, "cached repeat opens must not transfer again");
+        let mut writable = engine.filesystem_writable("account", "editable").await.unwrap();
+        let mut bytes = Vec::new(); writable.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"latest");
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        let upload = snapshot.accounts[0].uploads.iter().find(|upload| upload.entry_id == "editable").unwrap();
+        assert_eq!(upload.entry.version.as_deref(), Some("2"));
+        assert_eq!(upload.baseline.as_ref().unwrap().revision, "etag-2", "saving freshly downloaded bytes must not manufacture a stale-baseline conflict");
+        assert_eq!(cloud.editable_inspections.load(Ordering::SeqCst), 2);
+        {
+            let mut state = engine.0.state.lock().await;
+            let account = &mut state.snapshot.accounts[0];
+            discovery::apply_observations(account, vec![MetadataChange { id: "editable".into(), removed: false, entry: Some(entry("editable", "3")) }], &HashSet::new());
+            state.persist().unwrap();
+        }
+        engine.filesystem_write("account", "editable", &writable, 0, b"edited", None).await.unwrap();
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        let upload = snapshot.accounts[0].uploads.iter().find(|upload| upload.entry_id == "editable").unwrap();
+        assert_eq!(upload.baseline.as_ref().unwrap().revision, "etag-2", "later discovery cannot authorize overwriting bytes that were never downloaded");
         assert!(engine.shutdown().await);
     }
 }

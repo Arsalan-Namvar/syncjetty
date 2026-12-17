@@ -70,14 +70,29 @@
             }
           </details>
           @if (missing()) { <p class="state-note" role="status">This record is no longer in current pending state. Last inspected detail remains here; disappearance alone does not establish remote success. Refresh the queue to inspect current work.</p> }
+          @if (item.target.kind === 'pin') {
+            <p data-offline-available-bytes>Verified ordinary-file bytes available offline: {{ item.offline_available_bytes }}</p>
+          }
           @if (item.exception_count) {
             <details class="support-disclosure" aria-label="Offline exceptions" [open]="disclosureOpen('exceptions')" (toggle)="toggleDisclosure('exceptions', $event)">
-              <summary>Offline exceptions ({{ item.exception_count }})</summary>
+              <summary>Offline exceptions ({{ item.exception_count }} records · {{ item.exception_affected_count }} distinct items)</summary>
               @if (disclosureOpen('exceptions')) {
-                @for (exception of item.exceptions; track exception.entry_id) { <p>{{ exception.entry_id }}: {{ exception.reason }}</p> }
-                <p>{{ exceptionOffset() + 1 }}–{{ exceptionOffset() + item.exceptions.length }} of {{ item.exception_count }}</p>
-                <button mat-button (click)="exceptions(-1)" [disabled]="exceptionOffset() === 0 || transitioning()">Previous pin exceptions</button>
-                <button mat-button (click)="exceptions(1)" [disabled]="exceptionOffset() + 40 >= item.exception_count || transitioning()">Next pin exceptions</button>
+                <p>Exception records are not a file count. Retained failures are not proof that access or credentials are still broken.</p>
+                @for (group of item.exception_page.groups; track group.cause) {
+                  <section [attr.aria-label]="group.cause + ' exceptions'">
+                    <h3>{{ group.cause }} · {{ group.affected_count }} distinct affected items</h3>
+                    <p>{{ group.guidance }}</p>
+                    @for (affected of group.items; track affected.id) {
+                      <p>{{ affected.title }}</p>
+                      @for (reason of affected.reasons; track reason.text) { <p>{{ reason.provenance }}</p><p>{{ reason.text }}</p> }
+                      @if (affected.target; as target) { <button mat-button (click)="inspectException(target)" [disabled]="transitioning()">Inspect {{ affected.title }} ({{ affected.id }})</button> }
+                    }
+                  </section>
+                }
+                <button mat-stroked-button (click)="openDestination.emit('authentication')">Retry or reconnect on Overview</button>
+                <p>{{ item.exception_page.total ? item.exception_page.offset + 1 : 0 }}–{{ item.exception_page.offset + item.exception_page.shown }} of {{ item.exception_page.total }} affected item/cause rows</p>
+                <button mat-button (click)="exceptions(-1)" [disabled]="item.exception_page.offset === 0 || transitioning()">Previous pin exceptions</button>
+                <button mat-button (click)="exceptions(1)" [disabled]="item.exception_page.offset + item.exception_page.shown >= item.exception_page.total || transitioning()">Next pin exceptions</button>
               }
             </details>
           }

@@ -120,11 +120,7 @@ export class PendingWorkComponent {
         if (!this.current(context) || serial !== this.serial) return;
       }
       if (target && (detailTarget || !selected)) selected = page.selected;
-      if (selected) {
-        const lastOffset = Math.floor(Math.max(0, selected.exception_count - 1) / 40) * 40;
-        if (exceptionOffset > lastOffset) { await this.refresh(page.offset, lastOffset); return; }
-      }
-      this.page.set(page); this.offset.set(page.offset); this.exceptionOffset.set(exceptionOffset);
+      this.page.set(page); this.offset.set(page.offset); this.exceptionOffset.set(selected?.exception_page.offset ?? 0);
       this.stale.set(null); this.fetchedAt.set(new Date());
       if (category && !target) {
         const item = page.rows.find(row => category.kind === 'held'
@@ -146,6 +142,12 @@ export class PendingWorkComponent {
     } finally {
       if (this.current(context) && serial === this.serial) { this.loading.set(false); this.scheduleRefresh(); }
     }
+  }
+  inspectException(target: PendingTarget): void {
+    if (this.loading()) return;
+    this.categorySelection.set(null); this.target.set(target); this.exceptionOffset.set(0);
+    this.disclosures.set(new Set());
+    void this.refresh(this.offset(), 0);
   }
   select(item: PendingItem): void {
     if (this.loading()) return;
@@ -173,8 +175,8 @@ export class PendingWorkComponent {
   exceptions(delta: number): void {
     const item = this.selected();
     if (!item || this.loading()) return;
-    const lastOffset = Math.floor(Math.max(0, item.exception_count - 1) / 40) * 40;
-    const offset = Math.max(0, Math.min(lastOffset, this.exceptionOffset() + delta * 40));
+    const lastOffset = Math.floor(Math.max(0, item.exception_page.total - 1) / 40) * 40;
+    const offset = Math.max(0, Math.min(lastOffset, item.exception_page.offset + delta * 40));
     if (offset !== this.exceptionOffset()) void this.refresh(this.offset(), offset);
   }
 }

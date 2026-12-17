@@ -139,6 +139,11 @@ impl Google {
         endpoint: None, })
     }
 
+    /// Local build capability only: no credentials, authorization or provider IO.
+    pub fn publisher_configured(&self) -> bool {
+        self.client_id.is_some() && self.client_secret.is_some()
+    }
+
     fn upload_client_builder() -> reqwest::ClientBuilder {
         Client::builder()
             .redirect(reqwest::redirect::Policy::none())

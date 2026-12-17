@@ -43,9 +43,11 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
       }
       @if (details()) {
         @if (mountFailure(account().mount); as error) { <p class="error-text">Mount failed: {{ error }}</p> }
-        @if (account().check_error; as error) { <p class="error-text">Metadata check failed: {{ error }}</p> }
+        @if (account().check_error; as error) { <p class="error-text">Last metadata check report (retained until a fresh check): {{ error }}</p> }
         @if (account().errors.length > 0) {
-          <div class="error-details"><h4>Reported account errors</h4>
+          <div class="error-details"><h4>Current constraints and retained reports</h4>
+            <p>Retained reports need a fresh successful check or download before they can clear. They do not diagnose the current installed sign-in build. Inspect grouped offline causes in Pending work.</p>
+            <button mat-button (click)="openDestination.emit('pending')">Inspect offline exceptions</button>
             <ul>@for (error of account().errors; track $index) { <li>{{ error }}</li> }</ul>
           </div>
         }
@@ -91,7 +93,7 @@ export class AccountHealthComponent {
     const account = this.account();
     const mountError = mountFailure(account.mount);
     if (mountError !== null) return 'Mount failed: ' + mountError;
-    if (account.check_error !== null) return 'Metadata check failed: ' + account.check_error;
+    if (account.check_error !== null) return 'Last metadata check report: ' + account.check_error;
     return account.errors[0] ?? null;
   });
 

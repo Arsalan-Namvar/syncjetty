@@ -64,6 +64,7 @@ export interface AuthorizationOutcome {
 }
 
 export interface Health {
+  publisher_configured: boolean;
   accounts: HealthAccount[];
   authorizing: boolean;
   authorization_operation: AuthorizationOperation | null;
@@ -89,7 +90,12 @@ export interface PendingItem {
   target: PendingTarget; title: string; path: string; requested: string;
   state: string; retained: string; explanation: string; actions: string[];
   entry: Record<string, unknown> | null;
-  exceptions: { entry_id: string; reason: string }[]; exception_count: number;
+  exception_count: number;
+  exception_affected_count: number;
+  offline_available_bytes: string;
+  exception_page: { offset: number; total: number; shown: number;
+    groups: { cause: string; guidance: string; affected_count: number;
+      items: { id: string; title: string; reasons: { text: string; provenance: string }[]; target: PendingTarget | null }[] }[] };
 }
 export interface PendingPage {
   identity: Identity; offline: boolean; paused: boolean; needs_reconnect: boolean;

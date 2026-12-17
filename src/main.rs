@@ -13,6 +13,11 @@ async fn main() {
 async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap_or_else(|| "tui".into());
+    if mode == "publisher-capability" {
+        if args.next().is_some() { bail!("Usage: syncjetty publisher-capability"); }
+        println!("{}", Google::new()?.publisher_configured());
+        return Ok(());
+    }
     if mode == "open-native" {
         let path = args.next().map(std::path::PathBuf::from).ok_or_else(|| anyhow::anyhow!("Usage: syncjetty open-native <mounted-browser-link>"))?;
         if args.next().is_some() { bail!("Expected one mounted browser-link path"); }
@@ -84,6 +89,7 @@ async fn run() -> Result<()> {
         }
         "--help" | "-h" => {
             println!("Graphical controls: syncjetty settings (Electron + Angular Material M3; Wayland or X11; installed sibling graphical bundle required). Closing controls leaves the engine running.");
+            println!("publisher-capability  Print this binary's Google sign-in provisioning as true/false, without daemon or credential access.");
             println!("Tray: syncjetty tray (StatusNotifierItem/dbusmenu; requires a session bus and desktop tray host). Starts/attaches to the same daemon. Daemon login startup also attaches a tray when the session bus is available.");
             println!("Usage: syncjetty [tui|settings|tray|daemon|status|quit]\n\n  tui       Keyboard interface (default); auto-starts the daemon\n  settings  Material graphical workspace; closing it leaves drives running\n  tray      Native desktop status menu\n  daemon    Run the background streamed-drive engine in the foreground\n  status    Print a running daemon's snapshot as JSON\n  quit      Safely stop all accounts; refuses busy drives without forcing\n  quit --wait  Wait and retry safe stop (for the user service)\n\nRequires private XDG_RUNTIME_DIR, fuse3/fusermount3 and accessible /dev/fuse.\nState: $XDG_STATE_HOME/syncjetty or $HOME/.local/state/syncjetty.\nClosing control interfaces leaves the daemon and mounts running.\nPending saves and conflicts survive Quit and restart. Close busy files, working\ndirectories and file managers before retrying Quit. Never delete private state\nto resolve a shutdown refusal. See README for rootless login startup.");
             Ok(())

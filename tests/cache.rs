@@ -74,6 +74,7 @@ struct Cloud {
     uploads_paused: AtomicBool,
     failures: Mutex<BTreeMap<(String, String), ProviderError>>,
     incremental: Mutex<BTreeMap<String, Vec<String>>>,
+    observations: Mutex<BTreeMap<String, Vec<MetadataChange>>>,
     download_gate: Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     refresh_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -110,7 +111,7 @@ impl Default for Cloud {
                 });
             }
         }
-        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), incremental: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None), refresh_gate: Mutex::new(None) }
+        Self { items: Mutex::new(items), authorizations: AtomicUsize::new(0), downloads: Mutex::new(BTreeMap::new()), interrupted: AtomicBool::new(false), deletes: AtomicUsize::new(0), namespace_mutations: AtomicUsize::new(0), uploads: AtomicUsize::new(0), uploads_paused: AtomicBool::new(false), failures: Mutex::new(BTreeMap::new()), incremental: Mutex::new(BTreeMap::new()), observations: Mutex::new(BTreeMap::new()), download_gate: Mutex::new(None), refresh_gate: Mutex::new(None) }
     }
 }
 impl Cloud {
@@ -176,6 +177,9 @@ impl Drive for Cloud {
     async fn start_changes(&self, c: &Credentials) -> Result<String, ProviderError> { self.id(c)?; Ok("baseline".into()) }
     async fn changes(&self, c: &Credentials, _: &str) -> Result<ChangesPage, ProviderError> {
         let id = self.id(c)?;
+        if let Some(changes) = self.observations.lock().unwrap().get(id).cloned() {
+            return Ok(ChangesPage { changes, next_page: None, new_start: Some("complete".into()) });
+        }
         let incremental = self.incremental.lock().unwrap();
         let selected = incremental.get(id);
         Ok(ChangesPage { changes: self.items.lock().unwrap().iter().filter(|((account, entry), _)| account == id && entry != "root" && selected.is_none_or(|ids| ids.contains(entry))).map(|((_, id), item)| MetadataChange { id: id.clone(), removed: false, entry: Some(item.file.entry.clone()) }).collect(), next_page: None, new_start: Some("complete".into()) })
@@ -1171,6 +1175,230 @@ async fn recursive_pin_recovers_interrupted_and_incomplete_discovery_without_a_m
         assert!(account(&snapshot, "alice").discovery_holds.is_empty());
         assert_eq!(cloud.transfers("alice", "alpha"), 1);
         assert_eq!(cloud.transfers("alice", "beta"), 1);
+        cloud.assert_no_deletes();
+        assert!(engine.shutdown().await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_recursive_pin_retries_recovered_leaf_scope_on_an_idle_change_feed() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let cloud = Arc::new(Cloud::default());
+    cloud.folder_tree("alice");
+    cloud.add("alice", "duplicate-a", "collision.bin", "project", Some(GAMMA));
+    cloud.add("alice", "duplicate-b", "collision.bin", "project", Some(PINNED));
+    // Access recovery need not produce a Drive metadata change.
+    cloud.incremental.lock().unwrap().insert("alice".into(), Vec::new());
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    let mut snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(engine.shutdown().await);
+    drop(engine);
+
+    // An upgrade reopens retained intent and previously verified metadata, not
+    // a new pin request. Only fixture setup writes the retained database.
+    let seeded = &mut snapshot.accounts[0];
+    seeded.activated = true;
+    seeded.work_offline = true;
+    seeded.mount_path = temp.path().join("unused-mount");
+    std::fs::create_dir(&seeded.mount_path).unwrap();
+    let metadata = std::fs::metadata(&seeded.mount_path).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    seeded.mount_identity = Some((metadata.dev(), metadata.ino()));
+    let listing = |folder: &str, ids: &[&str]| Listing {
+        folder_id: folder.into(), entries: ids.iter().map(|id| cloud.item("alice", id).file.entry).collect(),
+        state: Discovery::Complete, next_page: None, last_success: None, incomplete: false,
+        change_cursor: Some("complete".into()), retry_cursor: None, replay_pending: false,
+        namespace_verified: true, duplicate_names: Default::default(), verified_names: Default::default(),
+        represented_collisions: Default::default(),
+    };
+    seeded.listings = vec![
+        listing("root", &["project"]),
+        listing("project", &["alpha", "nested", "duplicate-a", "duplicate-b"]),
+        listing("nested", &["beta"]),
+    ];
+    seeded.discovery_holds.insert("alpha".into(), "Incomplete My Drive scope check: ancestry unavailable; local data retained".into());
+    seeded.pins.push(FilePin { entry_id: "project".into(), state: PinState::Queued, progress: None });
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection.execute("UPDATE state SET snapshot=?1 WHERE id=1", [serde_json::to_string(&snapshot).unwrap()]).unwrap();
+    drop(connection);
+
+    let engine = open(&database, &cloud, &vault, &space);
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(!matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Available { .. })));
+    assert!(folder_progress(&snapshot, "project").exceptions.iter().any(|exception| exception.entry_id == "alpha"));
+    offline(&engine, "alice", false).await;
+    engine.command(Command::SyncNow { account_id: "alice".into() }).await.unwrap();
+    let recovered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = engine.command(Command::Snapshot).await.unwrap();
+            let progress = folder_progress(&snapshot, "project");
+            if ["alpha", "beta"].iter().all(|id| progress.entries.iter().any(|entry| entry.entry_id == *id && matches!(entry.state, PinState::Available { .. }))) {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    let snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(engine.shutdown().await);
+    let recovered = recovered.unwrap_or_else(|_| panic!("Retained recursive pin did not recover without repinning; current exceptions: {:?}; current discovery holds: {:?}", folder_progress(&snapshot, "project").exceptions, account(&snapshot, "alice").discovery_holds));
+    let progress = folder_progress(&recovered, "project");
+    assert!(progress.discovery_complete);
+    assert!(account(&recovered, "alice").discovery_holds.is_empty());
+    for (id, bytes) in [("alpha", ALPHA.len()), ("beta", BETA.len())] {
+        assert!(progress.entries.iter().any(|entry| entry.entry_id == id && entry.state == PinState::Available { bytes: bytes as u64 }));
+    }
+    assert_eq!(progress.exceptions.iter().map(|exception| (exception.entry_id.as_str(), exception.reason.as_str())).collect::<std::collections::BTreeSet<_>>(), [
+        ("duplicate-a", "Name held: duplicate sibling name; explicit remote rename required"),
+        ("duplicate-b", "Name held: duplicate sibling name; explicit remote rename required"),
+    ].into_iter().collect());
+    assert!(matches!(pin_state(&recovered, "alice", "project"), Some(PinState::Error(_))), "Genuine duplicate-name exceptions must still prevent full offline availability");
+    assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
+    assert_no_local_deletes(&recovered);
+    cloud.assert_no_deletes();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_recursive_pin_never_counts_last_known_bytes_after_access_scope_or_deletion_changes() {
+    use sha2::{Digest, Sha256};
+    for change in ["inaccessible", "outside", "deleted"] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("state.sqlite");
+        let cloud = Arc::new(Cloud::default());
+        cloud.folder_tree("alice");
+        cloud.uploads_paused.store(true, Ordering::SeqCst);
+        let vault = Arc::new(Vault::default());
+        let space = Arc::new(Space::default());
+        let engine = open(&database, &cloud, &vault, &space);
+        connect(&engine).await;
+        let mut snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(engine.shutdown().await);
+        drop(engine);
+
+        // Retained activation avoids requiring FUSE; discovery, downloads,
+        // refresh, cleanup and export below all use public engine commands.
+        let seeded = &mut snapshot.accounts[0];
+        seeded.activated = true;
+        seeded.work_offline = true;
+        seeded.mount_path = temp.path().join("unused-mount");
+        std::fs::create_dir(&seeded.mount_path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(&seeded.mount_path).unwrap();
+        seeded.mount_identity = Some((metadata.dev(), metadata.ino()));
+        let listing = |folder: &str, ids: &[&str]| Listing {
+            folder_id: folder.into(), entries: ids.iter().map(|id| cloud.item("alice", id).file.entry).collect(),
+            state: Discovery::Complete, next_page: None, last_success: None, incomplete: false,
+            change_cursor: Some("complete".into()), retry_cursor: None, replay_pending: false,
+            namespace_verified: true, duplicate_names: Default::default(), verified_names: Default::default(),
+            represented_collisions: Default::default(),
+        };
+        seeded.listings = vec![listing("root", &["project", "gamma"]), listing("project", &["alpha", "nested"]), listing("nested", &["beta"])];
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute("UPDATE state SET snapshot=?1 WHERE id=1", [serde_json::to_string(&snapshot).unwrap()]).unwrap();
+        drop(connection);
+
+        let engine = open(&database, &cloud, &vault, &space);
+        pin(&engine, "alice", "project", true).await;
+        offline(&engine, "alice", false).await;
+        wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Available { bytes }) if *bytes == (ALPHA.len() + BETA.len()) as u64)).await;
+        offline(&engine, "alice", true).await;
+        let mut snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(engine.shutdown().await);
+        drop(engine);
+        assert_eq!(cloud.transfers("alice", "alpha"), 1);
+        assert_eq!(cloud.transfers("alice", "beta"), 1);
+        let cached = ["alpha", "beta"].map(|id| {
+            let entry = cloud.item("alice", id).file.entry;
+            database.with_extension("cache").join(format!("{:x}", Sha256::digest(serde_json::to_vec(&("alice", id, entry.content_revision.as_ref().or(entry.version.as_ref()))).unwrap())))
+        });
+        assert_eq!(std::fs::read(&cached[0]).unwrap(), ALPHA);
+        assert_eq!(std::fs::read(&cached[1]).unwrap(), BETA);
+
+        // Reconstruct an acknowledged save retained across an upgrade. Scope
+        // loss overlaps that save; confirmed deletion only removes clean leaves.
+        let local_id = if change == "outside" { "alpha" } else { "gamma" };
+        let baseline = cloud.item("alice", local_id).file;
+        let mut local = baseline.entry.clone();
+        local.size = Some(SAVED.len().to_string());
+        let seeded = &mut snapshot.accounts[0];
+        for entry in seeded.listings.iter_mut().flat_map(|listing| &mut listing.entries).filter(|entry| entry.id == local_id) {
+            *entry = local.clone();
+        }
+        seeded.uploads.push(PendingUpload {
+            entry_id: local_id.into(), remote_id: Some(local_id.into()), parent_id: local.parents[0].clone(),
+            generation: 1, state: UploadState::Pending, baseline: Some(baseline), entry: local,
+            committed_generation: 0, attempt_generation: None, write_denied: false,
+        });
+        let working = database.with_extension("cache").join(format!("pending-{:x}", Sha256::digest(serde_json::to_vec(&("alice", local_id)).unwrap())));
+        std::fs::write(&working, SAVED).unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute("UPDATE state SET snapshot=?1 WHERE id=1", [serde_json::to_string(&snapshot).unwrap()]).unwrap();
+        drop(connection);
+
+        let engine = open(&database, &cloud, &vault, &space);
+        let before = engine.command(Command::Snapshot).await.unwrap();
+        let verified = folder_progress(&before, "project").entries.iter().map(|entry| match entry.state { PinState::Available { bytes } => bytes, _ => 0 }).sum::<u64>();
+        assert_eq!(verified, ((if change == "outside" { SAVED.len() } else { ALPHA.len() }) + BETA.len()) as u64);
+        let mut project = cloud.item("alice", "project").file.entry;
+        let observed = match change {
+            "outside" => {
+                project.parents.clear();
+                cloud.items.lock().unwrap().get_mut(&("alice".into(), "project".into())).unwrap().file.entry = project.clone();
+                MetadataChange { id: "project".into(), removed: false, entry: Some(project) }
+            }
+            "deleted" => {
+                for id in ["project", "nested", "alpha", "beta"] { cloud.items.lock().unwrap().remove(&("alice".into(), id.into())); }
+                MetadataChange { id: "project".into(), removed: true, entry: Some(project) }
+            }
+            _ => {
+                cloud.items.lock().unwrap().remove(&("alice".into(), "project".into()));
+                MetadataChange { id: "project".into(), removed: true, entry: None }
+            }
+        };
+        cloud.observations.lock().unwrap().insert("alice".into(), vec![observed]);
+        offline(&engine, "alice", false).await;
+        wait(&engine, |snapshot| !account(snapshot, "alice").checking && matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Error(_)))).await;
+        offline(&engine, "alice", true).await;
+        let snapshot = engine.command(Command::CleanCache { account_id: "alice".into() }).await.unwrap();
+        let progress = folder_progress(&snapshot, "project");
+        assert!(!progress.discovery_complete, "{change} cannot prove complete current discovery");
+        assert!(progress.exceptions.iter().any(|exception| exception.entry_id == "project"));
+        assert_eq!(progress.entries.iter().map(|entry| match entry.state { PinState::Available { bytes } => bytes, _ => 0 }).sum::<u64>(), 0, "{change}: last-known bytes must not masquerade as currently verified bytes");
+        if change != "inaccessible" {
+            assert_eq!(progress.entries.iter().map(|entry| entry.entry_id.as_str()).collect::<std::collections::BTreeSet<_>>(), ["alpha", "beta"].into_iter().collect(), "retained identities protect bytes without claiming availability");
+        }
+        assert_no_local_deletes(&snapshot);
+        assert_eq!(std::fs::read(&working).unwrap(), SAVED);
+        assert!(account(&snapshot, "alice").uploads.iter().any(|upload| upload.entry_id == local_id && upload.state != UploadState::Uploaded));
+        if change == "deleted" {
+            assert!(cached.iter().all(|path| !path.exists()), "confirmed clean deletion removes its cache, so old progress cannot count it");
+        } else {
+            assert_eq!(std::fs::read(&cached[0]).unwrap(), ALPHA, "loss of access/scope never authorizes deleting retained bytes");
+            assert_eq!(std::fs::read(&cached[1]).unwrap(), BETA);
+        }
+        assert!(engine.shutdown().await);
+        drop(engine);
+
+        let engine = open(&database, &cloud, &vault, &space);
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Error(_))));
+        assert!(folder_progress(&snapshot, "project").entries.iter().all(|entry| !matches!(entry.state, PinState::Available { .. })));
+        if change != "deleted" {
+            assert_eq!(std::fs::read(&cached[0]).unwrap(), ALPHA);
+            assert_eq!(std::fs::read(&cached[1]).unwrap(), BETA);
+        }
+        let reviewed = engine.command(Command::ReviewDisconnect { account_id: "alice".into() }).await.unwrap();
+        let review = reviewed.disconnect_reviews.iter().find(|review| review.identity.id == "alice").unwrap();
+        let destination = temp.path().join("recovery-copy");
+        engine.command(Command::ExportDisconnect { account_id: "alice".into(), review: review.revision.clone(), destination: destination.clone() }).await.unwrap();
+        let manifest: DisconnectManifest = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+        let local = manifest.contents.iter().find(|copy| copy.entry.id == local_id && copy.role == "local pending contents").unwrap();
+        assert_eq!(std::fs::read(destination.join(&local.file)).unwrap(), SAVED);
+        assert_eq!(std::fs::read(&working).unwrap(), SAVED);
+        assert_eq!(cloud.uploads.load(Ordering::SeqCst), 0);
         cloud.assert_no_deletes();
         assert!(engine.shutdown().await);
     }

@@ -16,6 +16,15 @@ impl CredentialStore for Vault {
         std::fs::File::open(&self.0)?.sync_all()?; Ok(())
     }
     fn load(&self, account: &str) -> anyhow::Result<Credentials> {
+        if let Ok(mode) = std::fs::read_to_string(self.0.join(format!("credential-health-{account}"))) {
+            return Err(match mode.as_str() {
+                "locked" => CredentialStoreError::Locked,
+                "unavailable" => CredentialStoreError::Unavailable,
+                "missing" => CredentialStoreError::Missing,
+                "cancelled" => CredentialStoreError::Cancelled,
+                _ => CredentialStoreError::Other,
+            }.into());
+        }
         std::fs::read(self.0.join(format!("credential-{account}")))?;
         Ok(Credentials { access_token: account.into(), refresh_token: format!("secret-{account}") })
     }
@@ -179,6 +188,8 @@ impl Drive for DesktopDrive {
     }
     async fn verify_scope(&self, credentials: &Credentials, folder: &str) -> Result<(), ProviderError> {
         self.record(credentials, "verify", folder)?;
+        // Ancestor metadata inspection and folder scope access are independent
+        // provider operations. Only denied-scope blocks discovery itself.
         if self.0.join(format!("denied-scope-{folder}")).exists() { return Err(ProviderError::PermissionDenied("Scope permission lost; last-known data retained".into())); }
         self.file(credentials, folder).map(|_| ())
     }
@@ -253,6 +264,8 @@ impl Drive for DesktopDrive {
                 .chain(previous.keys().filter(|id| !current.contains_key(*id))
                     .map(|id| MetadataChange { id: id.clone(), removed: true, entry: None })).collect();
             let cursor = self.metadata_cursor(credentials, &current)?;
+            // Access recovery alone need not create a metadata observation.
+            let changes = if self.0.join("pin-recovery-idle").exists() { vec![] } else { changes };
             return Ok(ChangesPage { changes, next_page: None, new_start: Some(cursor) });
         }
         if self.0.join(format!("fail-list-{}", credentials.access_token)).exists() {
@@ -284,6 +297,9 @@ impl Drive for DesktopDrive {
     }
     async fn inspect(&self, credentials: &Credentials, id: &str) -> Result<RemoteFile, ProviderError> {
         self.record(credentials, "inspect", id)?;
+        if self.0.join(format!("denied-ancestry-{id}")).exists() {
+            return Err(ProviderError::Configuration("Google sign-in is unavailable in this Syncjetty build; controlled retained report".into()));
+        }
         if self.0.join("remove-pinned-scope").exists() && matches!(id, "demand" | "archive" | "link") {
             return Err(ProviderError::NotFound);
         }
@@ -444,6 +460,33 @@ fn graphical_settings_on_real_desktop() {
         panic!("Desktop acceptance failed; private child evidence retained at {}\n{}\n{}",
             evidence.display(), String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn publisher_capability_is_local_boolean_without_daemon_or_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("absent-runtime");
+    let state = temp.path().join("absent-state");
+    let output = Process::new(env!("CARGO_BIN_EXE_syncjetty")).arg("publisher-capability")
+        .env("XDG_RUNTIME_DIR", &runtime).env("XDG_STATE_HOME", &state)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS").output().unwrap();
+    assert!(output.status.success());
+    assert!(matches!(output.stdout.as_slice(), b"true\n" | b"false\n"));
+    assert!(output.stderr.is_empty());
+    assert!(!runtime.exists() && !state.exists(), "Capability must not initialize daemon or account state");
+}
+
+#[test]
+fn graphical_retained_pin_recovery_on_real_desktop() {
+    if std::env::var("SYNCJETTY_TEST_DESKTOP").as_deref() != Ok("1") {
+        eprintln!("SKIPPED retained pin Settings acceptance: opt in with SYNCJETTY_TEST_DESKTOP=1; this is not desktop evidence");
+        return;
+    }
+    let output = Process::new("node").arg("graphical/acceptance.cjs").arg("--pin-recovery")
+        .env("SYNCJETTY_ENGINE", env!("CARGO_BIN_EXE_syncjetty"))
+        .env("SYNCJETTY_SETTINGS_FIXTURE", std::env::current_exe().unwrap()).output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     eprint!("{}", String::from_utf8_lossy(&output.stdout));
 }
 

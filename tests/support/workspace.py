@@ -1056,6 +1056,17 @@ def command(value):
         return snapshot
     if action == "sync":
         return fixture.request(ROOT, {"SyncNow": {"account_id": identity}})
+    if action == "pin-retained":
+        return fixture.request(ROOT, {"PinFile": {"account_id": identity, "entry_id": value["entry"], "pinned": True}})
+    if action == "restart-retained":
+        account = fixture.account(ROOT, identity)
+        assert account["work_offline"] and not account["checking"], "Retained restart requires settled offline intent"
+        # Quit drains admitted operations and persists retained state. Do not
+        # terminate the process or edit the database to manufacture retention.
+        fixture.request(ROOT, "Quit")
+        assert daemon.wait(timeout=8) == 0
+        start()
+        return fixture.request(ROOT)
     if action == "hold":
         marker = ROOT / f"hold-list-{identity}"
         if value["value"]: marker.touch()
@@ -1102,6 +1113,11 @@ def command(value):
         return None
     if action == "credentials":
         return {id: (ROOT / f"credential-{id}").read_text() if (ROOT / f"credential-{id}").exists() else None for id in value["ids"]}
+    if action == "credential-health":
+        marker = ROOT / f"credential-health-{identity}"
+        if value["value"]: marker.write_text(value["value"])
+        else: marker.unlink(missing_ok=True)
+        return None
     if action == "credential-failure":
         marker = ROOT / "fail-credential-removal"
         if value["value"]: marker.touch()

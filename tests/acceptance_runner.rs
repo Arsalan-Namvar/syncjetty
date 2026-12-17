@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use syncjetty::{
-    Account, ContentState, Discovery, Download, Entry, Identity, Listing, MountState,
+    Account, ContentState, CredentialHealth, Discovery, Download, Entry, Identity, Listing, MountState,
     ConflictChoice, ConflictCopy, ConflictJournal, ConflictReview, PendingConflict, PendingUpload, RemoteFile, Snapshot, UploadState,
 };
 
@@ -42,7 +42,7 @@ fn account_snapshot() -> Snapshot {
         accounts: vec![Account {
             identity: identity.clone(),
             mount_path: "/private/test-drive".into(), cache_bytes: 1024,
-            activated: true, needs_reconnect: false, work_offline: false, mount: MountState::Unmounted,
+            activated: true, needs_reconnect: false, credential_health: CredentialHealth::Unknown, work_offline: false, mount: MountState::Unmounted,
             paused: false, checking: false, last_successful_check: None, check_error: None,
             mount_identity: Some((42, 17)),
             downloads: vec![Download {
@@ -97,7 +97,7 @@ fn account_snapshot() -> Snapshot {
                 desired: None, error: Some("Remote edit requires review".into()), attempted: false, observed: Some(remote),
             }],
         }],
-        authorizing: false, authorization_operation: None, authorization_reservation: None, authorization_outcomes: vec![], notice: None,
+        authorizing: false, authorization_operation: None, authorization_reservation: None, authorization_outcomes: vec![], notice: None, current_download_error: None,
         notifications: syncjetty::notifications::DeliveryState {
             status: "Desktop notifications available".into(),
             problems: vec![

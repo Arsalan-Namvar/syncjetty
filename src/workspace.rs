@@ -280,7 +280,9 @@ impl CacheUnit {
 
 
 pub(crate) fn health(snapshot: &Snapshot) -> Result<serde_json::Value> {
-    Ok(serde_json::to_value(Health::project(snapshot))?)
+    let configured = option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").is_some_and(|id| !id.trim().is_empty())
+        && option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET").is_some_and(|secret| !secret.is_empty());
+    Ok(serde_json::to_value(Health::project(snapshot, configured))?)
 }
 
 #[derive(Serialize)]
@@ -291,6 +293,7 @@ struct Health<'a> {
     authorization_outcomes: &'a [AuthorizationOutcome],
     notice: &'a Option<String>,
     notification_status: &'a str,
+    publisher_configured: bool,
 }
 
 #[derive(Serialize)]
@@ -300,6 +303,7 @@ struct HealthAccount<'a> {
     mount: &'a MountState,
     mount_path: &'a std::path::Path,
     needs_reconnect: bool,
+    credential_health: crate::CredentialHealth,
     paused: bool,
     work_offline: bool,
     checking: bool,
@@ -323,7 +327,7 @@ struct CacheStorage {
 }
 
 impl<'a> Health<'a> {
-    fn project(snapshot: &'a Snapshot) -> Self {
+    fn project(snapshot: &'a Snapshot, publisher_configured: bool) -> Self {
         Self {
             accounts: snapshot.accounts.iter().map(|account| HealthAccount::project(account, snapshot)).collect(),
             authorizing: snapshot.authorizing,
@@ -331,6 +335,8 @@ impl<'a> Health<'a> {
             authorization_outcomes: &snapshot.authorization_outcomes,
             notice: &snapshot.notice,
             notification_status: &snapshot.notifications.status,
+            // Compiled Google capability, never inferred from retained errors.
+            publisher_configured,
         }
     }
 }
@@ -353,7 +359,7 @@ impl<'a> HealthAccount<'a> {
         let mut errors = Vec::new();
         if let MountState::Failed(reason) = &account.mount { add_error(&mut errors, "Mount: ", reason); }
         if let Some(reason) = snapshot.drive_unmount_errors.get(&account.identity.id) { add_error(&mut errors, "Safe unmount: ", reason); }
-        if let Some(reason) = &account.check_error { add_error(&mut errors, "Metadata check: ", reason); }
+        if let Some(reason) = &account.check_error { add_error(&mut errors, "Last metadata check report: ", reason); }
         if let Some(reason) = &snapshot.drive_presentation_error { add_error(&mut errors, "Desktop devices: ", reason); }
         for conflict in &account.conflicts { add_error(&mut errors, "Conflict: ", &conflict.reason); }
         for upload in &account.uploads {
@@ -363,29 +369,34 @@ impl<'a> HealthAccount<'a> {
             if let Some(reason) = &change.error { add_error(&mut errors, "Pending operation: ", reason); }
         }
         // Hash-map iteration order is deliberately irrelevant to the count.
-        for reason in account.discovery_holds.values() { add_error(&mut errors, "Discovery held: ", reason); }
+        for reason in account.discovery_holds.values() { add_error(&mut errors, "Retained discovery report — revalidation required: ", reason); }
         let mut unsafe_names = 0;
         for listing in &account.listings {
             for entry in &listing.entries {
                 if let Some(reason) = account.entry_name_problem(listing, entry) {
                     unsafe_names += 1;
-                    add_error(&mut errors, "", reason);
+                    add_error(&mut errors, "Retained namespace constraint — refresh to revalidate: ", reason);
                 }
             }
         }
         for download in &account.downloads {
-            if let ContentState::Failed(reason) = &download.state { add_error(&mut errors, "Download: ", reason); }
+            if let ContentState::Failed(reason) = &download.state { add_error(&mut errors, "Retained download failure — retry required: ", reason); }
         }
         for pin in &account.pins {
-            if let PinState::Error(reason) = &pin.state { add_error(&mut errors, "Offline availability: ", reason); }
             if let Some(progress) = &pin.progress {
-                for exception in &progress.exceptions { add_error(&mut errors, "Offline exception: ", &exception.reason); }
+                let affected = progress.exceptions.iter().map(|exception| &exception.entry_id).collect::<std::collections::HashSet<_>>().len();
+                if affected > 0 {
+                    add_error(&mut errors, "Offline availability incomplete: ", &format!("{} exception records affecting {affected} distinct items; inspect grouped causes in Pending work", progress.exceptions.len()));
+                }
+            } else if let PinState::Error(reason) = &pin.state {
+                add_error(&mut errors, "Retained offline report — revalidation required: ", reason);
             }
         }
-        for reason in account.shortcut_errors.values() { add_error(&mut errors, "Shortcut: ", reason); }
+        for reason in account.shortcut_errors.values() { add_error(&mut errors, "Retained shortcut report — revalidation required: ", reason); }
         Self {
             identity: &account.identity, activated: account.activated, mount: &account.mount,
             mount_path: &account.mount_path, needs_reconnect: account.needs_reconnect,
+            credential_health: account.credential_health,
             paused: account.paused, work_offline: account.work_offline, checking: account.checking,
             last_successful_check: account.last_successful_check, check_error: &account.check_error,
             pending_uploads: account.uploads.iter().filter(|upload| upload.state != UploadState::Uploaded).count(),
@@ -506,9 +517,225 @@ struct PendingItem<'a> {
     entry: Option<&'a crate::Entry>,
     conflict_review: Option<&'a crate::ConflictReview>,
     conflict_choices: Vec<crate::ConflictChoice>,
-    exceptions: Vec<&'a crate::PinException>,
     exception_count: usize,
+    exception_affected_count: usize,
+    exception_page: ExceptionPage<'a>,
+    offline_available_bytes: String,
     typed_review: Option<TypedReview>,
+}
+
+#[derive(Default, Serialize)]
+struct ExceptionPage<'a> {
+    offset: usize,
+    total: usize,
+    shown: usize,
+    groups: Vec<ExceptionGroup<'a>>,
+}
+
+#[derive(Serialize)]
+struct ExceptionGroup<'a> {
+    cause: &'static str,
+    guidance: &'static str,
+    affected_count: usize,
+    items: Vec<ExceptionItem<'a>>,
+}
+
+#[derive(Serialize)]
+struct ExceptionItem<'a> {
+    id: &'a str,
+    title: &'a str,
+    reasons: Vec<ExceptionReason<'a>>,
+    target: Option<PendingTarget>,
+}
+
+#[derive(Serialize)]
+struct ExceptionReason<'a> {
+    text: &'a str,
+    provenance: &'static str,
+}
+
+fn exception_groups<'a>(account: &'a Account, exceptions: &'a [crate::PinException], offset: usize) -> ExceptionPage<'a> {
+    let mut groups = std::collections::BTreeMap::<_, std::collections::BTreeMap<&str, Vec<&crate::PinException>>>::new();
+    for exception in exceptions {
+        let reason = exception.reason.to_lowercase();
+        let cause = if reason.contains("name held:") || reason.contains("duplicate sibling") || reason.contains("reserved streamed section name") { "Naming repair" }
+            else if reason.contains("native google document") { "Browser-only documents" }
+            else if reason.contains("keyring") || reason.contains("credential") || reason.contains("authorization") || reason.contains("sign-in") { "Authentication / keyring" }
+            else if reason.contains("scope") || reason.contains("ancestry") || reason.contains("discovery") || reason.contains("storage or access") || reason.contains("inaccessible") { "Discovery / access" }
+            else { "Download / offline availability" };
+        let reasons = groups.entry(cause).or_default().entry(&exception.entry_id).or_default();
+        if !reasons.iter().any(|known| known.reason == exception.reason) { reasons.push(exception); }
+    }
+    // One row is one affected identity within one cause, with all its reasons.
+    let total = groups.values().map(|affected| affected.len()).sum::<usize>();
+    let offset = offset.min(total.saturating_sub(1) / 40 * 40);
+    let mut skip = offset;
+    let mut remaining = 40;
+    let groups = groups.into_iter().map(|(cause, affected)| {
+        let (retained, guidance) = match cause {
+            "Naming repair" => ("Retained namespace constraint — refresh to revalidate", "Refresh the containing folder to revalidate retained reports. For current naming blockers, use the TUI: browse the parent, select the item, press N to review naming, D for a permitted inspection copy, or R for an explicit remote rename. No sibling is silently renamed or overwritten."),
+            "Browser-only documents" => ("Retained metadata constraint — refresh to revalidate", "Refresh metadata to revalidate retained reports. Current native Google documents open in the browser and cannot become ordinary offline files. Other descendants remain eligible; this pin stays incomplete."),
+            "Authentication / keyring" => ("Retained failure — not a current credential or build diagnosis", "Unlock the desktop keyring and use Sync now on Overview to revalidate retained intent. Reconnect there only when current authorization requires it. Old missing-build text does not establish this installed build's capability."),
+            "Discovery / access" => ("Retained hold — awaiting positive revalidation", "Restore access, turn off Work offline, then use Sync now on Overview. Retained recursive intent retries without reset or repinning; incomplete inventories remain held."),
+            _ => ("Retained failure — awaiting successful retry", "Restore connectivity or free local space, then use Sync now on Overview. Verified descendants remain available; failed or partial bytes never count as available."),
+        };
+        let affected_count = affected.len();
+        let skipped = skip.min(affected_count);
+        skip -= skipped;
+        let items: Vec<_> = affected.into_iter().skip(skipped).take(remaining).map(|(id, exceptions)| {
+            let entry = pending_entry(account, id);
+            let listed = account.listings.iter().find_map(|listing| listing.entries.iter().find(|entry| entry.id == id).map(|entry| (listing, entry)));
+            let confirmed = listed.filter(|(listing, _)| listing.state == crate::Discovery::Complete
+                && !listing.incomplete && !listing.replay_pending && listing.next_page.is_none() && listing.last_success.is_some()
+                && !account.checking && account.check_error.is_none() && !crate::engine::discovery::scope_held(account, id));
+            let kind = if account.discovery_holds.contains_key(id) { Some("scope") }
+                else if listed.is_some_and(|(listing, entry)| account.entry_hold(listing, entry).is_some()) { Some("name") }
+                else { None };
+            let target = kind.map(|kind| PendingTarget { kind: kind.into(), id: id.into() });
+            let reasons = exceptions.into_iter().map(|exception| {
+                let current = confirmed.is_some_and(|(listing, entry)| match cause {
+                    "Naming repair" => account.entry_name_problem(listing, entry) == Some(exception.reason.as_str()),
+                    "Browser-only documents" => !entry.is_folder() && !entry.is_shortcut()
+                        && entry.mime_type.starts_with("application/vnd.google-apps.")
+                        && exception.reason == "Native Google document: browser only, not available offline",
+                    _ => false,
+                });
+                ExceptionReason { text: &exception.reason, provenance: if current { "Current revalidated blocker" } else { retained } }
+            }).collect();
+            ExceptionItem { id, title: entry.map_or(id, |entry| entry.name.as_str()), reasons, target }
+        }).collect();
+        remaining -= items.len();
+        ExceptionGroup { cause, guidance, affected_count, items }
+    }).collect();
+    ExceptionPage { offset, total, shown: 40 - remaining, groups }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_pin_groups_distinguish_discovery_from_naming_and_count_identities() {
+    let account: Account = serde_json::from_value(serde_json::json!({
+        "identity": { "id": "account", "email": "account@example.test", "name": "Account", "root_id": "root" },
+        "mount_path": "/unused", "cache_bytes": 1024, "activated": true, "needs_reconnect": false,
+        "listings": [], "mount": MountState::Unmounted, "downloads": [], "uploads": [], "conflicts": [], "remote_files": []
+    })).unwrap();
+    let exceptions = [
+        ("partial", "Name held until complete directory discovery rules out duplicates; retry discovery"),
+        ("reserved", "Reserved streamed section name; remote rename needed"),
+        ("duplicate", "Name held: duplicate sibling name; explicit remote rename required"),
+        ("duplicate", "Name held: represented sibling names collide; explicit remote rename required"),
+        ("duplicate", "Name held: duplicate sibling name; explicit remote rename required"),
+        ("auth", "Google sign-in unavailable in this build"),
+        ("native", "Native Google document: browser only, not available offline"),
+    ].into_iter().map(|(entry_id, reason)| crate::PinException { entry_id: entry_id.into(), reason: reason.into() }).collect::<Vec<_>>();
+    let groups = exception_groups(&account, &exceptions, 0);
+    let naming = groups.groups.iter().find(|group| group.cause == "Naming repair").unwrap();
+    assert_eq!(naming.affected_count, 2);
+    assert_eq!(naming.items.iter().find(|item| item.id == "duplicate").unwrap().reasons.len(), 2);
+    let discovery = groups.groups.iter().find(|group| group.cause == "Discovery / access").unwrap();
+    assert_eq!(discovery.items[0].id, "partial");
+    assert!(groups.groups.iter().flat_map(|group| &group.items).flat_map(|item| &item.reasons).all(|reason| reason.provenance.starts_with("Retained ")));
+    let auth = groups.groups.iter().find(|group| group.cause == "Authentication / keyring").unwrap();
+    assert!(auth.items[0].reasons[0].provenance.contains("not a current credential or build diagnosis"));
+}
+
+#[cfg(test)]
+#[test]
+fn pending_projection_pages_affected_cause_rows_without_splitting_reasons() {
+    let mut account: Account = serde_json::from_value(serde_json::json!({
+        "identity": { "id": "account", "email": "account@example.test", "name": "Account", "root_id": "root" },
+        "mount_path": "/unused", "cache_bytes": 1024, "activated": true, "needs_reconnect": false,
+        "listings": [], "mount": MountState::Unmounted, "downloads": [], "uploads": [], "conflicts": [], "remote_files": []
+    })).unwrap();
+    let mut exceptions = Vec::new();
+    for i in 0..40 {
+        exceptions.push(crate::PinException { entry_id: format!("auth-{i:02}"), reason: "Google sign-in unavailable in this build".into() });
+        exceptions.push(crate::PinException { entry_id: if i == 39 { "auth-39".into() } else { format!("name-{i:02}") }, reason: "Name held: duplicate sibling name; explicit remote rename required".into() });
+    }
+    exceptions.push(crate::PinException { entry_id: "name-00".into(), reason: "Name held: represented sibling names collide; explicit remote rename required".into() });
+    exceptions.push(crate::PinException { entry_id: "auth-39".into(), reason: "Desktop keyring locked".into() });
+    exceptions.push(exceptions[1].clone());
+    account.pins.push(crate::FilePin { entry_id: "folder".into(), state: PinState::Error("Incomplete".into()), progress: Some(crate::PinProgress { exceptions, ..Default::default() }) });
+    let snapshot = Snapshot::default();
+    let target = PendingTarget { kind: "pin".into(), id: "folder".into() };
+    let project = |offset| serde_json::to_value(pending_page(&account, &snapshot, 0, Some(&target), offset)).unwrap()["selected"].clone();
+    let first = project(0);
+    let second = project(40);
+    assert_eq!(first["exception_count"], 83);
+    assert_eq!(first["exception_affected_count"], 79);
+    for page in [&first, &second] {
+        assert_eq!(page["exception_page"]["total"], 80);
+        assert_eq!(page["exception_page"]["shown"], 40);
+        assert!(page.get("exceptions").is_none());
+        assert_eq!(page["exception_page"]["groups"].as_array().unwrap().iter().map(|group| group["affected_count"].as_u64().unwrap()).collect::<Vec<_>>(), [40, 40]);
+    }
+    let rows = |page: &serde_json::Value| page["exception_page"]["groups"].as_array().unwrap().iter().flat_map(|group| group["items"].as_array().unwrap().iter().map(move |item| (group["cause"].as_str().unwrap().to_owned(), item["id"].as_str().unwrap().to_owned()))).collect::<Vec<_>>();
+    let first_rows = rows(&first);
+    let second_rows = rows(&second);
+    assert!(first_rows.iter().all(|(cause, _)| cause == "Authentication / keyring"));
+    assert!(second_rows.iter().all(|(cause, _)| cause == "Naming repair"));
+    let boundary = first["exception_page"]["groups"][0]["items"].as_array().unwrap().last().unwrap();
+    assert_eq!(boundary["id"], "auth-39");
+    assert_eq!(boundary["reasons"].as_array().unwrap().len(), 2);
+    assert_eq!(second["exception_page"]["groups"][1]["items"][0]["id"], "auth-39");
+    assert_eq!(first_rows.into_iter().chain(second_rows).collect::<std::collections::HashSet<_>>().len(), 80);
+    let naming = second["exception_page"]["groups"].as_array().unwrap().iter().find(|group| group["cause"] == "Naming repair").unwrap();
+    assert_eq!(naming["items"].as_array().unwrap().iter().find(|item| item["id"] == "name-00").unwrap()["reasons"].as_array().unwrap().len(), 2);
+    assert_eq!(project(120)["exception_page"], second["exception_page"], "A shrinking projection must clamp to a real page");
+}
+
+#[cfg(test)]
+#[test]
+fn pending_projection_revalidates_exact_constraint_identity_and_reason() {
+    let entry = |id: &str, name: &str, mime: &str| serde_json::json!({
+        "id": id, "name": name, "mime_type": mime, "parents": ["root"]
+    });
+    let duplicate = "Name held: duplicate sibling name; explicit remote rename required";
+    let old_reason = "Name held: previously reported unknown naming constraint";
+    let browser = "Native Google document: browser only, not available offline";
+    let mut account: Account = serde_json::from_value(serde_json::json!({
+        "identity": { "id": "account", "email": "account@example.test", "name": "Account", "root_id": "root" },
+        "mount_path": "/unused", "cache_bytes": 1024, "activated": true, "needs_reconnect": false,
+        "mount": MountState::Unmounted, "downloads": [], "uploads": [], "conflicts": [], "remote_files": [],
+        "last_successful_check": 1,
+        "discovery_holds": { "duplicate-b": "Retained uncertainty for this identity" },
+        "listings": [{ "folder_id": "root", "entries": [
+            entry("duplicate-a", "collision.bin", "application/octet-stream"),
+            entry("duplicate-b", "collision.bin", "application/octet-stream"),
+            entry("native", "Document", "application/vnd.google-apps.document"),
+            entry("ordinary", "file.bin", "application/octet-stream")
+        ], "state": "Complete", "last_success": 1, "duplicate_names": ["collision.bin"] }],
+        "pins": [{ "entry_id": "root", "state": { "Error": "Incomplete" }, "progress": {
+            "entries": [], "discovery_complete": true, "exceptions": [
+                { "entry_id": "duplicate-a", "reason": duplicate },
+                { "entry_id": "duplicate-a", "reason": old_reason },
+                { "entry_id": "duplicate-b", "reason": duplicate },
+                { "entry_id": "unknown", "reason": duplicate },
+                { "entry_id": "native", "reason": browser },
+                { "entry_id": "ordinary", "reason": browser }
+            ]
+        }}]
+    })).unwrap();
+    let snapshot = Snapshot::default();
+    let target = PendingTarget { kind: "pin".into(), id: "root".into() };
+    let project = |account: &Account| serde_json::to_value(pending_page(account, &snapshot, 0, Some(&target), 0)).unwrap()["selected"]["exception_page"].clone();
+    let provenance = |page: &serde_json::Value, id: &str, text: &str| page["groups"].as_array().unwrap().iter()
+        .flat_map(|group| group["items"].as_array().unwrap()).find(|item| item["id"] == id).unwrap()["reasons"].as_array().unwrap().iter()
+        .find(|reason| reason["text"] == text).unwrap()["provenance"].as_str().unwrap().to_owned();
+    let current = project(&account);
+    assert_eq!(provenance(&current, "duplicate-a", duplicate), "Current revalidated blocker");
+    assert_eq!(provenance(&current, "native", browser), "Current revalidated blocker");
+    for (id, text) in [("duplicate-a", old_reason), ("duplicate-b", duplicate), ("unknown", duplicate), ("ordinary", browser)] {
+        assert!(provenance(&current, id, text).starts_with("Retained "), "Unconfirmed report for {id} became current");
+    }
+    account.listings[0].replay_pending = true;
+    let replaying = project(&account);
+    assert!(provenance(&replaying, "duplicate-a", duplicate).starts_with("Retained "));
+    assert!(provenance(&replaying, "native", browser).starts_with("Retained "));
+    account.listings[0].replay_pending = false;
+    account.listings[0].last_success = None;
+    let retained = project(&account);
+    assert!(provenance(&retained, "duplicate-a", duplicate).starts_with("Retained "));
+    assert!(provenance(&retained, "native", browser).starts_with("Retained "));
 }
 
 fn pending_item<'a>(account: &'a Account, work: Work<'a>, exception_offset: usize) -> PendingItem<'a> {
@@ -522,7 +749,8 @@ fn pending_item<'a>(account: &'a Account, work: Work<'a>, exception_offset: usiz
         title: entry.map_or_else(|| id.to_owned(), |entry| entry.name.clone()),
         path: entry.map_or_else(|| "Metadata unavailable; retained identity is authoritative".into(), |entry| pending_path(account, entry)),
         requested: String::new(), state: "Held".into(), retained: String::new(), explanation: String::new(),
-        actions: vec![], entry, conflict_review: None, conflict_choices: vec![], exceptions: vec![], exception_count: 0, typed_review: None,
+        actions: vec![], entry, conflict_review: None, conflict_choices: vec![], exception_count: 0,
+        exception_affected_count: 0, exception_page: ExceptionPage::default(), offline_available_bytes: "0".into(), typed_review: None,
     };
     match work {
         Work::Conflict(conflict) => {
@@ -570,18 +798,21 @@ fn pending_item<'a>(account: &'a Account, work: Work<'a>, exception_offset: usiz
             if !entry.is_folder() && entry.native_kind().is_none() { item.actions.push("inspect"); }
         }
         Work::Scope(_, reason) => {
-            item.requested = "Revalidate held discovery scope".into(); item.explanation = reason.clone();
+            item.requested = "Revalidate held discovery scope".into(); item.explanation = format!("Retained hold — awaiting positive revalidation: {reason}. This report does not diagnose the current installed sign-in build.");
             item.retained = "Last-known metadata and pending work remain retained. Unavailable discovery is not evidence of deletion.".into(); item.actions.push("retry");
         }
         Work::Pin(pin) => {
             item.requested = "Retain offline availability".into();
+            if let PinState::Available { bytes } = pin.state { item.offline_available_bytes = bytes.to_string(); }
             item.state = match &pin.state { PinState::Queued => "Queued".into(), PinState::Downloading { bytes, total } => format!("Downloading {bytes}/{total} bytes"), PinState::Available { bytes } => format!("Available offline — {bytes} bytes"), PinState::Error(_) => "Failed / retained pin".into() };
             item.explanation = match &pin.state { PinState::Error(reason) => reason.clone(), _ => "Offline intent is distinct from upload completion. Folder intent includes future discovered ordinary-file descendants; incomplete discovery or exceptions prevent full availability.".into() };
             item.retained = "Retained pin identity remains manageable without current metadata or download permission. Removing offline intent permits eviction only; it never deletes cloud content or pending uploads. Shortcut recovery uses only this account, not another account's credentials.".into();
             if let Some(progress) = &pin.progress {
                 item.exception_count = progress.exceptions.len();
-                item.exceptions = progress.exceptions.iter().skip(exception_offset).take(40).collect();
-                item.retained.push_str(&format!("\nDiscovery complete: {}; ordinary files retained in progress: {}; exceptions: {}.", progress.discovery_complete, progress.entries.len(), progress.exceptions.len()));
+                item.exception_affected_count = progress.exceptions.iter().map(|exception| &exception.entry_id).collect::<std::collections::HashSet<_>>().len();
+                item.exception_page = exception_groups(account, &progress.exceptions, exception_offset);
+                item.offline_available_bytes = progress.entries.iter().fold(0u64, |total, entry| total.saturating_add(match entry.state { PinState::Available { bytes } => bytes, _ => 0 })).to_string();
+                item.retained.push_str(&format!("\nDiscovery complete: {}; ordinary files retained in progress: {}; exception records: {}; distinct affected items: {}.", progress.discovery_complete, progress.entries.len(), progress.exceptions.len(), item.exception_affected_count));
             }
             let discovered = account.listings.iter().flat_map(|listing| &listing.entries)
                 .chain(&account.shortcut_targets).find(|entry| entry.id == pin.entry_id);
@@ -850,7 +1081,7 @@ async fn startup() -> Result<Startup> {
         active_state: properties.get("ActiveState").context("User-service manager did not report running state")?.to_string() })
 }
 
-async fn dispatch(client: &Client, request: Request, startup_attempted: &mut bool, preferences: &mut Preferences) -> Result<Vec<u8>> {
+async fn dispatch(client: &Client, request: Request, startup_attempted: &mut bool, preferences: &mut Preferences, publisher_configured: bool) -> Result<Vec<u8>> {
     match request {
         Request::ReviewTypedConflict { account_id, entry_id } => {
             let snapshot = client.request(Command::Snapshot).await?;
@@ -941,6 +1172,8 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
                 }
                 result => result?,
             };
+            let mut health = health;
+            health["publisher_configured"] = publisher_configured.into();
             Ok(serde_json::to_vec(&Success { ok: health })?)
         }
         Request::SetCacheBudget { account_id, cache_bytes } => {
@@ -1003,28 +1236,28 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
         }
         Request::Connect { operation_id } => {
             let snapshot = client.request(Command::ConnectAuthorization { operation_id, reconnect: None }).await?;
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
         }
         Request::CancelSetup { operation_id } => {
             // The exact receipt fences delayed Connect and waits for publication
             // even when a prior helper lost the acceptance response.
             let snapshot = client.request(Command::CancelAuthorizationAttempt { operation_id, reconnect: None }).await?;
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
         }
         Request::Activate { account_id, mount_path, cache_value, cache_unit, accept_deletion } => {
             let snapshot = client.request(Command::Snapshot).await?;
             let account = snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Account is no longer connected; setup has not activated another identity")?;
             ensure!(!matches!(account.mount, MountState::Mounted | MountState::Mounting), "Safely unmount this account before reviewing its location again");
             let snapshot = client.request(Command::Activate { account_id, mount_path, cache_bytes: cache_unit.bytes(&cache_value)?, accept_deletion }).await?;
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
         }
         Request::Reconnect { account_id } => {
             let snapshot = client.request(Command::Connect { reconnect: Some(account_id) }).await?;
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
         }
         Request::CancelReconnect { account_id, operation_id } => {
             let snapshot = client.request(Command::CancelAuthorization { operation_id, reconnect: Some(account_id) }).await?;
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
         }
         request @ (Request::SetPaused { .. } | Request::SetOffline { .. } | Request::SyncNow { .. }
             | Request::Mount { .. } | Request::Unmount { .. } | Request::OpenStorage { .. }) => {
@@ -1038,7 +1271,7 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
                 _ => unreachable!(),
             };
             let snapshot = client.request(command).await?;
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot) })?)
+            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
         }
         Request::ReviewDisconnect { account_id } => {
             let snapshot = client.request(Command::ReviewDisconnect { account_id: account_id.clone() }).await?;
@@ -1094,12 +1327,13 @@ pub async fn bridge(client: Client) -> Result<()> {
     // never an empty account list or a silently restarted daemon.
     let mut startup_attempted = false;
     let mut preferences = Preferences::load();
+    let publisher_configured = crate::google::Google::new()?.publisher_configured();
     loop {
         let result = match read_line(&mut reader, &mut line).await? {
             Line::End => return Ok(()),
             Line::TooLong => Err(anyhow::anyhow!("Workspace request exceeds {MAX_REQUEST_BYTES} bytes")),
             Line::Request => match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => dispatch(&client, request, &mut startup_attempted, &mut preferences).await,
+                Ok(request) => dispatch(&client, request, &mut startup_attempted, &mut preferences, publisher_configured).await,
                 Err(error) => Err(error).context("Invalid workspace request"),
             },
         };

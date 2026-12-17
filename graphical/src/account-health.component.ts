@@ -1,7 +1,7 @@
 import { DatePipe, DecimalPipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
-import { HealthAccount, WorkspaceDestination, mountFailure, mountLabel, syncSummary } from './bridge';
+import { HealthAccount, WorkspaceDestination, credentialStatus, mountFailure, mountLabel, syncSummary } from './bridge';
 
 export type PendingCategory = 'upload' | 'conflict' | 'held';
 
@@ -12,7 +12,7 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="account-health" [class.compact-health]="compact()" aria-label="Account health">
-      <div class="sync-summary" [class.attention-summary]="account().needs_reconnect || account().pending_conflicts > 0 || account().held_operations > 0 || firstError() !== null">
+      <div class="sync-summary" [class.attention-summary]="account().needs_reconnect || credentialNeedsAttention() || account().pending_conflicts > 0 || account().held_operations > 0 || firstError() !== null">
         @if (!compact()) { <p class="eyebrow">Account status</p> }
         <h3>{{ summary(account()) }}</h3>
         <div class="work-counts" aria-label="Pending work counts">
@@ -25,6 +25,7 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
       <dl class="health-facts">
         <div><dt>Mount</dt><dd>{{ mountLabel(account().mount) }}</dd></div>
         <div><dt>Authentication</dt><dd>{{ account().needs_reconnect ? 'Reconnect required' : 'No reconnect requested' }}</dd></div>
+        <div><dt>Credential store</dt><dd data-credential-health>{{ credentialStatus(account().credential_health) }}</dd></div>
         <div><dt>Background work</dt><dd>{{ account().paused ? 'Paused' : 'Not paused' }}</dd></div>
         <div><dt>Account networking</dt><dd>{{ account().work_offline ? 'Work offline is on' : 'Work offline is off' }}</dd></div>
         <div><dt>Metadata check</dt><dd>{{ account().checking ? 'Checking metadata…' : (account().check_error ? 'Last check failed' : 'Not checking') }}</dd></div>
@@ -38,14 +39,16 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
           <div><dt>Mount location</dt><dd>{{ account().mount_path || 'Not configured' }}</dd></div>
         }
       </dl>
-      @if (account().needs_reconnect) {
+      @if (account().needs_reconnect || account().credential_health === 'missing') {
         <div class="problem-line"><button mat-flat-button data-focus-action="authentication" (click)="openDestination.emit('authentication')">Reconnect on Overview</button></div>
       }
       @if (details()) {
         @if (mountFailure(account().mount); as error) { <p class="error-text">Mount failed: {{ error }}</p> }
-        @if (account().check_error; as error) { <p class="error-text">Metadata check failed: {{ error }}</p> }
+        @if (account().check_error; as error) { <p class="error-text">Last metadata check report (retained until a fresh check): {{ error }}</p> }
         @if (account().errors.length > 0) {
-          <div class="error-details"><h4>Reported account errors</h4>
+          <div class="error-details"><h4>Current constraints and retained reports</h4>
+            <p>Retained reports need a fresh successful check or download before they can clear. They do not diagnose the current installed sign-in build. Inspect grouped offline causes in Pending work.</p>
+            <button mat-button (click)="openDestination.emit('pending')">Inspect offline exceptions</button>
             <ul>@for (error of account().errors; track $index) { <li>{{ error }}</li> }</ul>
           </div>
         }
@@ -85,6 +88,8 @@ export class AccountHealthComponent {
   readonly inspectOverview = output<void>();
   readonly openDestination = output<WorkspaceDestination>();
   readonly inspectPending = output<PendingCategory>();
+  readonly credentialStatus = credentialStatus;
+  readonly credentialNeedsAttention = computed(() => !['unknown', 'available'].includes(this.account().credential_health ?? 'unknown'));
   readonly mountLabel = mountLabel;
   readonly mountFailure = mountFailure;
   readonly summary = syncSummary;
@@ -92,7 +97,7 @@ export class AccountHealthComponent {
     const account = this.account();
     const mountError = mountFailure(account.mount);
     if (mountError !== null) return 'Mount failed: ' + mountError;
-    if (account.check_error !== null) return 'Metadata check failed: ' + account.check_error;
+    if (account.check_error !== null) return 'Last metadata check report: ' + account.check_error;
     return account.errors[0] ?? null;
   });
 

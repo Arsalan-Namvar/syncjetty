@@ -101,6 +101,63 @@ class PublicSnapshotContractTests(unittest.TestCase):
             "credentials_removed": False,
         })
 
+    def test_credential_recovery_evidence_is_preserved_and_defaulted(self):
+        snapshot = public_snapshot(os.environ["SYNCJETTY_ACCEPTANCE_SNAPSHOT"])
+        self.assertEqual(snapshot["accounts"][0]["credential_health"], "unknown")
+        self.assertIsNone(snapshot["current_download_error"])
+        snapshot["authorization_operation"] = {"id": "operation-1", "reconnect": "account-1"}
+        snapshot["authorization_reservation"] = {"id": "operation-2", "reconnect": None}
+        snapshot["authorization_outcomes"] = [
+            {"operation_id": "operation-1", "account_id": "account-1", "notice": None},
+            {"operation_id": "operation-2", "account_id": None, "notice": "Cancelled"},
+            {"operation_id": "operation-3", "account_id": None},
+        ]
+        snapshot["current_download_error"] = ["account-1", "entry-b", "Download unavailable"]
+        for health in ("unknown", "available", "locked", "unavailable", "missing", "cancelled", "other"):
+            snapshot["accounts"][0]["credential_health"] = health
+            self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field in ("authorization_operation", "authorization_reservation"):
+            snapshot[field] = None
+        snapshot["authorization_outcomes"] = []
+        snapshot["current_download_error"] = None
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+        for field in ("authorization_operation", "authorization_reservation", "authorization_outcomes", "current_download_error"):
+            del snapshot[field]
+        del snapshot["accounts"][0]["credential_health"]
+        self.assertEqual(public_snapshot(json.dumps(snapshot)), snapshot)
+
+    def test_invalid_credential_recovery_evidence_is_rejected(self):
+        operation = {"id": "operation-1", "reconnect": None}
+        outcome = {"operation_id": "operation-1", "account_id": None}
+        mutations = []
+        for field in ("authorization_operation", "authorization_reservation"):
+            mutations += [(field, value) for value in (
+                [], False, {}, {"id": "operation-1"},
+                {**operation, "id": None}, {**operation, "reconnect": False},
+                {**operation, "secret": "not-public"},
+            )]
+        mutations += [("authorization_outcomes", value) for value in (
+            None, {}, [None], [{}], [{"operation_id": "operation-1"}],
+            [{**outcome, "operation_id": False}], [{**outcome, "account_id": 1}],
+            [{**outcome, "notice": False}], [{**outcome, "secret": "not-public"}],
+        )]
+        mutations += [("current_download_error", value) for value in (
+            False, {}, "abc", [], ["account-1", "entry-b"],
+            ["account-1", "entry-b", "error", "extra"], ["account-1", "entry-b", None],
+        )]
+        for field, value in mutations:
+            with self.subTest(field=field, value=value):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                snapshot[field] = value
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
+        for value in (None, False, {}, [], "Unknown", "revoked"):
+            with self.subTest(credential_health=value):
+                snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
+                snapshot["accounts"][0]["credential_health"] = value
+                with self.assertRaises(ValueError):
+                    public_snapshot(json.dumps(snapshot))
+
     def test_disconnect_without_export_and_defaulted_collections_is_accepted(self):
         snapshot = json.loads(json.dumps(STABLE_SNAPSHOT))
         snapshot["disconnect_reviews"][0]["export"] = None

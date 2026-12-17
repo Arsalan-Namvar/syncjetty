@@ -4,7 +4,7 @@
 //! Publisher credentials are embedded at build time; users never edit OAuth config.
 //! Protocol reference: https://developers.google.com/identity/protocols/oauth2/native-app
 
-use crate::{ChangesPage, CredentialStore, Credentials, DeletionRemote, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, ShortcutDetails, UploadRequest};
+use crate::{ChangesPage, CredentialStore, CredentialStoreError, Credentials, DeletionRemote, Drive, Entry, EntryAccess, Identity, MetadataChange, NameMetadata, Page, ProviderError, RemoteFile, ShortcutDetails, UploadRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
@@ -137,6 +137,11 @@ impl Google {
             .filter(|secret| !secret.is_empty()),
         #[cfg(test)]
         endpoint: None, })
+    }
+
+    /// Local build capability only: no credentials, authorization or provider IO.
+    pub fn publisher_configured(&self) -> bool {
+        self.client_id.is_some() && self.client_secret.is_some()
     }
 
     fn upload_client_builder() -> reqwest::ClientBuilder {
@@ -1604,12 +1609,16 @@ pub struct SecretService;
 impl CredentialStore for SecretService {
     fn load(&self, account: &str) -> anyhow::Result<Credentials> {
         validate_account(account)?;
-        let mut output = secret_tool(&["lookup", "application", "syncjetty", "account", account], None)?;
+        let application = secret_application()?;
+        let deadline = Instant::now() + KEYRING_TIMEOUT;
+        secret_service_state(&application, account, true, deadline)?;
+        let mut output = secret_tool(&["lookup", "application", &application, "account", account], None, deadline)
+            .map_err(|_| secret_service_state(&application, account, true, deadline).err().unwrap_or(CredentialStoreError::Other.into()))?;
         let mut refresh_token = match String::from_utf8(std::mem::take(&mut *output)) {
             Ok(token) => Zeroizing::new(token),
             Err(error) => {
                 let _invalid = Zeroizing::new(error.into_bytes());
-                anyhow::bail!("The desktop keyring returned an invalid Syncjetty credential; reconnect this account.");
+                return Err(CredentialStoreError::Other.into());
             }
         };
         // secret-tool writes one record terminator, which is not part of the secret.
@@ -1622,7 +1631,12 @@ impl CredentialStore for SecretService {
     fn save(&self, account: &str, credentials: &Credentials) -> anyhow::Result<()> {
         validate_account(account)?;
         validate_secret(&credentials.refresh_token)?;
-        secret_tool(&["store", "--label=Syncjetty Google Drive", "application", "syncjetty", "account", account], Some(&credentials.refresh_token))?;
+        let application = secret_application()?;
+        let deadline = Instant::now() + KEYRING_TIMEOUT;
+        secret_service_state(&application, account, false, deadline)?;
+        prepare_secret_collection(deadline)?;
+        secret_tool(&["store", "--label=Syncjetty Google Drive", "application", &application, "account", account], Some(&credentials.refresh_token), deadline)
+            .map_err(|_| secret_service_state(&application, account, false, deadline).err().unwrap_or(CredentialStoreError::Other.into()))?;
         Ok(())
     }
 
@@ -1632,38 +1646,175 @@ impl CredentialStore for SecretService {
         // SearchItems distinguishes an already-removed credential from a locked
         // or unavailable service; secret-tool's exit status cannot do that.
         let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
-            .map_err(|_| anyhow::anyhow!("Cannot reach the desktop Secret Service; account removal remains staged"))?;
-        let attributes = HashMap::from([("application", "syncjetty"), ("account", account)]);
-        let items = connection.call_sync(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems", Some(&(attributes,).to_variant()), None::<&glib::VariantTy>, gio::DBusCallFlags::NONE, 30_000, None::<&gio::Cancellable>)
-            .map_err(|_| anyhow::anyhow!("Secret Service search failed; unlock the keyring and retry disconnect"))?;
-        anyhow::ensure!(items.n_children() == 2 && items.child_value(1).n_children() == 0, "Selected credentials are locked; unlock the keyring and retry disconnect");
+            .map_err(|_| CredentialStoreError::Unavailable)?;
+        let application = secret_application()?;
+        let attributes = HashMap::from([("application", application.as_str()), ("account", account)]);
+        let items = connection.call_sync(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems", Some(&(attributes,).to_variant()), None::<&glib::VariantTy>, gio::DBusCallFlags::NO_AUTO_START, 30_000, None::<&gio::Cancellable>)
+            .map_err(secret_service_error)?;
+        if items.type_().as_str() != "(aoao)" { return Err(CredentialStoreError::Other.into()); }
+        if items.child_value(1).n_children() != 0 { return Err(CredentialStoreError::Locked.into()); }
         for item in items.child_value(0).iter() {
-            let path = item.str().ok_or_else(|| anyhow::anyhow!("Invalid Secret Service item identity"))?;
-            let response = connection.call_sync(Some("org.freedesktop.secrets"), path, "org.freedesktop.Secret.Item", "Delete", None::<&glib::Variant>, None::<&glib::VariantTy>, gio::DBusCallFlags::NONE, 30_000, None::<&gio::Cancellable>)
-                .map_err(|_| anyhow::anyhow!("Secret Service removal did not finish; account remains staged, retry disconnect"))?;
-            anyhow::ensure!(response.n_children() == 1 && response.child_value(0).str() == Some("/"), "Keyring requires approval; unlock it and retry disconnect. Cached contents remain retained");
+            let path = item.str().ok_or(CredentialStoreError::Other)?;
+            let response = connection.call_sync(Some("org.freedesktop.secrets"), path, "org.freedesktop.Secret.Item", "Delete", None::<&glib::Variant>, None::<&glib::VariantTy>, gio::DBusCallFlags::NO_AUTO_START, 30_000, None::<&gio::Cancellable>)
+                .map_err(secret_service_error)?;
+            if response.n_children() != 1 || response.child_value(0).str() != Some("/") { return Err(CredentialStoreError::Other.into()); }
         }
         Ok(())
     }
 }
 
+// The private live-acceptance host supplies this non-secret namespace to both
+// native metadata and secret-tool. Never inspect the installed namespace first.
+fn secret_application() -> anyhow::Result<String> {
+    match std::env::var("SYNCJETTY_SECRET_APPLICATION") {
+        Err(std::env::VarError::NotPresent) if std::env::var_os("SYNCJETTY_ACCEPTANCE_SESSION").is_none() => Ok("syncjetty".into()),
+        Ok(value) if value.strip_prefix("syncjetty-acceptance-").is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))) => Ok(value),
+        _ => Err(CredentialStoreError::Other.into()),
+    }
+}
+
+fn secret_service_error(error: glib::Error) -> anyhow::Error {
+    use gio::DBusError;
+    let remote = DBusError::remote_error(&error);
+    let error = if error.matches(gio::IOErrorEnum::Cancelled)
+        || remote.as_deref() == Some("org.freedesktop.Secret.Error.Cancelled") {
+        CredentialStoreError::Cancelled
+    } else if remote.as_deref() == Some("org.freedesktop.Secret.Error.IsLocked") {
+        CredentialStoreError::Locked
+    } else if error.matches(DBusError::ServiceUnknown) || error.matches(DBusError::NameHasNoOwner)
+        || error.matches(gio::IOErrorEnum::NotConnected) || error.matches(gio::IOErrorEnum::Closed) {
+        CredentialStoreError::Unavailable
+    } else { CredentialStoreError::Other };
+    error.into()
+}
+
+fn secret_service_state(application: &str, account: &str, loading: bool, deadline: Instant) -> anyhow::Result<()> {
+    use glib::variant::ToVariant;
+    let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        .map_err(|_| CredentialStoreError::Unavailable)?;
+    let attributes = HashMap::from([("application", application), ("account", account)]);
+    let items = connection.call_sync(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems", Some(&(attributes,).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, keyring_remaining(deadline)?, None::<&gio::Cancellable>)
+        .map_err(secret_service_error)?;
+    if items.type_().as_str() != "(aoao)" { return Err(CredentialStoreError::Other.into()); }
+    if items.child_value(1).n_children() > 0 { return Err(CredentialStoreError::Locked.into()); }
+    if loading {
+        if items.child_value(0).n_children() == 0 { return Err(CredentialStoreError::Missing.into()); }
+    } else {
+        // A missing item is normal on first save, but a locked destination is
+        // known evidence. Do not trigger an unlock/create prompt from reads.
+        let alias = connection.call_sync(Some("org.freedesktop.secrets"), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias", Some(&("default",).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, keyring_remaining(deadline)?, None::<&gio::Cancellable>)
+            .map_err(secret_service_error)?;
+        if alias.type_().as_str() != "(o)" { return Err(CredentialStoreError::Other.into()); }
+        let path = alias.child_value(0);
+        let path = path.str().ok_or(CredentialStoreError::Other)?;
+        if path != "/" {
+            let locked = connection.call_sync(Some("org.freedesktop.secrets"), path, "org.freedesktop.DBus.Properties", "Get", Some(&("org.freedesktop.Secret.Collection", "Locked").to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, keyring_remaining(deadline)?, None::<&gio::Cancellable>)
+                .map_err(secret_service_error)?;
+            let locked = locked.get::<(glib::Variant,)>().and_then(|(value,)| value.get::<bool>()).ok_or(CredentialStoreError::Other)?;
+            if locked { return Err(CredentialStoreError::Locked.into()); }
+        }
+    }
+    Ok(())
+}
+
+// Keep secret transport in libsecret. Only collection creation needs native
+// prompting: a helper exit status loses Completed.dismissed on first save.
+fn prepare_secret_collection(deadline: Instant) -> anyhow::Result<()> {
+    use glib::variant::ToVariant;
+    let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        .map_err(|_| CredentialStoreError::Unavailable)?;
+    // Prompts belong to a connection. A private connection plus the returned
+    // path and unique service owner cannot consume another operation's prompt.
+    let connection = gio::DBusConnection::for_address_sync(&address,
+        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None::<&gio::DBusAuthObserver>, None::<&gio::Cancellable>)
+        .map_err(|_| CredentialStoreError::Unavailable)?;
+    let outcome = (|| {
+        let owner = connection.call_sync(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+            Some(&("org.freedesktop.secrets",).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START,
+            keyring_remaining(deadline)?, None::<&gio::Cancellable>).map_err(secret_service_error)?;
+        let (owner,) = owner.get::<(String,)>().ok_or(CredentialStoreError::Other)?;
+        let alias = connection.call_sync(Some(&owner), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "ReadAlias",
+            Some(&("default",).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START,
+            keyring_remaining(deadline)?, None::<&gio::Cancellable>).map_err(secret_service_error)?;
+        if alias.type_().as_str() != "(o)" { return Err(CredentialStoreError::Other.into()); }
+        if alias.child_value(0).str() != Some("/") { return Ok(()); }
+        let properties = HashMap::from([("org.freedesktop.Secret.Collection.Label", "Default keyring".to_variant())]);
+        let created = connection.call_sync(Some(&owner), "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "CreateCollection",
+            Some(&(properties, "default").to_variant()), None, gio::DBusCallFlags::NO_AUTO_START,
+            keyring_remaining(deadline)?, None::<&gio::Cancellable>).map_err(secret_service_error)?;
+        if created.type_().as_str() != "(oo)" { return Err(CredentialStoreError::Other.into()); }
+        let prompt = created.child_value(1);
+        let prompt = prompt.str().ok_or(CredentialStoreError::Other)?;
+        if prompt == "/" {
+            return if created.child_value(0).str() != Some("/") { Ok(()) } else { Err(CredentialStoreError::Other.into()) };
+        }
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| {
+            let completed = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let main_loop = glib::MainLoop::new(Some(&context), false);
+            let result = completed.clone();
+            let signal_loop = main_loop.clone();
+            let subscription = connection.signal_subscribe(Some(&owner), Some("org.freedesktop.Secret.Prompt"), Some("Completed"),
+                Some(prompt), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, _, parameters| {
+                    let outcome = match parameters.get::<(bool, glib::Variant)>() {
+                        Some((true, _)) => Err(CredentialStoreError::Cancelled),
+                        Some((false, value)) if value.type_().as_str() == "o" && value.str() != Some("/") => Ok(()),
+                        _ => Err(CredentialStoreError::Other),
+                    };
+                    *result.borrow_mut() = Some(outcome);
+                    signal_loop.quit();
+                });
+            let outcome = (|| {
+                // Install the subscription before Prompt, including services which
+                // emit Completed before returning the method reply.
+                let remaining = keyring_remaining(deadline)?;
+                let timeout_loop = main_loop.clone();
+                let timeout = glib::timeout_source_new(Duration::from_millis(remaining as u64), None,
+                    glib::Priority::DEFAULT, move || { timeout_loop.quit(); glib::ControlFlow::Break });
+                timeout.attach(Some(&context));
+                let prompted = connection.call_sync(Some(&owner), prompt, "org.freedesktop.Secret.Prompt", "Prompt",
+                    Some(&("",).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START,
+                    remaining, None::<&gio::Cancellable>).map_err(secret_service_error);
+                if prompted.is_ok() { main_loop.run(); }
+                timeout.destroy();
+                prompted?;
+                completed.borrow_mut().take().unwrap_or(Err(CredentialStoreError::Other)).map_err(Into::into)
+            })();
+            connection.signal_unsubscribe(subscription);
+            outcome
+        }).map_err(|_| CredentialStoreError::Other)?
+    })();
+    // Disconnect invalidates any unfinished prompt, including timeout/error
+    // exits. Never leave a prompt that could publish after we reported failure.
+    let _ = connection.close_sync(None::<&gio::Cancellable>);
+    outcome
+}
+
 fn validate_account(account: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(valid_id(account), "Cannot address the desktop keyring with an invalid Google account identifier");
+    if !valid_id(account) { return Err(CredentialStoreError::Other.into()); }
     Ok(())
 }
 
 fn validate_secret(secret: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(!secret.is_empty() && secret.len() <= MAX_SECRET && !secret.chars().any(char::is_control),
-        "The desktop keyring credential is missing or invalid; reconnect this account");
+    if secret.is_empty() || secret.len() > MAX_SECRET || secret.chars().any(char::is_control) {
+        return Err(CredentialStoreError::Other.into());
+    }
     Ok(())
 }
 
-fn secret_tool(args: &[&str], secret: Option<&str>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+fn keyring_remaining(deadline: Instant) -> anyhow::Result<i32> {
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_millis();
+    if remaining == 0 { return Err(CredentialStoreError::Other.into()); }
+    Ok(remaining.min(i32::MAX as u128) as i32)
+}
+
+fn secret_tool(args: &[&str], secret: Option<&str>, deadline: Instant) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    keyring_remaining(deadline)?;
     let mut child = ProcessCommand::new("secret-tool").args(args)
         .stdin(if secret.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|_| anyhow::anyhow!("Cannot open the desktop Secret Service. Install secret-tool (libsecret), run a desktop keyring service, and unlock it; Syncjetty does not store credentials in plaintext."))?;
-    let deadline = Instant::now() + KEYRING_TIMEOUT;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (out_tx, out_rx) = mpsc::channel();

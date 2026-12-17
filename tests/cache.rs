@@ -1121,6 +1121,136 @@ async fn recursive_folder_intent_survives_offline_restart_and_discovers_future_n
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_pin_recovers_interrupted_and_incomplete_discovery_without_a_mount() {
+    for interrupted in [Discovery::Loading, Discovery::Failed("Temporary directory failure".into()), Discovery::Partial] {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("state.sqlite");
+        let cloud = Arc::new(Cloud::default());
+        cloud.folder_tree("alice");
+        let vault = Arc::new(Vault::default());
+        let space = Arc::new(Space::default());
+        let engine = open(&database, &cloud, &vault, &space);
+        connect(&engine).await;
+        let mut snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(engine.shutdown().await);
+        drop(engine);
+        let seeded = &mut snapshot.accounts[0];
+        seeded.activated = true;
+        seeded.mount_path = temp.path().join("unused-mount");
+        std::fs::create_dir(&seeded.mount_path).unwrap();
+        let metadata = std::fs::metadata(&seeded.mount_path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        seeded.mount_identity = Some((metadata.dev(), metadata.ino()));
+        let listing = |folder: &str, entries, verified, incomplete| Listing {
+            folder_id: folder.into(), entries, state: interrupted.clone(), next_page: None,
+            last_success: None, incomplete, change_cursor: None, retry_cursor: None,
+            replay_pending: false, namespace_verified: verified, duplicate_names: Default::default(),
+            verified_names: Default::default(), represented_collisions: Default::default(),
+        };
+        seeded.listings = vec![
+            listing("root", vec![cloud.item("alice", "project").file.entry], false, false),
+            listing("project", vec![cloud.item("alice", "alpha").file.entry, cloud.item("alice", "nested").file.entry], true, true),
+        ];
+        seeded.discovery_holds.insert("project".into(), "Incomplete inventory; retry discovery".into());
+        seeded.pins.push(FilePin { entry_id: "project".into(), state: PinState::Queued, progress: None });
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute("UPDATE state SET snapshot=?1 WHERE id=1", [serde_json::to_string(&snapshot).unwrap()]).unwrap();
+        drop(connection);
+
+        let engine = open(&database, &cloud, &vault, &space);
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        assert!(!matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Available { .. })), "retained metadata is not proof of offline availability");
+        assert_eq!(cloud.transfers("alice", "alpha"), 0);
+        // Metadata can become stale after discovery but before the first open.
+        cloud.edit("alice", "alpha", b"new config");
+        pin(&engine, "alice", "project", true).await;
+        let snapshot = wait(&engine, |snapshot| matches!(pin_state(snapshot, "alice", "project"), Some(PinState::Available { bytes }) if *bytes == (b"new config".len() + BETA.len()) as u64)).await;
+        let progress = folder_progress(&snapshot, "project");
+        assert!(progress.discovery_complete && progress.exceptions.is_empty(), "recovery left exceptions: {:?}", progress.exceptions);
+        assert_eq!(progress.entries.iter().map(|entry| entry.entry_id.as_str()).collect::<std::collections::BTreeSet<_>>(), ["alpha", "beta"].into_iter().collect());
+        assert!(account(&snapshot, "alice").discovery_holds.is_empty());
+        assert_eq!(cloud.transfers("alice", "alpha"), 1);
+        assert_eq!(cloud.transfers("alice", "beta"), 1);
+        cloud.assert_no_deletes();
+        assert!(engine.shutdown().await);
+    }
+}
+
+#[tokio::test]
+async fn recursive_pin_progress_keeps_snapshots_responsive_with_many_held_descendants() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("state.sqlite");
+    let cloud = Arc::new(Cloud::default());
+    let vault = Arc::new(Vault::default());
+    let space = Arc::new(Space::default());
+    let engine = open(&database, &cloud, &vault, &space);
+    connect(&engine).await;
+    let mut snapshot = engine.command(Command::Snapshot).await.unwrap();
+    assert!(engine.shutdown().await);
+    drop(engine);
+    let seeded = &mut snapshot.accounts[0];
+    seeded.activated = true;
+    seeded.work_offline = true;
+    seeded.mount_path = temp.path().join("unused-mount");
+    std::fs::create_dir(&seeded.mount_path).unwrap();
+    let metadata = std::fs::metadata(&seeded.mount_path).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    seeded.mount_identity = Some((metadata.dev(), metadata.ino()));
+    let empty = |id: &str| Listing {
+        folder_id: id.into(), entries: Vec::new(), state: Discovery::Complete, next_page: None,
+        last_success: None, incomplete: false, change_cursor: None, retry_cursor: None,
+        replay_pending: false, namespace_verified: true, duplicate_names: Default::default(),
+        verified_names: Default::default(), represented_collisions: Default::default(),
+    };
+    seeded.listings.clear();
+    let mut root = empty("project");
+    for folder in 0..96 {
+        let id = format!("folder-{folder}");
+        let mut entry = cloud.item("alice", "root").file.entry;
+        entry.id = id.clone();
+        entry.name = id.clone();
+        entry.parents = vec!["project".into()];
+        root.entries.push(entry);
+        let mut listing = empty(&id);
+        for leaf in 0..4 {
+            let mut entry = cloud.item("alice", "alpha").file.entry;
+            entry.id = format!("{id}-leaf-{leaf}");
+            entry.name = entry.id.clone();
+            entry.parents = vec![id.clone()];
+            listing.entries.push(entry);
+        }
+        if folder % 8 == 0 { seeded.discovery_holds.insert(listing.entries[0].id.clone(), "Access uncertain".into()); }
+        seeded.listings.push(listing);
+    }
+    seeded.listings.push(root);
+    let mut parent = empty("root");
+    let mut project = cloud.item("alice", "root").file.entry;
+    project.id = "project".into();
+    project.name = "project".into();
+    project.parents = vec!["root".into()];
+    parent.entries.push(project);
+    seeded.listings.push(parent);
+    seeded.pins.push(FilePin { entry_id: "project".into(), state: PinState::Queued, progress: None });
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection.execute("UPDATE state SET snapshot=?1 WHERE id=1", [serde_json::to_string(&snapshot).unwrap()]).unwrap();
+    drop(connection);
+    let engine = open(&database, &cloud, &vault, &space);
+    let started = std::time::Instant::now();
+    for _ in 0..4 {
+        let snapshot = engine.command(Command::Snapshot).await.unwrap();
+        let progress = folder_progress(&snapshot, "project");
+        assert_eq!(progress.entries.len(), 384);
+        assert_eq!(progress.exceptions.len(), 12);
+        assert!(!progress.discovery_complete);
+        assert!(matches!(pin_state(&snapshot, "alice", "project"), Some(PinState::Error(_))));
+    }
+    let elapsed = started.elapsed();
+    eprintln!("Four pin snapshots (96 folders, 384 leaves, 12 holds): {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "pin progress starved snapshot access: {elapsed:?}");
+    assert!(engine.shutdown().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_folder_file_and_shortcut_pins_release_only_their_own_retention_requirement() {
     if !fuse_enabled() { return; }
     let temp = tempfile::tempdir().unwrap();

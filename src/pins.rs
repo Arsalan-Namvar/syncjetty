@@ -9,6 +9,68 @@ fn known_entry<'a>(account: &'a Account, id: &str) -> Option<&'a Entry> {
         .find(|entry| entry.id == id && !namespace::hidden(account, id))
 }
 
+// One inventory per refresh, not one full-account graph and metadata scan per leaf.
+struct PinInventory<'a> {
+    account: &'a Account,
+    entries: HashMap<&'a str, (&'a Entry, Option<&'a Listing>)>,
+    listings: HashMap<&'a str, &'a Listing>,
+    downloads: HashMap<(&'a str, Option<&'a str>), &'a Download>,
+    uploads: HashMap<&'a str, &'a PendingUpload>,
+    previous: HashMap<&'a str, &'a PinState>,
+    held: HashSet<&'a str>,
+}
+
+impl<'a> PinInventory<'a> {
+    fn new(account: &'a Account) -> Self {
+        let hidden = account.namespace_changes.iter().filter(|change| change.desired.is_none())
+            .map(|change| change.entry_id.as_str()).collect::<HashSet<_>>();
+        let mut entries = HashMap::new();
+        for listing in &account.listings {
+            for entry in &listing.entries {
+                if !hidden.contains(entry.id.as_str()) {
+                    entries.entry(entry.id.as_str()).or_insert((entry, Some(listing)));
+                }
+            }
+        }
+        for entry in &account.shortcut_targets {
+            if !hidden.contains(entry.id.as_str()) {
+                entries.entry(entry.id.as_str()).or_insert((entry, None));
+            }
+        }
+        let mut held = account.discovery_holds.keys().map(|id| mount_entry_id(account, id))
+            .chain(account.listings.iter().filter(|listing| listing.incomplete).map(|listing| listing.folder_id.as_str()))
+            .collect::<HashSet<_>>();
+        if !held.is_empty() {
+            // Match discovery::scope_held membership and explicit-parent edges.
+            let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+            for listing in &account.listings {
+                for entry in &listing.entries {
+                    children.entry(&listing.folder_id).or_default().push(&entry.id);
+                    for parent in &entry.parents {
+                        if parent != &listing.folder_id { children.entry(parent).or_default().push(&entry.id); }
+                    }
+                }
+            }
+            let mut pending = held.iter().copied().collect::<Vec<_>>();
+            while let Some(id) = pending.pop() {
+                if let Some(descendants) = children.get(id) {
+                    for &child in descendants {
+                        if held.insert(child) { pending.push(child); }
+                    }
+                }
+            }
+        }
+        Self {
+            account, entries, held,
+            listings: account.listings.iter().map(|listing| (listing.folder_id.as_str(), listing)).collect(),
+            downloads: account.downloads.iter().rev().map(|download| ((download.entry_id.as_str(), download.version.as_deref()), download)).collect(),
+            uploads: account.uploads.iter().rev().map(|upload| (upload.entry_id.as_str(), upload)).collect(),
+            previous: account.pins.iter().rev().filter_map(|pin| pin.progress.as_ref())
+                .flat_map(|progress| progress.entries.iter().rev().map(|entry| (entry.entry_id.as_str(), &entry.state))).collect(),
+        }
+    }
+}
+
 impl Engine {
     pub(super) async fn pin_file(
         &self,
@@ -76,9 +138,10 @@ impl Engine {
         Ok(())
     }
 
-    fn file_pin_state(&self, account: &Account, id: &str, previous: &PinState) -> Result<PinState> {
-        let entry = known_entry(account, id);
-        let upload = account.uploads.iter().find(|upload| upload.entry_id == id);
+    fn file_pin_state(&self, inventory: &PinInventory<'_>, id: &str, previous: &PinState) -> Result<PinState> {
+        let account = inventory.account;
+        let entry = inventory.entries.get(id).map(|(entry, _)| *entry);
+        let upload = inventory.uploads.get(id).copied();
         let local = upload.filter(|upload| {
             !matches!(upload.state, UploadState::Uploaded)
                 || entry.is_none_or(|entry| {
@@ -114,22 +177,16 @@ impl Engine {
         let Some(entry) = entry else {
             return Ok(PinState::Error("Pinned entry is no longer accessible in this account; retained contents do not authorize any cloud deletion.".into()));
         };
-        if let Some(listing) = account
-            .listings
-            .iter()
-            .find(|listing| listing.entries.iter().any(|entry| entry.id == id))
+        if let Some((_, Some(listing))) = inventory.entries.get(id)
         {
             if let Some(reason) = account.entry_hold(listing, entry) {
                 return Ok(PinState::Error(reason));
             }
         }
-        if discovery::scope_held(account, id) {
+        if inventory.held.contains(id) {
             return Ok(PinState::Error("Storage or access is uncertain; retained contents do not prove current offline availability".into()));
         }
-        let download = account
-            .downloads
-            .iter()
-            .find(|download| download.entry_id == id && download.version == entry.version);
+        let download = inventory.downloads.get(&(id, entry.version.as_deref()));
         let total = entry
             .size
             .as_deref()
@@ -155,122 +212,117 @@ impl Engine {
         })
     }
 
-    fn tree_pin_progress(&self, account: &Account, root: &str) -> Result<PinProgress> {
+    fn tree_pin_progress(&self, inventory: &PinInventory<'_>, root: &str) -> Result<PinProgress> {
+        let account = inventory.account;
         let mut progress = PinProgress {
             discovery_complete: true,
             ..Default::default()
         };
-        let mut pending = vec![(root.to_owned(), HashSet::new())];
+        let mut pending = vec![(root, false)];
         let mut completed = HashSet::new();
-        while let Some((id, mut ancestors)) = pending.pop() {
-            if !ancestors.insert(id.clone()) {
+        let mut ancestors = HashSet::new();
+        while let Some((id, leaving)) = pending.pop() {
+            if leaving {
+                ancestors.remove(id);
+                continue;
+            }
+            if ancestors.contains(id) {
                 progress.exceptions.push(PinException {
-                    entry_id: id,
+                    entry_id: id.into(),
                     reason: "Shortcut/folder traversal cycle; only the originating account is used"
                         .into(),
                 });
                 continue;
             }
-            if !completed.insert(id.clone()) {
+            if !completed.insert(id) {
                 continue;
             }
-            let Some(entry) = known_entry(account, &id) else {
+            ancestors.insert(id);
+            pending.push((id, true));
+            let Some(&(entry, listing)) = inventory.entries.get(id) else {
                 progress.discovery_complete = false;
                 progress.exceptions.push(PinException {
-                    entry_id: id,
+                    entry_id: id.into(),
                     reason: "Entry inaccessible in the originating account".into(),
                 });
                 continue;
             };
-            if let Some(reason) = account
-                .listings
-                .iter()
-                .find(|listing| listing.entries.iter().any(|entry| entry.id == id))
-                .and_then(|listing| account.entry_hold(listing, entry))
+            if let Some(reason) = listing.and_then(|listing| account.entry_hold(listing, entry))
             {
+                if listing.is_some_and(|listing| listing.state != Discovery::Complete || listing.incomplete || listing.replay_pending) {
+                    progress.discovery_complete = false;
+                }
                 if !entry.mime_type.starts_with("application/vnd.google-apps.") {
-                    progress.entries.push(PinEntry { entry_id: id.clone(), state: PinState::Error(reason.clone()) });
+                    progress.entries.push(PinEntry { entry_id: id.into(), state: PinState::Error(reason.clone()) });
                 }
                 progress.exceptions.push(PinException {
-                    entry_id: id,
+                    entry_id: id.into(),
                     reason,
                 });
                 continue;
             }
-            if discovery::scope_held(account, &id) {
+            if inventory.held.contains(id) {
                 progress.discovery_complete = false;
                 if !entry.mime_type.starts_with("application/vnd.google-apps.") {
-                    progress.entries.push(PinEntry { entry_id: id.clone(), state: PinState::Error("Storage or access is uncertain; offline availability incomplete".into()) });
+                    progress.entries.push(PinEntry { entry_id: id.into(), state: PinState::Error("Storage or access is uncertain; offline availability incomplete".into()) });
                 }
                 progress.exceptions.push(PinException {
-                    entry_id: id,
+                    entry_id: id.into(),
                     reason: "Storage or access is uncertain; offline availability incomplete"
                         .into(),
                 });
                 continue;
             }
             if entry.is_shortcut() {
-                if let Some(reason) = account.shortcut_errors.get(&id) {
+                if let Some(reason) = account.shortcut_errors.get(id) {
                     progress.exceptions.push(PinException {
-                        entry_id: id.clone(),
+                        entry_id: id.into(),
                         reason: reason.clone(),
                     });
                 }
                 if let Some(target) = entry
                     .shortcut
                     .as_ref()
-                    .and_then(|details| known_entry(account, &details.target_id))
+                    .and_then(|details| inventory.entries.get(details.target_id.as_str()).map(|(entry, _)| *entry))
                 {
-                    pending.push((target.id.clone(), ancestors));
+                    pending.push((&target.id, false));
                 } else {
                     progress.discovery_complete = false;
                 }
             } else if entry.is_folder() {
-                if let Some(listing) = account
-                    .listings
-                    .iter()
-                    .find(|listing| listing.folder_id == id)
+                if let Some(listing) = inventory.listings.get(id)
                 {
-                    if listing.state != Discovery::Complete {
+                    if listing.state != Discovery::Complete || listing.incomplete || listing.replay_pending {
                         progress.discovery_complete = false;
                     }
                     if let Discovery::Failed(reason) = &listing.state {
                         progress.exceptions.push(PinException {
-                            entry_id: id.clone(),
+                            entry_id: id.into(),
                             reason: reason.clone(),
                         });
                     }
                     for child in &listing.entries {
-                        pending.push((child.id.clone(), ancestors.clone()));
+                        pending.push((&child.id, false));
                     }
                 } else {
                     progress.discovery_complete = false;
                 }
             } else if entry.mime_type.starts_with("application/vnd.google-apps.") {
                 progress.exceptions.push(PinException {
-                    entry_id: id,
+                    entry_id: id.into(),
                     reason: "Native Google document: browser only, not available offline".into(),
                 });
             } else {
-                let previous = account
-                    .pins
-                    .iter()
-                    .find_map(|pin| {
-                        pin.progress.as_ref().and_then(|progress| {
-                            progress.entries.iter().find(|entry| entry.entry_id == id)
-                        })
-                    })
-                    .map(|entry| &entry.state)
-                    .unwrap_or(&PinState::Queued);
-                let state = self.file_pin_state(account, &id, previous)?;
+                let previous = inventory.previous.get(id).copied().unwrap_or(&PinState::Queued);
+                let state = self.file_pin_state(inventory, id, previous)?;
                 if let PinState::Error(reason) = &state {
                     progress.exceptions.push(PinException {
-                        entry_id: id.clone(),
+                        entry_id: id.into(),
                         reason: reason.clone(),
                     });
                 }
                 progress.entries.push(PinEntry {
-                    entry_id: id,
+                    entry_id: id.into(),
                     state,
                 });
             }
@@ -291,12 +343,14 @@ impl Engine {
                 });
             }
         }
-        for index in 0..account.pins.len() {
-            let pin = &account.pins[index];
-            if known_entry(account, &pin.entry_id)
-                .is_some_and(|entry| entry.is_folder() || entry.is_shortcut())
+        if account.pins.is_empty() { return Ok(()); }
+        let inventory = PinInventory::new(account);
+        let mut refreshed = Vec::with_capacity(account.pins.len());
+        for pin in &account.pins {
+            if inventory.entries.get(pin.entry_id.as_str())
+                .is_some_and(|(entry, _)| entry.is_folder() || entry.is_shortcut())
             {
-                let progress = self.tree_pin_progress(account, &pin.entry_id)?;
+                let progress = self.tree_pin_progress(&inventory, &pin.entry_id)?;
                 let mut bytes = 0u64;
                 let mut total = 0u64;
                 let mut available = true;
@@ -317,8 +371,8 @@ impl Engine {
                         _ => {
                             available = false;
                             total = total.saturating_add(
-                                known_entry(account, &leaf.entry_id)
-                                    .and_then(|entry| entry.size.as_deref()?.parse::<u64>().ok())
+                                inventory.entries.get(leaf.entry_id.as_str())
+                                    .and_then(|(entry, _)| entry.size.as_deref()?.parse::<u64>().ok())
                                     .unwrap_or(0),
                             );
                         }
@@ -336,20 +390,25 @@ impl Engine {
                 } else {
                     PinState::Queued
                 };
-                account.pins[index].state = state;
-                account.pins[index].progress = Some(progress);
+                refreshed.push((state, Some(progress)));
             } else {
-                let state = self.file_pin_state(account, &pin.entry_id, &pin.state)?;
-                let id = account.pins[index].entry_id.clone();
-                if let Some(progress) = &mut account.pins[index].progress {
+                let state = self.file_pin_state(&inventory, &pin.entry_id, &pin.state)?;
+                let id = pin.entry_id.clone();
+                let mut progress = pin.progress.clone();
+                if let Some(progress) = &mut progress {
                     progress.discovery_complete = false;
                     progress.exceptions = vec![PinException {
                         entry_id: id,
                         reason: "Pinned root inaccessible in the originating account".into(),
                     }];
                 }
-                account.pins[index].state = state;
+                refreshed.push((state, progress));
             }
+        }
+        drop(inventory);
+        for (pin, (state, progress)) in account.pins.iter_mut().zip(refreshed) {
+            pin.state = state;
+            pin.progress = progress;
         }
         Ok(())
     }
@@ -364,6 +423,39 @@ impl Engine {
                     && !account.needs_reconnect
                     && account.pins.iter().any(|pin| pin.entry_id == root)
             })
+    }
+
+    // Mounted reads may use a retained namespace. A pin needs current, complete
+    // discovery before it can prove availability or release discovery holds.
+    async fn pin_listing(&self, account_id: &str, folder_id: &str) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut restarted = false;
+        let mut requested = false;
+        loop {
+            anyhow::ensure!(tokio::time::Instant::now() < deadline, "Pin directory discovery timed out; retry when online");
+            let state = self.0.state.lock().await;
+            let account = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id).context("Unknown account")?;
+            anyhow::ensure!(!account.work_offline && !account.paused && !account.needs_reconnect, "Pin discovery is paused; retry when online");
+            let listing = account.listings.iter().find(|listing| listing.folder_id == folder_id);
+            let held = account.discovery_holds.keys().any(|id| mount_entry_id(account, id) == folder_id);
+            if listing.is_some_and(|listing| listing.state == Discovery::Complete && !listing.incomplete && !listing.replay_pending) && !held {
+                return Ok(());
+            }
+            if account.listings.iter().any(|listing| listing.state == Discovery::Loading) {
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                continue;
+            }
+            anyhow::ensure!(!requested || !listing.is_some_and(|listing| matches!(listing.state, Discovery::Failed(_))), "Pin directory discovery failed; retry when access is restored");
+            let more = listing.is_some_and(|listing| listing.next_page.is_some() || listing.replay_pending);
+            if !more {
+                anyhow::ensure!(!restarted, "Incomplete or failed pin discovery; retry when access is restored");
+                restarted = true;
+            }
+            drop(state);
+            self.command(Command::Browse { account_id: account_id.into(), folder_id: folder_id.into(), more }).await?;
+            requested = true;
+        }
     }
 
     pub(super) fn sync_file_pins<'a>(
@@ -392,6 +484,7 @@ impl Engine {
                     .map(|pin| pin.entry_id.clone())
                     .collect::<Vec<_>>()
             };
+            let mut attempted = HashSet::new();
             for root in roots {
                 let mut pending = vec![root.clone()];
                 let mut visited = HashSet::new();
@@ -401,6 +494,30 @@ impl Engine {
                     }
                     if !visited.insert(id.clone()) {
                         continue;
+                    }
+                    // Repair containing directories from the outside in before
+                    // provisional name/scope holds can prune a recoverable tree.
+                    let directories = {
+                        let state = self.0.state.lock().await;
+                        let Some(account) = state.snapshot.accounts.iter().find(|account| account.identity.id == account_id) else { break; };
+                        let mut directories = Vec::new();
+                        let mut ancestors = HashSet::new();
+                        let mut current = id.as_str();
+                        while ancestors.insert(current) {
+                            let Some(listing) = account.listings.iter().find(|listing| listing.entries.iter().any(|entry| entry.id == current)) else { break; };
+                            directories.push(listing.folder_id.clone());
+                            current = &listing.folder_id;
+                        }
+                        directories.reverse();
+                        if known_entry(account, &id).is_some_and(Entry::is_folder) {
+                            directories.push(id.clone());
+                        }
+                        directories
+                    };
+                    for directory in directories {
+                        if attempted.insert(directory.clone()) {
+                            let _ = self.pin_listing(account_id, &directory).await;
+                        }
                     }
                     let entry = {
                         let state = self.0.state.lock().await;
@@ -437,35 +554,8 @@ impl Engine {
                             pending.push(target.id);
                         }
                     } else if entry.is_folder() {
-                        // Complete discovery is shared with mounted reads, but its
-                        // filtered result is not used: held names must be exceptions.
-                        let retry = {
-                            let state = self.0.state.lock().await;
-                            state
-                                .snapshot
-                                .accounts
-                                .iter()
-                                .find(|account| account.identity.id == account_id)
-                                .and_then(|account| {
-                                    account
-                                        .listings
-                                        .iter()
-                                        .find(|listing| listing.folder_id == id)
-                                })
-                                .is_some_and(|listing| {
-                                    matches!(listing.state, Discovery::Failed(_))
-                                })
-                        };
-                        if retry {
-                            let _ = self
-                                .command(Command::Browse {
-                                    account_id: account_id.into(),
-                                    folder_id: id.clone(),
-                                    more: false,
-                                })
-                                .await;
-                        }
-                        let _ = self.filesystem_listing(account_id, &id).await;
+                        // Use the unfiltered inventory so real held names remain
+                        // visible as exceptions rather than disappearing from pins.
                         let state = self.0.state.lock().await;
                         if let Some(listing) = state
                             .snapshot

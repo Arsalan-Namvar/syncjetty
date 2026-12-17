@@ -90,6 +90,7 @@ struct Shared {
     disk: Arc<dyn DiskSpace>,
     reserved_bytes: StdMutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
     sync_worker_started: std::sync::atomic::AtomicBool,
+    cache_refresh: std::sync::atomic::AtomicBool,
 }
 struct MountedSession {
     session: fuser::BackgroundSession,
@@ -152,6 +153,7 @@ struct State {
     next_authorization: u64,
     authorization_reservations: HashMap<String, AuthorizationReservation>,
     generation: u64,
+    revision: u64,
 }
 impl State {
     fn authorization_id(&mut self) -> Result<String> {
@@ -190,6 +192,7 @@ impl State {
     }
 
     fn persist(&mut self) -> Result<()> {
+        self.revision = self.revision.wrapping_add(1);
         crate::notifications::reconcile(&mut self.snapshot);
         let json = serde_json::to_string(&self.snapshot)?;
         if let Err(error) = self.database.execute("INSERT INTO state(id, snapshot) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot", params![json]) {
@@ -235,6 +238,10 @@ impl Engine {
     }
 
     pub(crate) async fn stopped(&self) { self.0.stopped.cancelled().await; }
+
+    pub(crate) async fn notification_snapshot(&self) -> crate::notifications::DeliveryState {
+        self.0.state.lock().await.snapshot.notifications.clone()
+    }
 
     pub(crate) async fn notification_delivery(&self, key: Option<&str>, outcome: crate::notifications::Outcome, status: &str) -> Result<()> {
         let mut state = self.0.state.lock().await;
@@ -372,7 +379,7 @@ impl Engine {
         let mut nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let authorization_nonce = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut state = State { database, snapshot, authorization: CancellationToken::new(), authorization_settled: CancellationToken::new(), authorization_nonce, next_authorization: 0, authorization_reservations: HashMap::new(), generation: 0 };
+        let mut state = State { database, snapshot, authorization: CancellationToken::new(), authorization_settled: CancellationToken::new(), authorization_nonce, next_authorization: 0, authorization_reservations: HashMap::new(), generation: 0, revision: 0 };
         state.persist()?;
         let cache = path.with_extension("cache");
         fs::create_dir_all(&cache)?;
@@ -380,13 +387,54 @@ impl Engine {
         anyhow::ensure!(metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == unsafe { libc::geteuid() }, "Cache must be a private directory owned by this user");
         fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
         let fenced = state.snapshot.disconnect_removals.iter().map(|removal| removal.identity.id.clone()).collect();
-        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), next_mount_token: std::sync::atomic::AtomicU64::new(1), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(Admission { fenced, ..Default::default() }), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), discovery_cancellation: StdMutex::new(CancellationToken::new()), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false) }));
+        let engine = Self(Arc::new(Shared { state: Mutex::new(state), publication: Mutex::new(()), dependencies, account_locks: StdMutex::new(HashMap::new()), mounts: StdMutex::new(HashMap::new()), next_mount_token: std::sync::atomic::AtomicU64::new(1), lifecycle: Mutex::new(()), content: StdMutex::new(HashMap::new()), transfers: StdMutex::new(HashMap::new()), stopping: std::sync::atomic::AtomicBool::new(false), work: StdMutex::new(Admission { fenced, ..Default::default() }), idle: tokio::sync::Notify::new(), quit: Mutex::new(()), stopped: CancellationToken::new(), discovery_cancellation: StdMutex::new(CancellationToken::new()), cache, storage: Mutex::new(()), disk, reserved_bytes: StdMutex::new(HashMap::new()), sync_worker_started: std::sync::atomic::AtomicBool::new(false), cache_refresh: std::sync::atomic::AtomicBool::new(false) }));
         engine.recover_cache()?;
         Ok(engine)
     }
 
+    /// Health projects only current in-memory metadata: no mount, cache or disk work.
+    pub(crate) async fn health(&self) -> Result<serde_json::Value> {
+        let state = self.0.state.lock().await;
+        crate::workspace::health(&state.snapshot)
+    }
+
+    fn enqueue_cache_refresh(&self) {
+        let Ok(work) = self.admit_work() else { return; };
+        if self.0.cache_refresh.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _work = work;
+            // Scan outside state ownership: filesystem stalls must not block health.
+            let (mut snapshot, revision) = {
+                let state = engine.0.state.lock().await;
+                (state.snapshot.clone(), state.revision)
+            };
+            let scanner = engine.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scanner.refresh_cache_snapshot(&mut snapshot)?;
+                Ok::<_, anyhow::Error>(snapshot)
+            }).await;
+            if let Ok(Ok(snapshot)) = result {
+                let mut state = engine.0.state.lock().await;
+                // Every state mutation commits through persist. A scan started
+                // before any newer intent/progress commit is discarded in full.
+                if state.revision == revision {
+                    for (account, scanned) in state.snapshot.accounts.iter_mut().zip(snapshot.accounts) {
+                        account.cache_usage = scanned.cache_usage;
+                        account.pins = scanned.pins;
+                    }
+                }
+            }
+            engine.0.cache_refresh.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     /// Connect and Browse enqueue bounded work; consumers poll Snapshot for progress.
     pub async fn command(&self, command: Command) -> Result<Snapshot> {
+        if matches!(command, Command::Snapshot) {
+            self.enqueue_cache_refresh();
+            return Ok(self.0.state.lock().await.snapshot.clone());
+        }
         if matches!(command, Command::Quit) {
             // A disconnected control client must not cancel an in-flight stop.
             let engine = self.clone();
@@ -443,7 +491,7 @@ impl Engine {
                 }).await??;
                 return Ok(self.0.state.lock().await.snapshot.clone());
             },
-            Command::Snapshot => { self.refresh_cache_usage(&mut state)?; },
+            Command::Snapshot => unreachable!("Snapshot is a read-only projection before maintenance"),
             Command::SetCacheBudget { account_id, cache_bytes } => {
                 anyhow::ensure!(cache_bytes > 0 && cache_bytes <= i64::MAX as u64, "Cache budget must be a positive byte count");
                 let account = state.snapshot.accounts.iter_mut().find(|account| account.identity.id == account_id).context("Unknown account")?;

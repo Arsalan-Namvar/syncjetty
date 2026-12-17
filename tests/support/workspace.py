@@ -877,6 +877,49 @@ def command(value):
             records[key] = remote_record(key, "invalid/" + key)
         path.write_text(json.dumps(records))
         return None
+    if action == "pending-pin-exceptions":
+        fixture.request(ROOT, {"SetPaused": {"account_id": identity, "paused": True}})
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        for folder, title, prefix in [("pending-exceptions", "Pending exceptional folder", "pending-native"),
+                ("pending-exceptions-b", "Second exceptional folder", "pending-native-b")]:
+            records[folder] = remote_record(folder, title, folder=True)
+            records[folder]["file"]["entry"]["parents"] = ["root"]
+            for index in range(45):
+                key = f"{prefix}-{index:02}"
+                records[key] = remote_record(key, f"Pending browser document {index:02}")
+                records[key]["file"]["entry"].update(parents=[folder], mime_type="application/vnd.google-apps.document")
+        path.write_text(json.dumps(records))
+        fixture.request(ROOT, {"Browse": {"account_id": identity, "folder_id": "root", "more": False}})
+        fixture.wait_account(ROOT, identity, lambda account: any(
+            listing["folder_id"] == "root" and listing["state"] == "Complete"
+            and any(entry["id"] == "pending-exceptions-b" for entry in listing["entries"])
+            for listing in account["listings"]))
+        folders = ("pending-exceptions", "pending-exceptions-b")
+        for folder in folders:
+            fixture.request(ROOT, {"Browse": {"account_id": identity, "folder_id": folder, "more": False}})
+            fixture.wait_account(ROOT, identity, lambda account: any(
+                listing["folder_id"] == folder and listing["state"] == "Complete"
+                for listing in account["listings"]))
+            fixture.request(ROOT, {"PinFile": {"account_id": identity, "entry_id": folder, "pinned": True}})
+        return fixture.wait_account(ROOT, identity, lambda account: all(any(
+            pin["entry_id"] == folder and (pin.get("progress") or {}).get("discovery_complete")
+            and len((pin.get("progress") or {}).get("exceptions", [])) == 45
+            for pin in account["pins"]) for folder in folders))
+    if action == "pending-name-repaired":
+        # External provider metadata change, discovered through public IPC.
+        path = ROOT / f"remote-{identity}.json"
+        records = json.loads(path.read_text())
+        record = records[value["entry"]]
+        version = int(record["file"]["entry"]["version"]) + 1
+        record["file"]["entry"].update(name="repaired-" + value["entry"], version=str(version))
+        record["file"]["revision"] = f"etag-{version}"
+        path.write_text(json.dumps(records))
+        fixture.request(ROOT, {"SetOffline": {"account_id": identity, "offline": False}})
+        fixture.request(ROOT, {"Browse": {"account_id": identity, "folder_id": "root", "more": False}})
+        return fixture.wait_account(ROOT, identity, lambda account: any(
+            entry["id"] == value["entry"] and entry["name"] == "repaired-" + value["entry"]
+            for listing in account["listings"] if listing["state"] == "Complete" for entry in listing["entries"]))
     if action == "remote":
         return json.loads((ROOT / f"remote-{identity}.json").read_text())
     if action == "owner-permission":
@@ -1355,6 +1398,8 @@ try:
                     pass
                 print(json.dumps({"error": repr(error)}), flush=True)
 finally:
+    if daemon and daemon.poll() is None:
+        daemon.send_signal(signal.SIGCONT)
     for handle in busy_handles.values(): handle.close()
     if held_cache_file: held_cache_file.close()
     preference_directory = ROOT / "config/syncjetty"
@@ -1368,7 +1413,6 @@ finally:
         if native.root.get_state_set().contains(fixture.Atspi.StateType.SHOWING):
             native.close()
     if daemon and daemon.poll() is None:
-        daemon.send_signal(signal.SIGCONT)
         fixture.request(ROOT, "Quit")
         assert daemon.wait(timeout=8) == 0, "Safe fixture cleanup refused; data retained"
     for process in lifecycle_processes:

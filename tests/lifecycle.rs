@@ -67,8 +67,9 @@ async fn independent_unmount_recovers_retained_work_with_and_without_snapshot_re
         let unrelated = open(&root.path().join(format!("unrelated-{reconcile_first}.sqlite")), &unrelated_cloud);
         connect(&unrelated, "alice", &root.path().join(format!("unrelated-{reconcile_first}"))).await;
         if reconcile_first {
-            let detached = engine.command(Command::Snapshot).await.unwrap();
-            assert_eq!(account(&detached, "alice").mount, MountState::Unmounted);
+            // Status is read-only; the existing lifecycle observer publishes
+            // independent unmounts without making polling join a FUSE thread.
+            let detached = wait(&engine, |state| account(state, "alice").mount == MountState::Unmounted).await;
             assert_eq!(account(&detached, "bob").mount, MountState::Mounted);
             assert_eq!(read(root.path().join("bob/file.bin")).await.unwrap(), ORIGINAL);
         }

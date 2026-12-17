@@ -68,6 +68,7 @@ export type PendingCategory = 'upload' | 'conflict' | 'held';
         @if (account().cache_usage; as cache) {
           <section class="cache-details" aria-label="Cache usage">
             <h3>Local storage</h3>
+            <p class="supporting">Last measured storage usage, not a live filesystem scan. Cache cleanup revalidates eligible copies before removal.</p>
             <dl class="health-facts">
               <div><dt>Evictable cache</dt><dd>{{ cache.evictable_bytes | number }} bytes</dd></div>
               <div><dt>Protected storage</dt><dd>{{ cache.protected_bytes | number }} bytes</dd></div>

@@ -502,3 +502,16 @@ fn graphical_my_drive_navigation_on_real_desktop() {
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     eprint!("{}", String::from_utf8_lossy(&output.stdout));
 }
+
+#[test]
+fn graphical_status_timeout_keeps_saved_problems_inspectable() {
+    if std::env::var("SYNCJETTY_TEST_DESKTOP").as_deref() != Ok("1") {
+        eprintln!("SKIPPED status-timeout recovery: opt in with SYNCJETTY_TEST_DESKTOP=1; requires the built graphical bundle, desktop and isolated fixture FUSE");
+        return;
+    }
+    let output = Process::new("node").arg("graphical/acceptance.cjs").arg("--status-timeout")
+        .env("SYNCJETTY_ENGINE", env!("CARGO_BIN_EXE_syncjetty"))
+        .env("SYNCJETTY_SETTINGS_FIXTURE", std::env::current_exe().unwrap()).output().unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+}

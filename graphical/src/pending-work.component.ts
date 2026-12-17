@@ -3,7 +3,8 @@ import { DatePipe } from '@angular/common';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
-import { Identity, PendingItem, PendingPage, PendingTarget, WorkspaceDestination } from './bridge';
+import { Identity, PendingItem, PendingPage, PendingTarget, WorkspaceDestination, workspaceError } from './bridge';
+import { PendingViews } from './pending-views';
 
 @Component({
   selector: 'sj-pending-work', standalone: true,
@@ -27,6 +28,8 @@ export class PendingWorkComponent {
   readonly transitioning = this.loading;
   readonly stale = signal<string | null>(null);
   readonly fetchedAt = signal<Date | null>(null);
+  readonly detailFetchedAt = signal<Date | null>(null);
+  private readonly saved = inject(PendingViews);
   readonly message = signal<string | null>(null);
   readonly missing = signal(false);
   readonly offset = signal(0);
@@ -49,10 +52,23 @@ export class PendingWorkComponent {
         void id; void navigation;
         ++this.context; ++this.serial;
         clearTimeout(this.timer);
-        this.page.set(null); this.selected.set(null); this.target.set(target);
+        const retained = this.saved.read(id, target);
+        this.page.set(retained?.page ?? null);
+        const selected = target && retained ? (retained.page.selected && this.key(retained.page.selected.target) === this.key(target) ? retained.page.selected : null)
+          ?? retained.page.rows.find(row => this.key(row.target) === this.key(target)) ?? null
+          : category && retained ? retained.page.rows.find(row => category.kind === 'held'
+            ? ['namespace', 'scope', 'name'].includes(row.target.kind)
+            : row.target.kind === category.kind && (category.kind !== 'upload' || row.state !== 'Completed')) ?? null : null;
+        this.target.set(target ?? selected?.target ?? null);
+        this.selected.set(selected); this.detailFetchedAt.set(selected ? retained!.readAt : null);
         this.disclosures.set(new Set()); this.missing.set(false);
-        this.stale.set(null); this.fetchedAt.set(null); this.message.set(null);
-        this.offset.set(0); this.exceptionOffset.set(0); this.categorySelection.set(category);
+        this.stale.set(retained ? 'Saved view is stale while refreshing. Current account state is unknown; inspection applies no recovery.' : null);
+        this.fetchedAt.set(retained?.readAt ?? null); this.message.set(null);
+        this.offset.set(retained?.page.offset ?? 0); this.exceptionOffset.set(selected && selected === retained?.page.selected ? retained.exceptionOffset : 0); this.categorySelection.set(category);
+        if (target) {
+          this.message.set(selected ? null : 'Requested detail has not been read for this account. Retained queue summary is shown while the connection is refreshed; no recovery was requested.');
+        }
+        this.reviewReady.emit(null);
         void this.refresh();
       });
     });
@@ -106,38 +122,54 @@ export class PendingWorkComponent {
     clearTimeout(this.timer);
     const serial = ++this.serial;
     const context = this.context;
-    const target = this.target();
-    const onPage = target && this.page()?.rows.some(row => this.key(row.target) === this.key(target));
+    let target = this.target();
+    const pageTargetKey = target && this.key(target);
+    const onPage = pageTargetKey && this.page()?.rows.some(row => this.key(row.target) === pageTargetKey);
     const detailTarget = target && (!onPage || offset !== this.offset() || exceptionOffset > 0) ? target : null;
+    let requestedTarget = detailTarget;
     this.loading.set(true);
     try {
       let page = await window.syncjetty.pending(this.identity().id, offset, detailTarget, exceptionOffset);
       if (!this.current(context) || serial !== this.serial) return;
+      // A user may inspect another retained row while this request is in flight.
+      target = this.target();
       const category = this.categorySelection();
-      let selected = target ? page.rows.find(row => this.key(row.target) === this.key(target)) ?? null : null;
-      if (target && !category && !detailTarget && !selected) {
+      const selectedTargetKey = target && this.key(target);
+      let selected = selectedTargetKey ? page.rows.find(row => this.key(row.target) === selectedTargetKey) ?? null : null;
+      if (target && !category && !selected && (!requestedTarget || this.key(requestedTarget) !== this.key(target))) {
+        requestedTarget = target;
+        exceptionOffset = 0;
         page = await window.syncjetty.pending(this.identity().id, page.offset, target, exceptionOffset);
         if (!this.current(context) || serial !== this.serial) return;
+        target = this.target();
+        const refreshedTargetKey = target && this.key(target);
+        selected = refreshedTargetKey ? page.rows.find(row => this.key(row.target) === refreshedTargetKey) ?? null : null;
       }
-      if (target && (detailTarget || !selected)) selected = page.selected;
-      this.page.set(page); this.offset.set(page.offset); this.exceptionOffset.set(selected?.exception_page.offset ?? 0);
-      this.stale.set(null); this.fetchedAt.set(new Date());
-      if (category && !target) {
+      if (target && page.selected && this.key(page.selected.target) === this.key(target)
+        && (!selected || requestedTarget && this.key(requestedTarget) === this.key(target))) selected = page.selected;
+      const selectedExceptionOffset = selected?.exception_page.offset ?? 0;
+      const readAt = new Date();
+      const missing = !!target && !selected && !!requestedTarget && this.key(requestedTarget) === this.key(target);
+      this.saved.save(page, readAt, !category && missing, exceptionOffset);
+      this.page.set(page); this.offset.set(page.offset); this.exceptionOffset.set(selectedExceptionOffset);
+      this.stale.set(null); this.fetchedAt.set(readAt); this.message.set(null);
+      if (category) {
         const item = page.rows.find(row => category.kind === 'held'
           ? ['namespace', 'scope', 'name'].includes(row.target.kind)
           : row.target.kind === category.kind && (category.kind !== 'upload' || row.state !== 'Completed'));
         this.target.set(item?.target ?? null); this.selected.set(item ?? null); this.missing.set(false);
+        this.detailFetchedAt.set(item ? readAt : null);
         const label = category.kind === 'upload' ? 'uploads waiting' : category.kind === 'conflict' ? 'conflicts' : 'held operations';
         this.message.set(item ? null : 'No ' + label + ' on this queue page. Use Next pending work to inspect another page when available. No recovery was requested.');
       } else if (target) {
-        this.missing.set(selected === null);
-        if (selected) this.selected.set(selected);
+        this.missing.set(missing);
+        if (selected) { this.selected.set(selected); this.detailFetchedAt.set(readAt); }
       }
-      this.reviewReady.emit(target && !selected ? 'Requested pending item changed; refresh Pending work. Settings are read-only.' : null);
+      this.reviewReady.emit(null);
     } catch (error: unknown) {
       if (this.current(context) && serial === this.serial) {
-        this.stale.set(String(error));
-        this.reviewReady.emit('Pending inspection unavailable: ' + String(error) + '. Retained work is unchanged.');
+        this.stale.set(workspaceError(error));
+        this.reviewReady.emit(this.selected() ? null : 'Pending inspection unavailable: ' + workspaceError(error) + ' Retained work is unchanged.');
       }
     } finally {
       if (this.current(context) && serial === this.serial) { this.loading.set(false); this.scheduleRefresh(); }
@@ -150,10 +182,11 @@ export class PendingWorkComponent {
     void this.refresh(this.offset(), 0);
   }
   select(item: PendingItem): void {
-    if (this.loading()) return;
+    // Selection is local inspection even while an IPC refresh is outstanding.
     this.categorySelection.set(null);
     if (this.target() && this.key(this.target()!) === this.key(item.target)) return;
     this.target.set(item.target); this.selected.set(item); this.missing.set(false);
+    this.detailFetchedAt.set(this.fetchedAt());
     this.exceptionOffset.set(0); this.message.set(null); this.scheduleRefresh();
   }
   keyboard(event: KeyboardEvent, index: number): void {
@@ -169,7 +202,20 @@ export class PendingWorkComponent {
     const lastOffset = Math.floor(Math.max(0, (this.page()?.total ?? 0) - 1) / 40) * 40;
     const offset = Math.max(0, Math.min(lastOffset, this.offset() + delta * 40));
     if (offset === this.offset()) return;
-    if (this.categorySelection()) { this.target.set(null); this.selected.set(null); this.missing.set(false); this.exceptionOffset.set(0); }
+    const category = this.categorySelection();
+    if (category) { this.target.set(null); this.selected.set(null); this.missing.set(false); this.exceptionOffset.set(0); }
+    const retained = this.saved.readPage(this.identity().id, offset);
+    if (retained) {
+      this.page.set(retained.page); this.offset.set(offset); this.fetchedAt.set(retained.readAt);
+      this.stale.set('Saved view is stale while refreshing. Current account state is unknown; inspection applies no recovery.');
+      if (category) {
+        const selected = retained.page.rows.find(row => category.kind === 'held'
+          ? ['namespace', 'scope', 'name'].includes(row.target.kind)
+          : row.target.kind === category.kind && (category.kind !== 'upload' || row.state !== 'Completed'));
+        this.target.set(selected?.target ?? null); this.selected.set(selected ?? null);
+        this.detailFetchedAt.set(selected ? retained.readAt : null);
+      }
+    }
     void this.refresh(offset);
   }
   exceptions(delta: number): void {

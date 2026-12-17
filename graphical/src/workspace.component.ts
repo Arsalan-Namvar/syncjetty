@@ -11,7 +11,8 @@ import { AccountHealthComponent, PendingCategory } from './account-health.compon
 import { DisconnectComponent } from './disconnect.component';
 import { AccountCacheComponent } from './account-cache.component';
 import { AccountActivityComponent } from './account-activity.component';
-import { Health, HealthAccount, Identity, WorkspaceDestination, NavigationTarget, PendingTarget, Startup, needsAttention } from './bridge';
+import { Health, HealthAccount, Identity, WorkspaceDestination, NavigationTarget, PendingTarget, Startup, needsAttention, workspaceError } from './bridge';
+import { PendingViews } from './pending-views';
 import { PendingWorkComponent } from './pending-work.component';
 import { AppearanceComponent, AppearancePreferences } from './appearance.component';
 
@@ -51,6 +52,7 @@ export class WorkspaceComponent {
   readonly recoveryContext = signal<{ kind: 'download'; entryId: string | null } | null>(null);
   readonly navigationId = signal<number | null>(null);
   readonly preferences = inject(AppearancePreferences);
+  private readonly pendingViews = inject(PendingViews);
   readonly accounts = computed(() => this.health()?.accounts ?? []);
   readonly pendingTotal = computed(() => {
     const health = this.health();
@@ -117,6 +119,7 @@ export class WorkspaceComponent {
   }
 
   adoptHealth(health: Health): void {
+    this.pendingViews.retainAccounts(new Set(health.accounts.map(account => account.identity.id)));
     this.health.set(health);
     this.fetchedAt.set(new Date());
     this.statusError.set(null);
@@ -220,11 +223,16 @@ export class WorkspaceComponent {
     this.navigationReview = null;
     try {
       if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open dialog, then retry. Sign-in and local work are unchanged.');
-      const health = await window.syncjetty.status();
+      // A saved account is enough to open read-only inspection. Neither status
+      // nor a targeted pending fetch may gate entering the requested route.
+      let health = this.health();
+      if (!health || (target.accountId && !health.accounts.some(account => account.identity.id === target.accountId))) {
+        health = await window.syncjetty.status();
+        this.adoptHealth(health);
+      } else { void this.refresh(); }
       if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open dialog, then retry. Sign-in and local work are unchanged.');
       this.actionError.set(null);
       this.actionMessage.set(null);
-      this.adoptHealth(health);
       if (!target.accountId) {
         this.selection.set(null); this.navigate('accounts');
       } else {
@@ -237,14 +245,7 @@ export class WorkspaceComponent {
         const pending = ['pending', 'conflict', 'upload', 'namespace', 'scope', 'name', 'pin'].includes(target.problem);
         this.pendingTarget.set(null);
         if (pending && target.entryId) {
-          const item = { kind: target.problem, id: target.entryId };
-          const review = await window.syncjetty.pending(account.identity.id, 0, item, 0);
-          if (this.dialogs.openDialogs.length) throw new Error('Finish or cancel the open dialog, then retry. No recovery was executed.');
-          if (!review.selected) {
-            this.navigate('pending');
-            throw new Error('Requested pending review is no longer available for ' + account.identity.email + '. Refresh Pending work to inspect current work; no resolution was executed.');
-          }
-          this.pendingTarget.set(item);
+          this.pendingTarget.set({ kind: target.problem, id: target.entryId });
         }
         if (pending) { this.navigationReview = target.id; this.navigationId.set(target.id); }
         this.navigate(pending ? 'pending' : target.problem === 'settings' ? 'account-settings' : 'overview', target.problem === 'authentication' ? 'reconnect' : undefined);
@@ -304,6 +305,6 @@ export class WorkspaceComponent {
   }
 
   private errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
+    return workspaceError(error);
   }
 }

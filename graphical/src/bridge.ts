@@ -159,6 +159,14 @@ declare global {
   }
 }
 
+export function workspaceError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/timed?\s*out|timeout|deadline has elapsed/i.test(message)) {
+    return 'The daemon did not respond in time. Retry connection using the health retry control or Refresh pending work. Saved details remain read-only; current account state is unknown. No work was discarded.';
+  }
+  return message.replace(/^Error:\s*/, '').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
+}
+
 export function mountLabel(mount: MountState): string {
   return typeof mount === 'string' ? mount : 'Mount failed';
 }

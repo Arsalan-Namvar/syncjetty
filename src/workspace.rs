@@ -279,6 +279,12 @@ impl CacheUnit {
 }
 
 
+pub(crate) fn health(snapshot: &Snapshot) -> Result<serde_json::Value> {
+    let configured = option_env!("SYNCJETTY_GOOGLE_CLIENT_ID").is_some_and(|id| !id.trim().is_empty())
+        && option_env!("SYNCJETTY_GOOGLE_CLIENT_SECRET").is_some_and(|secret| !secret.is_empty());
+    Ok(serde_json::to_value(Health::project(snapshot, configured))?)
+}
+
 #[derive(Serialize)]
 struct Health<'a> {
     accounts: Vec<HealthAccount<'a>>,
@@ -329,7 +335,7 @@ impl<'a> Health<'a> {
             authorization_outcomes: &snapshot.authorization_outcomes,
             notice: &snapshot.notice,
             notification_status: &snapshot.notifications.status,
-            // This helper's compiled Google fields, not retained daemon errors.
+            // Compiled Google capability, never inferred from retained errors.
             publisher_configured,
         }
     }
@@ -1155,13 +1161,20 @@ async fn dispatch(client: &Client, request: Request, startup_attempted: &mut boo
             Ok(serde_json::to_vec(&Success { ok: preferences.view().await? })?)
         }
         Request::Status => {
-            let snapshot = if !*startup_attempted {
-                *startup_attempted = true;
-                client.ensure_running().await?
-            } else {
-                client.request(Command::Snapshot).await?
+            let health = client.health().await;
+            let first = !*startup_attempted;
+            *startup_attempted = true;
+            let health = match health {
+                Err(error) if first && error.downcast_ref::<std::io::Error>().is_some_and(|error|
+                    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)) => {
+                    client.ensure_running().await?;
+                    client.health().await?
+                }
+                result => result?,
             };
-            Ok(serde_json::to_vec(&Success { ok: Health::project(&snapshot, publisher_configured) })?)
+            let mut health = health;
+            health["publisher_configured"] = publisher_configured.into();
+            Ok(serde_json::to_vec(&Success { ok: health })?)
         }
         Request::SetCacheBudget { account_id, cache_bytes } => {
             ensure!(!cache_bytes.is_empty() && cache_bytes.bytes().all(|byte| byte.is_ascii_digit()), "Enter a whole positive byte count");
@@ -1326,7 +1339,14 @@ pub async fn bridge(client: Client) -> Result<()> {
         };
         let response = match result {
             Ok(response) => response,
-            Err(error) => serde_json::to_vec(&Failure { error: format!("{error:#}") })?,
+            Err(error) => {
+                let message = format!("{error:#}");
+                let timeout = message.to_ascii_lowercase();
+                let message = if timeout.contains("timed out") || timeout.contains("deadline has elapsed") {
+                    "The daemon did not respond in time. Retry connection using Refresh health or Refresh pending work. Saved details remain read-only; current account state is unknown. No work was discarded.".into()
+                } else { message };
+                serde_json::to_vec(&Failure { error: message })?
+            }
         };
         output.write_all(&response).await?;
         output.write_all(b"\n").await?;

@@ -178,14 +178,21 @@ impl Engine {
             }
             state.snapshot.drive_unmount_errors.remove(id);
         }
-        // Publish before awaiting cleanup: a cancelled Snapshot caller must not
-        // leave Mounted behind after its obsolete session was removed.
         let persisted = state.persist();
         drop(state);
+        // Joining a retired FUSE thread is cleanup, not lifecycle admission or
+        // status retrieval. It may still be finishing an old filesystem request.
         for (_, mount) in retired {
+            // This resource was already owned before retirement; cleanup must
+            // remain tracked even after Quit closes admission for new work.
+            let work = {
+                let mut active = self.0.work.lock().unwrap();
+                active.active += 1;
+                WorkGuard(self.0.clone(), None)
+            };
             // fuser's mount guard checks its original FUSE fd on drop, so this
             // does not unmount a replacement filesystem at the old path.
-            let _ = tokio::task::spawn_blocking(move || mount.session.join()).await;
+            tokio::task::spawn_blocking(move || { let _work = work; mount.session.join(); });
         }
         persisted
     }
@@ -359,6 +366,17 @@ impl Engine {
                 }
             }
             anyhow::ensure!(blocked.is_empty(), "Cannot quit: account(s) {} could not be safely unmounted. Close open files, working directories and file managers, check the status notice, then retry Quit; the engine remains running.", blocked.join(", "));
+            // Unmount reconciliation can retire a disconnected session after
+            // the first drain. Keep lifecycle ownership until cleanup finishes.
+            tokio::time::timeout_at(deadline, async {
+                loop {
+                    let idle = self.0.idle.notified();
+                    tokio::pin!(idle);
+                    idle.as_mut().enable();
+                    if self.0.work.lock().unwrap().active == 0 { break; }
+                    idle.await;
+                }
+            }).await.context("Cannot quit while retired drive cleanup is still in flight. Let it finish and retry; the engine remains running")?;
             let mut state = self.0.state.lock().await;
             state.snapshot.notice = Some("Quit completed: all drives safely unmounted. Pending contents and conflicts retained for restart.".into());
             state.persist()?;

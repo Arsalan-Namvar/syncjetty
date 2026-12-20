@@ -28,7 +28,12 @@ receipt = sys.argv[sys.argv.index('--route-receipt') + 1]
 with socket.socket(socket.AF_UNIX) as connection:
     connection.connect(receipt)
     connection.sendall(b'ok')
+os.set_blocking(0, False)
+assert os.read(0, 1) == b'', 'Workspace stdin is not detached'
+deadline = time.monotonic() + 8
 while not (root / 'terminal-closed').exists():
+    if time.monotonic() >= deadline:
+        sys.exit('Terminal closure was not signalled')
     time.sleep(0.01)
 result = {}
 for descriptor in (1, 2):
@@ -37,7 +42,8 @@ for descriptor in (1, 2):
         result[descriptor] = 'ok'
     except OSError as error:
         result[descriptor] = error.errno
-(root / 'result.json').write_text(json.dumps(result))
+(root / 'result.partial').write_text(json.dumps(result))
+(root / 'result.partial').replace(root / 'result.json')
 """)
         bundle.chmod(0o700)
         master, slave = pty.openpty()

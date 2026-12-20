@@ -1368,7 +1368,11 @@ pub fn launch_targeted(account: Option<String>, problem: String, entry: Option<S
     let listener = UnixListener::bind(&receipt)?;
     listener.set_nonblocking(true)?;
     let result = (|| -> Result<()> {
-        let mut command = std::process::Command::new(&bundle);
+        // The workspace outlives its launcher; inherited PTYs return EIO once
+        // their terminal closes. Keep diagnostics in the systemd user journal.
+        let mut command = std::process::Command::new("systemd-cat");
+        command.args(["--identifier=syncjetty-workspace", "--"]).arg(&bundle)
+            .stdin(Stdio::null());
         // Ozone initializes before the JavaScript host runs. Selecting it in
         // main.cjs alone can leave X11 with an accessibility tree but no window.
         if let Some(backend) = std::env::var_os("SYNCJETTY_WORKSPACE_BACKEND") {

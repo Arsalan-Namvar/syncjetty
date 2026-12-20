@@ -1,7 +1,7 @@
 # Build the checked-out source: makepkg -si from the repository root.
 pkgname=syncjetty
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Google Drive streaming client with graphical settings and terminal controls'
 arch=('x86_64')
 url='https://github.com/Arsalan-Namvar/syncjetty'
@@ -9,7 +9,7 @@ license=('MIT')
 depends=('glibc' 'gcc-libs' 'glib2' 'fuse3' 'libsecret' 'xdg-utils' 'nss' 'nspr'
          'at-spi2-core' 'libcups' 'libdrm' 'dbus' 'libxcb' 'libxkbcommon'
          'libx11' 'libxcomposite' 'libxdamage' 'libxext' 'libxfixes' 'libxrandr'
-         'mesa' 'alsa-lib' 'pango' 'cairo' 'gtk3')
+         'mesa' 'alsa-lib' 'pango' 'cairo' 'gtk3' 'systemd')
 makedepends=('rust>=1.100.0' 'nodejs>=26.14.0' 'pnpm>=12.27.0' 'pkgconf' 'git' 'python')
 optdepends=('gnome-keyring: Secret Service credential storage'
             'kwallet: alternative Secret Service credential storage'
